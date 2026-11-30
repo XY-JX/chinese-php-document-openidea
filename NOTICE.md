@@ -19,7 +19,7 @@
 - 本项目所用历史副本：php-doc 提交 `b1fc4033c7d43a48a6ba6919cc4c8d8a93ab4438` 的 `doc_plugin/src/library/`。
 - 该副本的 `README.md` 与 `composer.json` 声明 Apache-2.0；保留其适用的声明、署名及 Apache License 2.0 要求。
 - 许可：https://www.apache.org/licenses/LICENSE-2.0 。云端打包时在本文件末尾附加 Apache-2.0 全文，该文本取自固定 OpenIDEA SDK 提交的 LICENSE。
-- 本项目的变更：仅提取顶层函数签名与关联注释形成静态表，不执行存根，不提取或展示类方法。
+- 本项目的变更：仅提取顶层函数签名与关联注释形成静态表，不执行存根，不提取或展示类方法。对固定副本 `Reflection/Reflection.php` 中 `getFunctions()` 方法注释被嵌套文档破坏的已知问题，仅在内存中消除多余的注释定界符，保持声明、字符位置与行号；不改写原始下载文件。修补过的文件记录于 `coverage.json` 的 `normalizedFiles`，遇到不匹配的损坏模式仍报错，不静默跳过。
 - 已核实当前 php-doc 完整树没有 NOTICE 文件；尚未确定被复制的历史 phpstorm-stubs 精确提交，不能声称已经找齐该历史来源的一切附加声明。
 
 ## 3. Chinese PHP Document / php-doc
@@ -30,7 +30,7 @@
 - JetBrains Marketplace 插件：12734，`Chinese PHP Document`，插件 ID `pers.fw.doc`。
 - Marketplace API：https://plugins.jetbrains.com/api/plugins/12734 。核查时其中 `urls.licenseUrl` 指向 https://opensource.org/licenses/MIT 。
 - **许可边界**：Marketplace 声明是对应已发布插件的 MIT 许可证据，但该源码仓库没有 LICENSE，不能直接认定该固定提交内所有自有贡献均附有明确 MIT 授权。对仓库数据的复用范围，发布者仍应向上游补证或取得许可；Marketplace 声明不能覆盖第三方内容的许可要求。
-- 本工作流默认不构建。只有执行者阅读本文件，并确认有权使用数据及将其上传到所选仓库/Actions 时，才勾选 `license_reviewed` 手动运行。此勾选不创造任何上游未授予的权利；有疑问时不要构建或分发，应先向上游取得确认。
+- 工作流仅接受手动运行或版本 tag push，不因普通分支 push 自动构建。手动运行要求执行者阅读本文件并勾选 `license_reviewed`；tag 构建和公开 Release 要求维护者事先核对使用及分发许可，并设置仓库 Actions variable `LEGACY_DOCS_LICENSE_REVIEWED=true`。未确认时停止构建；设置变量或勾选表单不创造任何上游未授予的权利。有疑问时不要构建或分发，应先向上游取得确认。
 - 原上游若适用 MIT，其授权与免责声明正文如下（不改变原上游版权归属）：
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:

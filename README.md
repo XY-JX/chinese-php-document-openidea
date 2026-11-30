@@ -2,7 +2,7 @@
 
 为 **OpenIDEA 0.1.55** 准备的离线 PHP 内置函数中文悬浮文档插件。原版 JetBrains Chinese PHP Document 的 `.jar` 依赖 IntelliJ / PHP 插件接口，不能直接在 OpenIDEA 中安装；本项目使用 OpenIDEA 原生 WebAssembly 插件接口重新实现文档展示。
 
-**当前状态：源码及手动云端工作流已准备，尚未执行云端 Rust 测试、编译和官方安装包检查，也尚未在真实 IDE 中验证 Hover。仓库中没有可安装的 `.wasm` 或 `.oiplugin`，不将“源码已写好”称为“插件已经可用”。**
+**当前状态：已配置手动构建及版本 tag 自动打包、发布 Release 的流程；尚未完成云端 Rust 测试、编译和官方安装包检查，也尚未在真实 IDE 中验证 Hover。历史数据全量解析后发现重复函数条目，索引构建仍待修复。当前不能将“工作流已配置”称为“插件已经可用”，也不应先推送正式发布 tag。**
 
 ## 功能范围
 
@@ -27,22 +27,48 @@
 
 阅读 [NOTICE.md](NOTICE.md)。PHP 手册内容采用 CC BY 3.0+，历史 phpstorm-stubs 采用 Apache-2.0。原插件 Marketplace 声明 MIT，但其源码仓库缺少 LICENSE，许可范围仍应在分发前向上游补证。
 
-**确认有权使用并将历史数据上传到所选仓库及 Actions 后**，才运行工作流并勾选 `license_reviewed`。有疑问时停止，不要把勾选视作获得上游授权。云端安装包将带来源、处理方式及许可声明。
+**确认有权使用、构建并分发历史数据后**，才运行工作流。手动构建需要勾选 `license_reviewed`；tag 构建需要由仓库维护者设置下面的一次性许可变量。有疑问时停止，勾选或设置变量不创造任何上游未授予的权利。云端安装包将带来源、处理方式及许可声明。
 
-### 3. 手动运行云端构建
+### 3. tag 自动打包与发布
 
-1. 打开仓库 **Actions**。
-2. 选择 **“构建 OpenIDEA PHP 中文文档插件”**。
-3. 点击 **Run workflow**，核对分支及许可确认项后运行。
-4. 工作流依次运行 Node 测试、固定版本数据下载与 Git blob 校验、索引构建、Rust 单元测试、WASM 编译、官方 CLI 校验及打包。
-5. 只有全部步骤成功，才会在运行页面底部生成 `chinese-php-document-openidea-0.1.0` artifact。工作流不会创建公开 Release，也不会自动安装插件。
+#### 首次配置一次许可变量
 
-如失败，请查看对应失败步骤，不要把红色运行中的中间文件当作有效安装包。
+在 GitHub 仓库打开 **Settings → Secrets and variables → Actions → Variables → New repository variable**：
+
+- Name：`LEGACY_DOCS_LICENSE_REVIEWED`
+- Value：`true`
+
+这只是仓库维护者完成许可核对的记录，不是 Token 或密码。未设置时 tag 构建会明确报错并停止，不会发布 Release。只有用户自行完成核对后才设置；本项目不会自动代设。
+
+#### 发布版本
+
+1. 确保构建问题已解决，且该工作流与源码已提交、推送到远端。
+2. 同步 `plugin.toml`、`Cargo.toml` 的 `[package]` 及 `package.json` 的 version。首版只接受无前导零的正式版本 `MAJOR.MINOR.PATCH`。如使用 `npm version 0.1.1 --no-git-tag-version` 更新 package.json 和锁文件，仍需同步两个 TOML 版本并提交。
+3. 在包含上述工作流和版本修改的提交上打 tag 并推送。以下仅为版本 0.1.0 的操作示例，必须先确认版本和待发布提交，不要直接执行或强制移动已有 tag：
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+4. 普通分支 push 不触发构建。`v*` tag push 会触发，随后严格验证 tag 是否与三个版本源一致。`v0.1.1` 不会打包版本为 `0.1.0` 的插件，非正式版本或任意字符串 tag 会被拒绝。
+5. 工作流依次检查版本、运行 Node 测试、下载并校验数据、生成索引、运行 Rust 测试、构建 WASM、执行官方 check → pack → check，再生成 SHA256SUMS。
+6. 只有构建全部成功，独立发布任务才会再次核对安装包哈希，并创建该 tag 对应的公开 **GitHub Release**。Release 附带 `.oiplugin`、校验文件、覆盖率、Cargo.lock 和工具版本信息。同名 Release 已存在时明确失败，不删除或覆盖旧版本。
+
+只有发布任务拥有 `contents: write`，使用 runner 自带 gh 和 GitHub 自动提供的 GITHUB_TOKEN；**不需要本机安装 gh，也不需要手动创建 PAT**。构建任务保持只读权限。实际创建 Release 取决于仓库及组织的权限策略；若被策略阻止，应查看发布步骤的具体错误，不绕过策略。
+
+#### 保留手动构建
+
+1. 打开仓库 **Actions**，选择 **“构建并发布 OpenIDEA PHP 中文文档插件”**。
+2. 点击 **Run workflow**，核对分支并勾选许可确认项。
+3. 成功后可下载 `chinese-php-document-openidea-<version>` artifact，保留 14 天。**手动构建不创建 Release**，也不会自动安装插件。
+
+如失败，请查看具体失败步骤，不要把中间文件当作有效安装包。旧任务的 Re-run 使用旧提交；验证新修复需在最新提交上重新运行。
 
 ### 4. 下载并安装
 
-1. 下载 Actions artifact（通常是 ZIP），先解压。
-2. 找到 `local.chinese-php-document-0.1.0.oiplugin`，**不是外层 artifact ZIP**。
+1. tag 发布成功后从仓库 **Releases** 下载 `.oiplugin`；手动构建则下载 Actions artifact（通常是 ZIP）并先解压。
+2. 选择 `local.chinese-php-document-<version>.oiplugin`，**不是外层 artifact ZIP**。
 3. 在 OpenIDEA 的插件设置中选择 **Install Plugin from Disk / 从磁盘安装插件**，选择 `.oiplugin`。
 4. 这是未签名的个人适配包，不是官方市场发布；如 IDE 提示来源确认，核对仓库、构建运行及 `SHA256SUMS` 后再决定是否信任。
 5. 按 IDE 提示启用或重启。它不覆盖其他插件。
@@ -81,7 +107,7 @@ Ctrl+Q 是否调用同一文档入口需要在真实 OpenIDEA 中确认；本项
 
 ## 给维护者的命令
 
-仅数据处理和测试需要现有 Node.js 20；npm 依赖均为纯 JavaScript，并非本机编译工具：
+数据处理和测试支持现有 Node.js 20 或更高版本；云端使用 Node.js 24。npm 依赖均为纯 JavaScript，并非本机编译工具：
 
 ```sh
 npm ci --ignore-scripts

@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFile } from 'node:fs/promises';
+
+const workflow = await readFile(new URL('../.github/workflows/build.yml', import.meta.url), 'utf8');
+const release = workflow.match(/^  release:\r?\n([\s\S]*)$/m)?.[1];
+
+test('自动触发仅限版本 tag，并保留手动入口', () => {
+  assert.match(workflow, /push:\s*\n\s+tags:\s*\n\s+- ['"]v\*['"]/);
+  assert.match(workflow, /workflow_dispatch:/);
+  assert.doesNotMatch(workflow, /^\s+branches:/m);
+});
+
+test('tag 许可使用仓库变量，手动构建仍检查输入', () => {
+  assert.match(workflow, /vars\.LEGACY_DOCS_LICENSE_REVIEWED/);
+  assert.match(workflow, /inputs\.license_reviewed/);
+  assert.match(workflow, /EVENT_NAME.*workflow_dispatch/);
+});
+
+test('只有依赖成功构建的 tag 发布任务拥有写权限', () => {
+  assert.ok(release, '缺少独立 release job');
+  assert.match(release, /needs: build/);
+  assert.match(release, /github\.event_name == 'push'/);
+  assert.match(release, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
+  assert.match(release, /permissions:\s*\n\s+contents: write/);
+  assert.match(workflow, /^permissions:\s*\n\s+contents: read/m);
+  assert.equal((workflow.match(/contents: write/g) ?? []).length, 1);
+});
+
+test('产物文件名来自校验后的版本，没有固定旧版本或原始 tag shell 插值', () => {
+  assert.match(workflow, /node scripts\/release-version\.mjs/);
+  assert.match(workflow, /steps\.version\.outputs\.version/);
+  assert.match(workflow, /local\.chinese-php-document-\$\{VERSION\}\.oiplugin/);
+  assert.doesNotMatch(workflow, /local\.chinese-php-document-0\.1\.0\.oiplugin/);
+  assert.doesNotMatch(workflow, /\$\{\{\s*github\.ref_name\s*\}\}/);
+});
+
+test('Release 先核对哈希，只创建远端已有 tag，不覆盖既有资产', () => {
+  assert.ok(release);
+  assert.match(release, /sha256sum --check SHA256SUMS/);
+  assert.match(release, /gh release create/);
+  assert.match(release, /--verify-tag/);
+  assert.match(release, /--repo "\$GITHUB_REPOSITORY"/);
+  assert.doesNotMatch(release, /--clobber|gh release delete|git push/);
+});
+
+test('官方 Actions 均固定到已核对的 Node 24 版本', () => {
+  for (const sha of [
+    'd23441a48e516b6c34aea4fa41551a30e30af803',
+    '249970729cb0ef3589644e2896645e5dc5ba9c38',
+    'b7c566a772e6b6bfb58ed0dc250532a479d7789f',
+    '9000827ccba6bdab643e8b6fd33ac0654aef8333',
+  ]) assert.ok(workflow.includes(sha), `缺少 Action 固定提交：${sha}`);
+  assert.match(workflow, /node-version: '24'/);
+});

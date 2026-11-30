@@ -2,6 +2,7 @@ import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { buildIndex, extractFunctions, rustTable } from './documents.mjs';
+import { normalizeLegacyStub } from './legacy-stubs.mjs';
 
 const { values } = parseArgs({ options: {
   source: { type: 'string' },
@@ -27,6 +28,7 @@ async function collect(directory) {
 
 const files = await collect(root);
 const entries = [];
+const normalizedFiles = [];
 const decoder = new TextDecoder('utf-8', { fatal: true });
 for (const filename of files) {
   const bytes = await readFile(filename);
@@ -35,7 +37,9 @@ for (const filename of files) {
   if (source.includes('\0')) throw new Error(`源文件含 NUL 字符：${filename}`);
   const relative = path.relative(root, filename).split(path.sep).join('/');
   try {
-    entries.push(...extractFunctions(source, relative));
+    const normalized = normalizeLegacyStub(source, relative);
+    if (normalized !== source) normalizedFiles.push(relative);
+    entries.push(...extractFunctions(normalized, relative));
   } catch (error) {
     throw new Error(`解析 ${relative} 失败；不能静默丢弃函数`, { cause: error });
   }
@@ -56,7 +60,7 @@ const out = path.resolve(values.out);
 await mkdir(out, { recursive: true });
 await writeFile(path.join(out, 'functions.json'), JSON.stringify(index, null, 2) + '\n', 'utf8');
 await writeFile(path.join(out, 'functions.rs'), rustTable(index), 'utf8');
-const report = { files: files.length, functions: Object.keys(index).length, abbreviated,
+const report = { files: files.length, functions: Object.keys(index).length, abbreviated, normalizedFiles,
   sourceCommit: 'b1fc4033c7d43a48a6ba6919cc4c8d8a93ab4438',
   limitations: '历史 PHP 4/5/7 文档；不含类方法；不保证 PHP 8+ 新函数和签名完整。' };
 await writeFile(path.join(out, 'coverage.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
