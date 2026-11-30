@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { isSafeDataPath } from './data-path.mjs';
 
 const revision = 'b1fc4033c7d43a48a6ba6919cc4c8d8a93ab4438';
 const sdkRevision = 'ba880dac06a921162ae71c0f402c3655096bb1c2';
@@ -44,7 +45,7 @@ await Promise.all(Array.from({ length: 6 }, async () => {
   while (cursor < files.length) {
     const entry = files[cursor++];
     const relative = entry.path.slice(prefix.length);
-    if (!relative.split('/').every(part => /^[a-zA-Z0-9_.-]+$/.test(part) && part !== '.' && part !== '..')) {
+    if (!isSafeDataPath(relative)) {
       throw new Error(`不安全的数据路径：${relative}`);
     }
     if (entry.mode !== '100644') throw new Error(`源文件不是普通文本文件：${relative}`);
