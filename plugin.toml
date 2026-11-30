@@ -1,0 +1,12 @@
+id = "local.chinese-php-document"
+name = "PHP 中文文档"
+version = "0.1.0"
+description = "在 PHP 内置函数悬浮提示中显示离线中文文档。基于历史 PHP 4/5/7 存根，不保证 PHP 8+ 签名与新增函数完整。"
+authors = ["Chinese PHP Document adaptation contributors"]
+license = "MIT AND Apache-2.0 AND CC-BY-3.0"
+engines.openidea = "^1.18"
+wasm = "dist/plugin.wasm"
+
+[[contributes.providers]]
+kinds = ["hover"]
+languages = ["php"]

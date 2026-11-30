@@ -1,0 +1,24 @@
+node_modules/
+target/
+dist/
+data/functions.json
+data/functions.rs
+data/coverage.json
+artifacts/
+staging/
+.research/
+.firecrawl/
+*.oiplugin
+
+# 本地 IDE、会话和内部实施记录不上传公开仓库。
+.idea/
+.openidea/
+.claude/
+docs/superpowers/
+
+# 本地凭据与环境配置。
+.env
+.env.*
+*.pem
+*.key
+credentials*.json

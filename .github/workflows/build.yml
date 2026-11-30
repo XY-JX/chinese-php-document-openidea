@@ -1,0 +1,116 @@
+name: 构建 OpenIDEA PHP 中文文档插件
+
+on:
+  workflow_dispatch:
+    inputs:
+      license_reviewed:
+        description: 已阅读 NOTICE.md，确认有权使用并向所选仓库及 Actions 上传历史文档数据
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chinese-php-document-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 确认数据许可检查点
+        env:
+          LICENSE_REVIEWED: ${{ inputs.license_reviewed }}
+        run: |
+          if [ "$LICENSE_REVIEWED" != "true" ]; then
+            printf '%s\n' '请先阅读 NOTICE.md；未确认历史数据使用许可，停止构建和上传。'
+            exit 1
+          fi
+
+      - name: 获取本仓库源码
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: 使用 Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: 安装纯 JavaScript 依赖并运行转换测试
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+
+      - name: 下载固定提交的中文存根并逐文件校验 Git blob
+        id: source
+        run: node scripts/fetch-data.mjs
+
+      - name: 生成静态中文文档表及覆盖率报告
+        env:
+          LIBRARY: ${{ steps.source.outputs.library }}
+        run: node scripts/build-docs.mjs --source "$LIBRARY" --out data
+
+      - name: 配置云端 Rust 工具链
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-wasip2
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: 测试 Rust 查询逻辑并构建 WASM
+        run: |
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cargo test --locked
+          cargo build --locked --release --target wasm32-wasip2
+
+      - name: 下载官方 OpenIDEA 0.1.55 打包工具
+        run: |
+          set -eu
+          TOOL_DIR=$(mktemp -d "$RUNNER_TEMP/openidea-cli.XXXXXX")
+          curl --fail --location --retry 3 --max-time 120 \
+            'https://github.com/l0ng-ai/openidea/releases/download/v0.1.55/openidea-plugin-linux-x86_64.gz' \
+            --output "$TOOL_DIR/openidea-plugin.gz"
+          gzip --decompress "$TOOL_DIR/openidea-plugin.gz"
+          chmod +x "$TOOL_DIR/openidea-plugin"
+          "$TOOL_DIR/openidea-plugin" --version
+          printf 'PLUGIN_CLI=%s\n' "$TOOL_DIR/openidea-plugin" >> "$GITHUB_ENV"
+          mkdir -p artifacts
+          sha256sum "$TOOL_DIR/openidea-plugin" > artifacts/build-tool.sha256
+
+      - name: 准备仅含运行文件和许可的发行目录
+        env:
+          APACHE_LICENSE: ${{ steps.source.outputs.apache }}
+        run: |
+          set -eu
+          mkdir -p staging/dist
+          cp plugin.toml LICENSE NOTICE.md README.md staging/
+          cp target/wasm32-wasip2/release/chinese_php_document.wasm staging/dist/plugin.wasm
+          printf '\n\n## Apache License 2.0 全文\n\n' >> staging/NOTICE.md
+          cat "$APACHE_LICENSE" >> staging/NOTICE.md
+          cp Cargo.lock artifacts/
+          cp data/coverage.json artifacts/
+          rustc --version > artifacts/toolchain.txt
+          cargo --version >> artifacts/toolchain.txt
+          printf '%s\n' 'OpenIDEA SDK: ba880dac06a921162ae71c0f402c3655096bb1c2' \
+            'php-doc: b1fc4033c7d43a48a6ba6919cc4c8d8a93ab4438' >> artifacts/toolchain.txt
+
+      - name: 官方检查、打包并再次检查最终安装包
+        run: |
+          set -eu
+          "$PLUGIN_CLI" check staging
+          "$PLUGIN_CLI" pack staging --out artifacts/local.chinese-php-document-0.1.0.oiplugin
+          "$PLUGIN_CLI" check artifacts/local.chinese-php-document-0.1.0.oiplugin
+          sha256sum artifacts/*.oiplugin > artifacts/SHA256SUMS
+
+      - name: 保存安装包、锁文件与验证报告
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chinese-php-document-openidea-0.1.0
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14

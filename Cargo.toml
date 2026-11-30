@@ -1,0 +1,22 @@
+[package]
+name = "chinese-php-document"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "OpenIDEA 原生离线 PHP 中文函数文档"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", rev = "ba880dac06a921162ae71c0f402c3655096bb1c2" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
