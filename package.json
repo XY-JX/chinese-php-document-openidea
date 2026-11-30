@@ -5,7 +5,7 @@
   "type": "module",
   "description": "OpenIDEA 原生离线 PHP 中文函数文档的数据构建工具",
   "scripts": {
-    "test": "node --test tests",
+    "test": "node --test",
     "build:docs": "node scripts/build-docs.mjs"
   },
   "engines": { "node": ">=20" },
