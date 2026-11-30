@@ -44,7 +44,8 @@ for (const filename of files) {
     throw new Error(`解析 ${relative} 失败；不能静默丢弃函数`, { cause: error });
   }
 }
-const index = buildIndex(entries);
+const duplicateFunctions = [];
+const index = buildIndex(entries, { onDuplicate: item => duplicateFunctions.push(item) });
 for (const name of ['strlen', 'strpos', 'array_map', 'json_encode', 'mb_strlen']) {
   if (!Object.hasOwn(index, name)) throw new Error(`缺失必要中文文档：${name}`);
 }
@@ -60,7 +61,8 @@ const out = path.resolve(values.out);
 await mkdir(out, { recursive: true });
 await writeFile(path.join(out, 'functions.json'), JSON.stringify(index, null, 2) + '\n', 'utf8');
 await writeFile(path.join(out, 'functions.rs'), rustTable(index), 'utf8');
-const report = { files: files.length, functions: Object.keys(index).length, abbreviated, normalizedFiles,
+const report = { files: files.length, declarations: entries.length, functions: Object.keys(index).length,
+  abbreviated, normalizedFiles, duplicateFunctions,
   sourceCommit: 'b1fc4033c7d43a48a6ba6919cc4c8d8a93ab4438',
   limitations: '历史 PHP 4/5/7 文档；不含类方法；不保证 PHP 8+ 新函数和签名完整。' };
 await writeFile(path.join(out, 'coverage.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');

@@ -93,19 +93,49 @@ export function rustTable(index) {
     + 'pub(crate) static DOCUMENTS: &[(&str, &str)] = &[\n' + rows.join('\n') + '\n];\n';
 }
 
-export function buildIndex(entries) {
+// 仅登记固定 b1fc4033 数据中逐组核对过的重复来源；不是全局忽略重复。
+const knownFunctionDuplicates = new Map([
+  ['cli_get_process_title', ['standard/basic.php', 'standard/standard_9.php']],
+  ['cli_set_process_title', ['standard/basic.php', 'standard/standard_9.php']],
+  ['is_iterable', ['Core/Core.php', 'SPL/SPL.php']],
+  ['socket_import_stream', ['sockets/sockets.php', 'standard/standard_8.php']],
+  ['strtr', ['standard/_standard_manual.php', 'standard/standard_1.php']],
+  ['cubrid_execute', ['cubrid/cubrid.php', 'cubrid/cubrid.php']],
+  ['session_set_save_handler', ['session/session.php', 'session/session.php']],
+  ['stream_context_set_option', ['standard/standard_6.php', 'standard/standard_6.php']],
+]);
+const compareText = (left, right) => left < right ? -1 : left > right ? 1 : 0;
+
+export function buildIndex(entries, { onDuplicate = () => {} } = {}) {
   const index = Object.create(null);
-  for (const row of [...entries].sort((a, b) => {
-    const left = a.name.toLowerCase();
-    const right = b.name.toLowerCase();
-    return left < right ? -1 : left > right ? 1 : 0;
-  })) {
+  const groups = new Map();
+  const ordered = [...entries].sort((a, b) => compareText(a.name.toLowerCase(), b.name.toLowerCase())
+    || compareText(a.source, b.source) || compareText(a.markdown, b.markdown));
+  for (const row of ordered) {
     const name = row.name.toLowerCase();
     if (!/^[a-z_][a-z0-9_]*$/.test(name) || ['__proto__', 'constructor', 'prototype'].includes(name)) {
       throw new Error(`不安全的函数名称：${name}`);
     }
-    if (Object.hasOwn(index, name)) throw new Error(`重复函数：${name}（${row.source}）`);
-    index[name] = { markdown: row.markdown, source: row.source };
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(row);
+  }
+  for (const [name, rows] of groups) {
+    if (rows.length === 1) {
+      index[name] = { markdown: rows[0].markdown, source: rows[0].source };
+      continue;
+    }
+    const actual = rows.map(row => row.source);
+    const expected = knownFunctionDuplicates.get(name)?.slice().sort();
+    if (!expected || expected.length !== actual.length || expected.some((source, i) => source !== actual[i])) {
+      throw new Error(`重复函数：${name}；来源或次数未登记：${actual.join('，')}`);
+    }
+    const sources = [...new Set(actual)];
+    const unique = [...new Map(rows.map(row => [row.markdown, row])).values()];
+    const markdown = unique.length === 1 ? unique[0].markdown
+      : `以下保留同名函数在历史存根中的不同声明与文档，不代表 PHP 可以重复定义该函数。\n\n`
+        + unique.map((row, i) => `### 历史变体 ${i + 1} · \`${row.source}\`\n\n${row.markdown}`).join('\n\n---\n\n');
+    index[name] = { markdown, source: rows[0].source, sources, variants: rows.length };
+    onDuplicate({ name, sources: [...sources], variants: rows.length });
   }
   return index;
 }

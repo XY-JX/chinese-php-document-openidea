@@ -20,6 +20,7 @@
 - 该副本的 `README.md` 与 `composer.json` 声明 Apache-2.0；保留其适用的声明、署名及 Apache License 2.0 要求。
 - 许可：https://www.apache.org/licenses/LICENSE-2.0 。云端打包时在本文件末尾附加 Apache-2.0 全文，该文本取自固定 OpenIDEA SDK 提交的 LICENSE。
 - 本项目的变更：仅提取顶层函数签名与关联注释形成静态表，不执行存根，不提取或展示类方法。对固定副本 `Reflection/Reflection.php` 中 `getFunctions()` 方法注释被嵌套文档破坏的已知问题，仅在内存中消除多余的注释定界符，保持声明、字符位置与行号；不改写原始下载文件。修补过的文件记录于 `coverage.json` 的 `normalizedFiles`，遇到不匹配的损坏模式仍报错，不静默跳过。
+- 本项目另外对固定副本中已逐组核对的 8 组重复函数来源进行归并：不同签名和正文按历史变体保留，完全一致的正文只展示一次，不将它们当作可同时执行的 PHP 定义。每组来源及原始变体数记录于 `coverage.json` 的 `duplicateFunctions`；未登记的重复、来源变化或次数异常继续报错，不以覆盖第一条或静默丢弃来通过构建。
 - 已核实当前 php-doc 完整树没有 NOTICE 文件；尚未确定被复制的历史 phpstorm-stubs 精确提交，不能声称已经找齐该历史来源的一切附加声明。
 
 ## 3. Chinese PHP Document / php-doc
