@@ -40,6 +40,16 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
 
+      - name: 下载官方中文译本与实体回退并校验哈希
+        id: source
+        run: node scripts/fetch-manual.mjs
+
+      - name: 生成静态中文文档表及覆盖率报告
+        env:
+          SOURCE: ${{ steps.source.outputs.source }}
+          EN_ENTITIES: ${{ steps.source.outputs.en_entities }}
+        run: node scripts/build-docs.mjs --source "$SOURCE" --en-entities "$EN_ENTITIES" --out data
+
       - name: 配置云端 Rust 工具链
         run: |
           rustup toolchain install stable --profile minimal --target wasm32-wasip2
@@ -80,9 +90,12 @@ jobs:
           printf '\n\n## Apache License 2.0 全文\n\n' >> staging/NOTICE.md
           cat "$RUNNER_TEMP/APACHE-2.0.txt" >> staging/NOTICE.md
           cp Cargo.lock artifacts/
+          cp data/coverage.json artifacts/
           rustc --version > artifacts/toolchain.txt
           cargo --version >> artifacts/toolchain.txt
-          printf '%s\n' 'OpenIDEA SDK: ba880dac06a921162ae71c0f402c3655096bb1c2' >> artifacts/toolchain.txt
+          printf '%s\n' 'OpenIDEA SDK: ba880dac06a921162ae71c0f402c3655096bb1c2' \
+            'php/doc-zh: 68527e1ddb0ac62a31cde2bd10c0095a3c10bc3c' \
+            'php/doc-en entities: c3020fde9f8101f72fec121f96873d7eb3e0f6a2' >> artifacts/toolchain.txt
 
       - name: 官方检查、打包并再次检查最终安装包
         env:
@@ -140,6 +153,6 @@ jobs:
             > "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG" \
             "local.chinese-php-document-${VERSION}.oiplugin" \
-            SHA256SUMS toolchain.txt Cargo.lock build-tool.sha256 \
+            SHA256SUMS coverage.json toolchain.txt Cargo.lock build-tool.sha256 \
             --verify-tag --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"

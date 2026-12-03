@@ -47,3 +47,10 @@ test('官方 Actions 均固定到已核对的 Node 24 版本', () => {
   ]) assert.ok(workflow.includes(sha), `缺少 Action 固定提交：${sha}`);
   assert.match(workflow, /node-version: '24'/);
 });
+
+test('文档构建走官方中文译本管线并随包保存覆盖率报告', () => {
+  assert.match(workflow, /node scripts\/fetch-manual\.mjs/);
+  assert.match(workflow, /node scripts\/build-docs\.mjs --source "\$SOURCE" --en-entities "\$EN_ENTITIES" --out data/);
+  assert.match(workflow, /cp data\/coverage\.json artifacts\//);
+  assert.match(workflow, /php\/doc-zh/);
+});

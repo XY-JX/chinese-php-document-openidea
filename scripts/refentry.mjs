@@ -1,0 +1,452 @@
+// DocBook 函数页（refentry）解析与 Markdown 渲染。
+// 布局：中文标题置顶 → 签名 → 官方中文章节（说明/参数/返回值/示例/注释/参见）→ 手册入口。
+
+import { DOMParser } from '@xmldom/xmldom';
+
+export const MANUAL_ZH = 'https://www.php.net/manual/zh';
+
+const SECTION_ORDER = ['description', 'parameters', 'returnvalues', 'examples', 'notes', 'seealso'];
+const SECTION_FALLBACK = {
+  description: '说明', parameters: '参数', returnvalues: '返回值',
+  examples: '示例', notes: '注释', seealso: '参见',
+};
+const NOTE_LABELS = { note: '注意', warning: '警告', caution: '小心', tip: '提示', important: '重要' };
+const BLOCK_TAGS = new Set([
+  'variablelist', 'itemizedlist', 'orderedlist', 'simplelist', 'note', 'warning', 'caution',
+  'tip', 'important', 'programlisting', 'screen', 'example', 'informalexample',
+  'table', 'informaltable', 'segmentedlist',
+]);
+const CODE_TAGS = new Set([
+  'parameter', 'type', 'constant', 'literal', 'classname', 'methodname', 'function',
+  'exceptionname', 'interfacename', 'enumname', 'varname', 'filename', 'command',
+  'userinput', 'computeroutput', 'code', 'envar', 'option', 'property', 'modifier',
+]);
+
+export function parseXml(text, source) {
+  let error;
+  const doc = new DOMParser({
+    onError(level, message) { if (level === 'error' || level === 'fatalError') error = new Error(`${source}: ${message}`); },
+  }).parseFromString(text, 'application/xml');
+  if (error) throw error;
+  return doc;
+}
+
+export function collectIds(doc, index) {
+  const visit = node => {
+    if (node.nodeType === 1) {
+      const id = node.getAttribute?.('xml:id');
+      if (id) index.set(id, node);
+    }
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1) visit(child);
+    }
+  };
+  visit(doc.documentElement ?? doc);
+  return index;
+}
+
+const XPOINTER_CALL = /^(?:xmlns\([^)]*\)\s*)?xpointer\((.+)\)$/;
+const ID_REFSECT = /^id\('([^']+)'\)\/db:refsect1\[@role='([^']+)'\](\/\*|\/\.)?$/;
+// id(...)/refsect1[@role=...]//db:elem[db:sub[text()='v']] 或再深一层 db:sub2[text()='v']。
+const ID_PREDICATE = /^id\('([^']+)'\)\/db:refsect1\[@role='([^']+)'\]\/\/db:(\w+)\[db:(\w+)(?:\[db:(\w+)\[text\(\)='([^']+)'\]\]|\[text\(\)='([^']+)'\])\]\/\.$/;
+// id(...)/refsect1[@role=...]//db:elem/. —— 全部同名后代。
+const ID_DESCENDANT = /^id\('([^']+)'\)\/db:refsect1\[@role='([^']+)'\]\/\/db:(\w+)\/\.$/;
+const BARE_ID = /^[\w.-]+$/;
+
+function findSections(root, role) {
+  const sections = [];
+  const scan = node => {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType !== 1) continue;
+      if (child.localName === 'refsect1' && (!role || child.getAttribute('role') === role)) sections.push(child);
+      else scan(child);
+    }
+  };
+  scan(root);
+  return sections;
+}
+
+// 解析函数页里的 xi:include：裸名 ID、id(...)/refsect1[@role=...]（可带 /*）、
+// 以及 id(...)/refsect1[...]//db:varlistentry[term/parameter=text()] 定位单个参数项。
+export function resolveIncludes(doc, idIndex) {
+  let resolved = 0;
+  const includes = [];
+  const walk = node => {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType !== 1) continue;
+      if (child.nodeName === 'xi:include' || child.localName === 'include') includes.push(child);
+      else walk(child);
+    }
+  };
+  walk(doc.documentElement ?? doc);
+  for (const inc of includes) {
+    const rawPointer = inc.getAttribute('xpointer') ?? '';
+    const xpointer = rawPointer.match(XPOINTER_CALL)?.[1] ?? rawPointer;
+    let target = null;
+    const predicate = xpointer.match(ID_PREDICATE);
+    const descendant = predicate ?? xpointer.match(ID_DESCENDANT);
+    const refsect = descendant ?? xpointer.match(ID_REFSECT);
+    if (predicate) {
+      const root = idIndex.get(predicate[1]);
+      const section = root && findSections(root, predicate[2])[0];
+      if (section) {
+        const [, , , elem, sub, sub2, valNested, valDirect] = predicate;
+        const wanted = valNested ?? valDirect;
+        const found = [];
+        const scan = node => {
+          for (let child = node.firstChild; child; child = child.nextSibling) {
+            if (child.nodeType !== 1) continue;
+            if (child.localName === elem) {
+              const branch = findFirst(child, sub);
+              const text = (sub2 ? findFirst(branch, sub2) : branch)?.textContent ?? '';
+              if (text.trim() === wanted) found.push(child);
+            } else scan(child);
+          }
+        };
+        scan(section);
+        target = found;
+      }
+    } else if (descendant) {
+      const root = idIndex.get(descendant[1]);
+      const section = root && findSections(root, descendant[2])[0];
+      if (section) {
+        const found = [];
+        const scan = node => {
+          for (let child = node.firstChild; child; child = child.nextSibling) {
+            if (child.nodeType !== 1) continue;
+            if (child.localName === descendant[3]) found.push(child);
+            else scan(child);
+          }
+        };
+        scan(section);
+        target = found;
+      }
+    } else if (refsect) {
+      const root = idIndex.get(refsect[1]);
+      const sections = root ? findSections(root, refsect[2]) : [];
+      target = sections.flatMap(section => {
+        if (refsect[3] !== '/*') return [section];
+        const kids = [];
+        for (let child = section.firstChild; child; child = child.nextSibling) {
+          if (child.nodeType === 1) kids.push(child);
+        }
+        return kids;
+      });
+    } else if (BARE_ID.test(xpointer) && idIndex.has(xpointer)) {
+      target = [idIndex.get(xpointer)];
+    }
+    if (!target?.length) throw new Error(`无法解析 xi:include：${rawPointer}`);
+    const parent = inc.parentNode;
+    for (const node of target) {
+      parent.insertBefore(node.cloneNode(true), inc);
+      resolved += 1;
+    }
+    parent.removeChild(inc);
+  }
+  return resolved;
+}
+
+function escapeText(value) {
+  return value
+    .replace(/([\\`*_[\]<>])/g, '\\$1')
+    .replace(/!(\\?\[)/g, '\\!$1');
+}
+
+function collapse(value) {
+  return value.replace(/[\t\r\n]+/g, ' ').replace(/ {2,}/g, ' ');
+}
+
+function code(text) {
+  const clean = text.trim();
+  const fence = clean.includes('`') ? '``' : '`';
+  return `${fence}${clean}${fence}`;
+}
+
+function manualUrl(linkend) {
+  return `${MANUAL_ZH}/${linkend}.php`;
+}
+
+function inline(node, ctx = {}) {
+  let out = '';
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3) { out += escapeText(collapse(child.data)); continue; }
+    if (child.nodeType !== 1) continue;
+    const name = child.localName ?? child.nodeName;
+    if (name === 'br') { out += '\n'; continue; }
+    if (name === 'link' || name === 'a') {
+      const linkend = child.getAttribute('linkend');
+      const href = child.getAttribute('xlink:href') ?? child.getAttribute('href');
+      const text = inline(child, ctx);
+      if (linkend) out += `[${text}](${manualUrl(linkend)})`;
+      else if (href?.startsWith(`${MANUAL_ZH}/`)) out += `[${text}](${href})`;
+      else out += text;
+      continue;
+    }
+    if (name === 'xref') {
+      const linkend = child.getAttribute('linkend');
+      const text = inline(child, ctx) || (linkend ? linkend.split('.').pop() : '');
+      out += linkend ? `[${text}](${manualUrl(linkend)})` : text;
+      continue;
+    }
+    if (name === 'type' && child.getAttribute('class') === 'union') {
+      const parts = [];
+      for (let t = child.firstChild; t; t = t.nextSibling) {
+        if (t.nodeType === 1) parts.push(inline(t, ctx).trim());
+      }
+      out += code(parts.filter(Boolean).join('|'));
+      continue;
+    }
+    if (CODE_TAGS.has(name)) {
+      out += code(child.textContent ?? '');
+      continue;
+    }
+    if (name === 'replaceable' || name === 'emphasis') {
+      out += `*${inline(child, ctx).trim()}*`;
+      continue;
+    }
+    out += inline(child, ctx);
+  }
+  return out;
+}
+
+function codeFence(language, text) {
+  const body = text.replace(/^\s*\n/, '').replace(/\n\s*$/, '');
+  const fence = '`'.repeat(Math.max(3, ...[...body.matchAll(/`+/g)].map(m => m[0].length + 1)));
+  return `${fence}${language}\n${body}\n${fence}`;
+}
+
+function blocks(node, ctx = {}) {
+  const out = [];
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3) continue;
+    if (child.nodeType !== 1) continue;
+    out.push(...block(child, ctx));
+  }
+  return out;
+}
+
+function block(node, ctx = {}) {
+  const name = node.localName ?? node.nodeName;
+  if (name === 'title') {
+    const text = inline(node, ctx).trim();
+    return text ? [`**${text}**`] : [];
+  }
+  if (name === 'para' || name === 'simpara' || name === 'formalpara') {
+    let hasBlock = false;
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1 && BLOCK_TAGS.has(child.localName ?? child.nodeName)) { hasBlock = true; break; }
+    }
+    if (!hasBlock) {
+      const text = inline(node, ctx).trim();
+      return text ? [text] : [];
+    }
+    // para 内混有块级内容（变量表、示例、注释等）：按块拆开渲染。
+    const out = [];
+    let run = [];
+    const flush = () => {
+      if (!run.length) return;
+      const span = node.ownerDocument.createElement('span');
+      for (const n of run) span.appendChild(n.cloneNode(true));
+      const text = inline(span, ctx).trim();
+      if (text) out.push(text);
+      run = [];
+    };
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1 && BLOCK_TAGS.has(child.localName ?? child.nodeName)) {
+        flush();
+        out.push(...block(child, ctx));
+      } else if (child.nodeType === 1 || child.nodeType === 3) {
+        run.push(child);
+      }
+    }
+    flush();
+    return out;
+  }
+  if (name === 'programlisting') return [codeFence(node.getAttribute('role') === 'php' ? 'php' : '', node.textContent ?? '')];
+  if (name === 'screen') return [codeFence('', node.textContent ?? '')];
+  if (name === 'note' || name === 'warning' || name === 'caution' || name === 'tip' || name === 'important') {
+    const label = NOTE_LABELS[name];
+    const inner = blocks(node, ctx);
+    if (!inner.length) return [];
+    const [first, ...rest] = inner;
+    return [`> **${label}**：${first}`, ...rest.map(line => `> ${line}`)];
+  }
+  if (name === 'itemizedlist' || name === 'orderedlist') {
+    const marker = name === 'itemizedlist' ? '-' : '1.';
+    const lines = [];
+    for (let item = node.firstChild; item; item = item.nextSibling) {
+      if (item.nodeType === 1 && item.localName === 'listitem') {
+        const inner = blocks(item, ctx);
+        if (!inner.length) continue;
+        const [first, ...rest] = inner;
+        lines.push([`${marker} ${first}`, ...rest.map(line => `  ${line}`)].join('\n'));
+      }
+    }
+    return lines;
+  }
+  if (name === 'simplelist') {
+    const members = [];
+    for (let item = node.firstChild; item; item = item.nextSibling) {
+      if (item.nodeType === 1 && item.localName === 'member') {
+        const text = ctx.seealso ? seealsoMember(item) : inline(item, ctx).trim();
+        if (text) members.push(text);
+      }
+    }
+    if (!members.length) return [];
+    return [ctx.seealso ? members.map(m => `- ${m}`).join('\n') : members.join(' · ')];
+  }
+  if (name === 'variablelist') {
+    const entries = [];
+    for (let entry = node.firstChild; entry; entry = entry.nextSibling) {
+      if (entry.nodeType !== 1 || entry.localName !== 'varlistentry') continue;
+      let term = '';
+      const body = [];
+      for (let part = entry.firstChild; part; part = part.nextSibling) {
+        if (part.nodeType !== 1) continue;
+        if (part.localName === 'term') term = inline(part, ctx).trim();
+        else body.push(...blocks(part, ctx));
+      }
+      if (!term && !body.length) continue;
+      const [first, ...rest] = body;
+      const head = first === undefined ? `- ${term}` : `- ${term}：${first}`.replace(/：\s*$/, '');
+      entries.push([head, ...rest.map(line => `  ${line}`)].join('\n'));
+    }
+    return entries;
+  }
+  if (name === 'example' || name === 'informalexample') return blocks(node, ctx);
+  if (name === 'mediaobject' || name === 'imageobject' || name === 'imagedata') return [];
+  if (name === 'xi:include') return [];
+  const inner = blocks(node, ctx);
+  return inner.length ? inner : [];
+}
+
+function seealsoMember(member) {
+  for (let child = member.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 1 && child.localName === 'function') {
+      const name = (child.textContent ?? '').trim();
+      return `[${code(name)}](${manualUrl(`function.${name.replaceAll('_', '-')}`)})`;
+    }
+    if (child.nodeType === 1 && child.localName === 'link') {
+      const linkend = child.getAttribute('linkend');
+      const text = inline(child).trim();
+      return linkend ? `[${text}](${manualUrl(linkend)})` : text;
+    }
+  }
+  return inline(member).trim();
+}
+
+function renderSynopsis(syn) {
+  let name = '';
+  const params = [];
+  let returnType = '';
+  const typeOf = node => {
+    if (node.getAttribute?.('class') === 'union') {
+      const parts = [];
+      for (let t = node.firstChild; t; t = t.nextSibling) {
+        if (t.nodeType === 1) {
+          const part = typeOf(t);
+          if (part) parts.push(part);
+        }
+      }
+      return parts.join('|');
+    }
+    return (node.textContent ?? '').trim();
+  };
+  for (let child = syn.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType !== 1) continue;
+    const tag = child.localName ?? child.nodeName;
+    if (tag === 'methodname') name = (child.textContent ?? '').trim();
+    else if (tag === 'type' && !name) returnType = typeOf(child);
+    else if (tag === 'void' && !name) returnType = 'void';
+    else if (tag === 'methodparam') {
+      const optional = child.getAttribute('choice') === 'opt';
+      let type = '';
+      let param = '';
+      let initial = '';
+      for (let part = child.firstChild; part; part = part.nextSibling) {
+        if (part.nodeType !== 1) continue;
+        const ptag = part.localName ?? part.nodeName;
+        if (ptag === 'type') type = typeOf(part);
+        else if (ptag === 'parameter' || ptag === 'replaceable') param = (part.textContent ?? '').trim();
+        else if (ptag === 'initializer') initial = (part.textContent ?? '').trim();
+      }
+      const pieces = [];
+      if (type) pieces.push(type);
+      pieces.push(param ? `$${param}` : '_');
+      let rendered = pieces.join(' ');
+      if (initial) rendered += ` = ${initial}`;
+      else if (optional) rendered += ' = null';
+      params.push(rendered);
+    } else if (tag === 'varargs') params.push('...');
+  }
+  const signature = `${name}(${params.join(', ')})`;
+  return returnType ? `${signature}: ${returnType}` : signature;
+}
+
+export function renderEntry(doc) {
+  const root = doc.documentElement ?? doc;
+  const refentry = root.localName === 'refentry' ? root : findFirst(root, 'refentry');
+  if (!refentry) throw new Error('缺少 refentry');
+  const namediv = findFirst(refentry, 'refnamediv');
+  const refname = namediv ? (findFirst(namediv, 'refname')?.textContent ?? '').trim() : '';
+  const purpose = namediv ? inline(findFirst(namediv, 'refpurpose') ?? namediv).trim() : '';
+  if (!refname) throw new Error('缺少 refname');
+
+  const sections = [];
+  const collect = node => {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType !== 1) continue;
+      if (child.localName === 'refsect1') sections.push(child);
+      else collect(child);
+    }
+  };
+  collect(refentry);
+
+  const synopsis = findFirst(refentry, 'methodsynopsis');
+  const signature = synopsis ? renderSynopsis(synopsis) : '';
+
+  const parts = [];
+  if (purpose) parts.push(`**${purpose}**`);
+  if (signature) parts.push(codeFence('php', signature));
+
+  for (const role of SECTION_ORDER) {
+    for (const section of sections.filter(s => s.getAttribute('role') === role)) {
+      const title = findFirst(section, 'title')?.textContent?.trim() || SECTION_FALLBACK[role];
+      const lines = [];
+      for (let child = section.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType !== 1 || (child.localName ?? child.nodeName) === 'title') continue;
+        lines.push(...block(child, { seealso: role === 'seealso' }));
+      }
+      if (!lines.length) continue;
+      parts.push(`### ${title}`, lines.join('\n\n'));
+    }
+  }
+
+  const id = refentry.getAttribute('xml:id') ?? `function.${refname.replaceAll('_', '-')}`;
+  parts.push(`[PHP 官方中文手册](${manualUrl(id)})`);
+  return { name: refname.toLowerCase(), title: purpose, markdown: parts.join('\n\n') };
+}
+
+function findFirst(node, localName) {
+  if (!node) return null;
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 1) {
+      if ((child.localName ?? child.nodeName) === localName) return child;
+      const found = findFirst(child, localName);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+// 生成 Rust 静态表；动态围栏避免文档内容提前闭合原始字符串。
+export function rustTable(rows) {
+  const raw = value => {
+    let hashes = '#';
+    while (value.includes(`"${hashes}`)) hashes += '#';
+    return `r${hashes}"${value.replaceAll('\r', '')}"${hashes}`;
+  };
+  const lines = rows.map(([name, markdown]) => `    (${JSON.stringify(name)}, ${raw(markdown)}),`);
+  return '// 自动生成，请勿手工编辑。数据来源与许可见 NOTICE.md。\n'
+    + 'pub(crate) static DOCUMENTS: &[(&str, &str)] = &[\n' + lines.join('\n') + '\n];\n';
+}
