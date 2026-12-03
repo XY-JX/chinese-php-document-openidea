@@ -145,6 +145,19 @@ pub fn function_at(source: &str, line: u32, character: u32) -> Option<Call> {
     Some(Call { name: name.to_ascii_lowercase(), start: token.start, end: token.end })
 }
 
+/// 任意标识符（含 `->method`、`::method`、类名等）的单词定位，不限于全局函数调用。
+pub fn word_at(source: &str, line: u32, character: u32) -> Option<Call> {
+    let offset = byte_offset(source, line, character)?;
+    let tokens = tokens(source);
+    let token = tokens.iter().find(|t| t.start <= offset && offset < t.end && t.word)?;
+    let name = source.get(token.start..token.end)?;
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+        return None;
+    }
+    Some(Call { name: name.to_string(), start: token.start, end: token.end })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +168,14 @@ mod tests {
         let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
         let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
         function_at(source, line, column)
+    }
+
+    fn at_word(source: &str, needle: &str) -> Option<Call> {
+        let offset = source.rfind(needle).unwrap();
+        let prefix = &source[..offset];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+        let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+        word_at(source, line, column)
     }
 
     #[test]
@@ -215,6 +236,15 @@ mod tests {
     fn comments_do_not_hide_disallowed_predecessors() {
         assert!(at("<?php $x -> /* 注释 */ strlen('x');", "strlen").is_none());
         assert!(at("<?php function /* 注释 */ &strlen($x) {}", "strlen").is_none());
+    }
+
+    #[test]
+    fn word_at_finds_methods_classes_and_plain_names() {
+        assert_eq!(at_word("<?php $x->post();", "post").unwrap().name, "post");
+        assert_eq!(at_word("<?php Login::run();", "Login").unwrap().name, "Login");
+        assert_eq!(at_word("<?php Login::run();", "run").unwrap().name, "run");
+        assert_eq!(at_word("<?php strlen('x');", "strlen").unwrap().name, "strlen");
+        assert!(at_word("<?php 'post()';", "post()").is_none());
     }
 
     #[test]

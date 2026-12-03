@@ -1,5 +1,6 @@
 mod call;
 mod settings_sync;
+mod source_docs;
 
 use openidea_plugin::hover::{Document, Hover, HoverProvider};
 use openidea_plugin::host::Project;
@@ -15,6 +16,16 @@ const MAX_MARKDOWN: usize = 60 * 1024;
 const SETTING_HIDE_LSP: &str = "hideLspHover";
 const SETTINGS_PATH: &str = ".openidea/settings.toml";
 const ATTRIBUTION: &str = "\n\n---\nPHP 手册中文译本 · PHP Documentation Group 与中文翻译小组（CC BY 3.0+）\n\n内容取自官方仓库 php/doc-zh 的对应函数页；签名与行为以当前官方手册为准。";
+
+/// PHP 关键字：不为这些词生成源码悬浮。
+const PHP_KEYWORDS: &[&str] = &[
+    "if", "else", "elseif", "foreach", "function", "return", "class", "new", "echo", "print",
+    "include", "include_once", "require", "require_once", "while", "for", "switch", "case",
+    "default", "break", "continue", "try", "catch", "finally", "throw", "yield", "match", "fn",
+    "const", "static", "public", "private", "protected", "abstract", "final", "interface",
+    "trait", "enum", "use", "namespace", "global", "isset", "unset", "empty", "list", "array",
+    "exit", "die", "clone", "instanceof", "and", "or", "xor", "as", "do", "goto", "declare",
+];
 
 #[derive(Default)]
 struct ChinesePhpDocument;
@@ -40,6 +51,40 @@ fn hover_content(name: &str, translated: Option<&str>, hide_lsp: bool, builtin: 
         None if hide_lsp && builtin => Some(fallback_markdown(name)),
         None => None,
     }
+}
+
+/// 开关开启时为框架/自定义符号生成悬浮：查项目符号索引，取定义行与 docblock。
+fn source_hover(doc_path: &str, name: &str) -> Option<String> {
+    let projects = host::projects().ok()?;
+    let project = projects.iter()
+        .find(|p| p.root().ok().is_some_and(|root| doc_path.starts_with(&root)))
+        .or_else(|| projects.first())?;
+    let root = project.root().unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for symbol in project.symbols(name, 8).ok()?.iter()
+        .filter(|s| s.name.eq_ignore_ascii_case(name)).take(3) {
+        let relative = symbol.location.path.strip_prefix(&root)
+            .unwrap_or(&symbol.location.path).trim_start_matches(['/', '\\']);
+        let marker = format!("{relative}:{}", symbol.location.range.start.line);
+        if seen.contains(&marker) { continue; }
+        seen.push(marker);
+        let source = project.read_file(relative).ok()?;
+        let definition = source_docs::extract_definition(&source, name)?;
+        let label = match &symbol.container {
+            Some(container) if !container.is_empty() => format!("{container}::{}", symbol.name),
+            _ => symbol.name.clone(),
+        };
+        let mut block = format!("**`{label}`** · {}\n\n```php\n{}\n```", symbol.kind, definition.signature);
+        if let Some(doc) = definition.doc {
+            let brief: Vec<&str> = doc.lines().take(8).collect();
+            block.push_str(&format!("\n\n{}", brief.join("\n")));
+        }
+        block.push_str(&format!("\n\n`{relative}`"));
+        parts.push(block);
+    }
+    if parts.is_empty() { return None; }
+    Some(format!("**来自项目源码**\n\n{}", parts.join("\n\n---\n\n")))
 }
 
 fn sync_project(project: &Project, hide: bool) {
@@ -103,19 +148,34 @@ impl Plugin for ChinesePhpDocument {
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
         if doc.language != "php" || doc.text.len() > MAX_DOCUMENT { return None; }
-        let call = call::function_at(&doc.text, at.line, at.character)?;
         let hide_lsp = host::setting_bool(SETTING_HIDE_LSP).unwrap_or(false);
-        let markdown = hover_content(
-            &call.name,
-            document_for(&call.name),
-            hide_lsp,
-            is_builtin(&call.name),
-        )?;
-        if markdown.len() > MAX_MARKDOWN { return None; }
-        Some(Hover::new(markdown).range(Range {
-            start: text::position(&doc.text, call.start),
-            end: text::position(&doc.text, call.end),
-        }))
+        if let Some(call) = call::function_at(&doc.text, at.line, at.character) {
+            if let Some(markdown) = hover_content(
+                &call.name,
+                document_for(&call.name),
+                hide_lsp,
+                is_builtin(&call.name),
+            ) {
+                if markdown.len() > MAX_MARKDOWN { return None; }
+                return Some(Hover::new(markdown).range(Range {
+                    start: text::position(&doc.text, call.start),
+                    end: text::position(&doc.text, call.end),
+                }));
+            }
+        }
+        if hide_lsp {
+            let word = call::word_at(&doc.text, at.line, at.character)?;
+            if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
+                return None;
+            }
+            let markdown = source_hover(&doc.path, &word.name)?;
+            if markdown.len() > MAX_MARKDOWN { return None; }
+            return Some(Hover::new(markdown).range(Range {
+                start: text::position(&doc.text, word.start),
+                end: text::position(&doc.text, word.end),
+            }));
+        }
+        None
     }
 }
 

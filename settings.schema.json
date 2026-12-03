@@ -4,7 +4,7 @@
       "type": "boolean",
       "title": "隐藏系统悬浮，只显示中文文档",
       "default": false,
-      "description": "打开后移除 PHP 语言服务器的 hover 能力（写入项目 .openidea/settings.toml，重新打开项目生效）。未收录中文翻译的内置函数将显示官方手册入口作为兜底；用户自定义函数将不再有悬浮提示。"
+      "description": "打开后移除 PHP 语言服务器的 hover 能力（写入项目 .openidea/settings.toml，重新打开项目生效）。内置函数只显示中文文档（未收录翻译的显示官方手册入口）；框架、类与自定义函数改为显示项目源码中的定义与注释。"
     }
   }
 }
