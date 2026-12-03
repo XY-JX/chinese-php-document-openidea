@@ -5,12 +5,6 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      license_reviewed:
-        description: 已阅读 NOTICE.md，确认有权使用并向所选仓库及 Actions 上传历史文档数据
-        type: boolean
-        required: true
-        default: false
 
 permissions:
   contents: read
@@ -26,29 +20,6 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: 确认数据许可检查点
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          LICENSE_REVIEWED: ${{ inputs.license_reviewed }}
-          TAG_LICENSE_REVIEWED: ${{ vars.LEGACY_DOCS_LICENSE_REVIEWED }}
-        run: |
-          set -eu
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ "$LICENSE_REVIEWED" != "true" ]; then
-              printf '%s\n' '请先阅读 NOTICE.md，并勾选手动构建的许可确认项。'
-              exit 1
-            fi
-          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
-            if [ "$TAG_LICENSE_REVIEWED" != "true" ]; then
-              printf '%s\n' 'tag 构建需先核对 NOTICE.md，再设置仓库 Actions variable LEGACY_DOCS_LICENSE_REVIEWED=true。'
-              exit 1
-            fi
-          else
-            printf '%s\n' '只接受手动构建或版本 tag push。'
-            exit 1
-          fi
-
       - name: 获取本仓库源码
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 / Node 24
         with:
@@ -68,15 +39,6 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
-
-      - name: 下载固定提交的中文存根并逐文件校验 Git blob
-        id: source
-        run: node scripts/fetch-data.mjs
-
-      - name: 生成静态中文文档表及覆盖率报告
-        env:
-          LIBRARY: ${{ steps.source.outputs.library }}
-        run: node scripts/build-docs.mjs --source "$LIBRARY" --out data
 
       - name: 配置云端 Rust 工具链
         run: |
@@ -106,21 +68,21 @@ jobs:
           sha256sum "$TOOL_DIR/openidea-plugin" > artifacts/build-tool.sha256
 
       - name: 准备仅含运行文件和许可的发行目录
-        env:
-          APACHE_LICENSE: ${{ steps.source.outputs.apache }}
         run: |
           set -eu
           mkdir -p staging/dist
           cp plugin.toml LICENSE NOTICE.md README.md staging/
           cp target/wasm32-wasip2/release/chinese_php_document.wasm staging/dist/plugin.wasm
+          curl --fail --location --retry 3 --max-time 60 \
+            'https://raw.githubusercontent.com/l0ng-ai/openidea/ba880dac06a921162ae71c0f402c3655096bb1c2/LICENSE' \
+            --output "$RUNNER_TEMP/APACHE-2.0.txt"
+          grep -q 'Apache License' "$RUNNER_TEMP/APACHE-2.0.txt"
           printf '\n\n## Apache License 2.0 全文\n\n' >> staging/NOTICE.md
-          cat "$APACHE_LICENSE" >> staging/NOTICE.md
+          cat "$RUNNER_TEMP/APACHE-2.0.txt" >> staging/NOTICE.md
           cp Cargo.lock artifacts/
-          cp data/coverage.json artifacts/
           rustc --version > artifacts/toolchain.txt
           cargo --version >> artifacts/toolchain.txt
-          printf '%s\n' 'OpenIDEA SDK: ba880dac06a921162ae71c0f402c3655096bb1c2' \
-            'php-doc: b1fc4033c7d43a48a6ba6919cc4c8d8a93ab4438' >> artifacts/toolchain.txt
+          printf '%s\n' 'OpenIDEA SDK: ba880dac06a921162ae71c0f402c3655096bb1c2' >> artifacts/toolchain.txt
 
       - name: 官方检查、打包并再次检查最终安装包
         env:
@@ -174,11 +136,10 @@ jobs:
             '本次产物已通过云端测试、WASM 编译和 OpenIDEA 官方插件包检查。' \
             '请下载 .oiplugin，在 OpenIDEA 中通过“从磁盘安装插件”安装。' \
             '' \
-            '文档来自历史 PHP 4/5/7 存根，不保证 PHP 8+ 内容完整；实际 IDE 悬浮效果仍须验证。' \
-            '第三方文档来源和许可说明保留在安装包的 NOTICE.md。' \
+            '文档来源与署名说明保留在安装包的 NOTICE.md。' \
             > "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG" \
             "local.chinese-php-document-${VERSION}.oiplugin" \
-            SHA256SUMS coverage.json toolchain.txt Cargo.lock build-tool.sha256 \
+            SHA256SUMS toolchain.txt Cargo.lock build-tool.sha256 \
             --verify-tag --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"

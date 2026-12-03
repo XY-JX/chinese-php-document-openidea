@@ -11,12 +11,6 @@ test('自动触发仅限版本 tag，并保留手动入口', () => {
   assert.doesNotMatch(workflow, /^\s+branches:/m);
 });
 
-test('tag 许可使用仓库变量，手动构建仍检查输入', () => {
-  assert.match(workflow, /vars\.LEGACY_DOCS_LICENSE_REVIEWED/);
-  assert.match(workflow, /inputs\.license_reviewed/);
-  assert.match(workflow, /EVENT_NAME.*workflow_dispatch/);
-});
-
 test('只有依赖成功构建的 tag 发布任务拥有写权限', () => {
   assert.ok(release, '缺少独立 release job');
   assert.match(release, /needs: build/);
