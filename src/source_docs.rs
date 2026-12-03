@@ -10,7 +10,8 @@ pub struct Definition {
 pub struct DocComment {
     pub summary: String,
     pub params: Vec<(String, String)>,
-    pub returns: Option<String>,
+    /// (返回类型, 描述)。
+    pub returns: Option<(String, String)>,
     pub extra: Vec<String>,
 }
 
@@ -101,7 +102,12 @@ pub fn parse_docblock(raw: &[String]) -> DocComment {
         }
         if let Some(rest) = text.strip_prefix("@return") {
             let trimmed = rest.trim();
-            returns = Some(trimmed.to_string());
+            // 首词为返回类型；泛型内含空格（如 array<int, string>）时不拆。
+            let (kind, desc) = match trimmed.split_once(' ') {
+                Some((head, tail)) if !head.ends_with(',') => (head.to_string(), tail.trim().to_string()),
+                _ => (trimmed.to_string(), String::new()),
+            };
+            returns = Some((kind, desc));
             continue;
         }
         if text.starts_with('@') {
@@ -150,7 +156,7 @@ mod tests {
         let doc = def.doc.unwrap();
         assert_eq!(doc.summary, "发送验证码");
         assert_eq!(doc.params, vec![("string $to".to_string(), "目标邮箱".to_string())]);
-        assert_eq!(doc.returns.as_deref(), Some("void"));
+        assert_eq!(doc.returns, Some(("void".to_string(), String::new())));
         assert!(doc.extra.is_empty());
     }
 
@@ -170,7 +176,7 @@ mod tests {
         assert_eq!(doc.summary, "api返回失败");
         assert_eq!(doc.params.len(), 2);
         assert_eq!(doc.params[1], ("int $code".to_string(), "错误码".to_string()));
-        assert_eq!(doc.returns.as_deref(), Some("Response 响应体"));
+        assert_eq!(doc.returns, Some(("Response".to_string(), "响应体".to_string())));
         assert_eq!(doc.extra, vec!["@see apiOk()".to_string()]);
     }
 

@@ -118,9 +118,23 @@ fn render_source_block(container: &Option<String>, definition: &source_docs::Def
             if !doc.params.is_empty() {
                 let chips: Vec<String> = doc.params.iter().map(|(head, _)| format!("`{head}`")).collect();
                 parts.push(format!("参数：{}", chips.join(" · ")));
+                // 有描述时补全参数说明；速览 chips 保留一行。
+                if doc.params.iter().any(|(_, desc)| !desc.is_empty()) {
+                    let rows: Vec<String> = doc.params.iter()
+                        .map(|(head, desc)| {
+                            if desc.is_empty() { format!("- `{head}`") } else { format!("- `{head}`：{desc}") }
+                        })
+                        .collect();
+                    parts.push(format!("### 参数\n\n{}", rows.join("\n")));
+                }
             }
-            for extra in &doc.extra {
-                parts.push(format!("- {extra}"));
+            if let Some((kind, desc)) = &doc.returns {
+                let line = if desc.is_empty() { format!("返回 `{kind}`。") } else { format!("返回 `{kind}`：{desc}") };
+                parts.push(format!("### 返回值\n\n{line}"));
+            }
+            if !doc.extra.is_empty() {
+                let rows: Vec<String> = doc.extra.iter().map(|extra| format!("- {extra}")).collect();
+                parts.push(rows.join("\n"));
             }
         }
         None => {}
@@ -321,5 +335,46 @@ mod tests {
         let content = pick_content("strlen", Some("正文"), Some("English body"), true, true).unwrap();
         assert!(content.starts_with("正文"));
         assert!(!content.contains("English body"));
+    }
+
+    #[test]
+    fn source_card_includes_full_doc_comments() {
+        let definition = source_docs::Definition {
+            signature: "function apiReturn(array $data = []): Response".to_string(),
+            doc: Some(source_docs::DocComment {
+                summary: "接口统一返回".to_string(),
+                params: vec![
+                    ("array $data".to_string(), "返回数据".to_string()),
+                    ("int $code".to_string(), String::new()),
+                ],
+                returns: Some(("Response".to_string(), "响应体".to_string())),
+                extra: vec!["@see apiOk()".to_string()],
+            }),
+        };
+        let card = render_source_block(&Some("app\\functions".to_string()), &definition, "app/functions.php");
+        assert!(card.starts_with("**`app\\functions`**"));
+        assert!(card.contains("```php\n<?php\nfunction apiReturn(array $data = []): Response {}\n```"));
+        assert!(card.contains("**接口统一返回**"));
+        assert!(card.contains("### 参数\n\n- `array $data`：返回数据\n- `int $code`"));
+        assert!(card.contains("### 返回值\n\n返回 `Response`：响应体"));
+        assert!(card.contains("- @see apiOk()"));
+        assert!(card.contains("来源：`app/functions.php`"));
+    }
+
+    #[test]
+    fn source_card_without_descriptions_omits_detail_sections() {
+        let definition = source_docs::Definition {
+            signature: "function helper()".to_string(),
+            doc: Some(source_docs::DocComment {
+                summary: String::new(),
+                params: vec![("mixed $x".to_string(), String::new())],
+                returns: None,
+                extra: vec![],
+            }),
+        };
+        let card = render_source_block(&None, &definition, "a.php");
+        assert!(!card.contains("### 参数"));
+        assert!(!card.contains("### 返回值"));
+        assert!(card.contains("参数：`mixed $x`"));
     }
 }
