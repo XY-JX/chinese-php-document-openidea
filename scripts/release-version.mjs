@@ -43,13 +43,27 @@ function jsonVersion(source) {
   return value.version;
 }
 
-export function validateReleaseVersion({ pluginToml, cargoToml, packageJson, tag }) {
-  const versions = [tomlVersion(pluginToml, '', 'plugin.toml'), tomlVersion(cargoToml, 'package', 'Cargo.toml'), jsonVersion(packageJson)];
+// 锁文件里根包（唯一没有 source 行的 [[package]]）的 version；
+// 版本变更后必须重新生成并提交 Cargo.lock，否则 --locked 构建会失败。
+function lockRootVersion(source) {
+  const versions = [];
+  for (const block of source.split(/\[\[package\]\]/).slice(1)) {
+    if (/^\s*source\s*=/m.test(block)) continue;
+    const value = block.match(/^\s*version\s*=\s*"([^"]*)"\s*$/m);
+    if (value) versions.push(value[1]);
+  }
+  if (versions.length !== 1) throw new Error('Cargo.lock 缺少唯一的根包版本');
+  return versions[0];
+}
+
+export function validateReleaseVersion({ pluginToml, cargoToml, packageJson, cargoLock, tag }) {
+  const versions = [tomlVersion(pluginToml, '', 'plugin.toml'), tomlVersion(cargoToml, 'package', 'Cargo.toml'),
+    jsonVersion(packageJson), lockRootVersion(cargoLock ?? '')];
   if (versions.some(version => typeof version !== 'string' || !stableVersion.test(version))) {
     throw new Error('只接受无前导零的正式版本 MAJOR.MINOR.PATCH');
   }
   if (!versions.every(version => version === versions[0])) {
-    throw new Error(`三个版本源不一致：${versions.join(' / ')}`);
+    throw new Error(`四个版本源不一致：${versions.join(' / ')}（含 Cargo.lock 根包）`);
   }
   const version = versions[0];
   if (tag !== undefined && tag !== `v${version}`) {
@@ -63,10 +77,10 @@ async function main() {
   if (event !== 'workflow_dispatch' && !(event === 'push' && process.env.GITHUB_REF_TYPE === 'tag')) {
     throw new Error('只接受手动构建或版本 tag push');
   }
-  const [pluginToml, cargoToml, packageJson] = await Promise.all(
-    ['plugin.toml', 'Cargo.toml', 'package.json'].map(filename => readFile(filename, 'utf8')),
+  const [pluginToml, cargoToml, packageJson, cargoLock] = await Promise.all(
+    ['plugin.toml', 'Cargo.toml', 'package.json', 'Cargo.lock'].map(filename => readFile(filename, 'utf8')),
   );
-  const version = validateReleaseVersion({ pluginToml, cargoToml, packageJson,
+  const version = validateReleaseVersion({ pluginToml, cargoToml, packageJson, cargoLock,
     tag: event === 'push' ? process.env.GITHUB_REF_NAME ?? '' : undefined });
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `version=${version}\n`);
   console.log(`版本校验通过：${version}`);

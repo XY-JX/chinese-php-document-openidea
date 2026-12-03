@@ -12,6 +12,7 @@ function metadata(version = '0.1.0') {
     pluginToml: `id = "local.chinese-php-document"\nversion = "${version}"\n[[contributes.providers]]\nkinds = ["hover"]\n`,
     cargoToml: `[package]\nname = "chinese-php-document"\nversion = "${version}"\n[dependencies]\nother = "1"\n`,
     packageJson: JSON.stringify({ name: 'test', version }),
+    cargoLock: `# generated\nversion = 4\n\n[[package]]\nname = "chinese-php-document"\nversion = "${version}"\ndependencies = []\n`,
   };
 }
 
@@ -40,6 +41,17 @@ test('拒绝版本源不一致、缺失、重复或前导零', () => {
   assert.throws(() => validateReleaseVersion({ ...input, packageJson: '{"name":"x"}' }), /version/);
 });
 
+test('拒绝 Cargo.lock 根包版本不同步或缺失（防 --locked 构建失败）', () => {
+  const input = metadata();
+  assert.throws(() => validateReleaseVersion({
+    ...input, cargoLock: '[[package]]\nname = "chinese-php-document"\nversion = "0.0.9"\n',
+  }), /不一致/);
+  assert.throws(() => validateReleaseVersion({ ...input, cargoLock: 'version = 4\n' }), /Cargo\.lock/);
+  assert.throws(() => validateReleaseVersion({
+    ...input, cargoLock: '[[package]]\nname = "chinese-php-document"\nversion = "0.1.0"\nsource = "registry+x"\n',
+  }), /Cargo\.lock/);
+});
+
 test('只读取指定 TOML 层级及 JSON 根版本', () => {
   const input = metadata();
   assert.equal(validateReleaseVersion({
@@ -57,6 +69,7 @@ async function fixture(t) {
   await writeFile(path.join(directory, 'plugin.toml'), input.pluginToml);
   await writeFile(path.join(directory, 'Cargo.toml'), input.cargoToml);
   await writeFile(path.join(directory, 'package.json'), input.packageJson);
+  await writeFile(path.join(directory, 'Cargo.lock'), input.cargoLock);
   return directory;
 }
 const script = fileURLToPath(new URL('../scripts/release-version.mjs', import.meta.url));
