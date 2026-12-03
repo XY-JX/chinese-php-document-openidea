@@ -1,9 +1,7 @@
 node_modules/
 target/
 dist/
-data/functions.json
-data/functions.rs
-data/coverage.json
+data/
 artifacts/
 staging/
 .research/
