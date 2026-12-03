@@ -48,6 +48,57 @@ function cleanComment(value) {
     .split(/\r?\n/).map(line => line.replace(/^\s*\* ?/, '')).join('\n').trim();
 }
 
+const CJK = /[㐀-鿿]/u;
+const stripEscapes = value => value.replace(/\\(.)/g, '$1');
+
+// 汉化优先排版：中文标题置顶，英文身份信息（名称、版本、@标签）沉入页脚，界面文案标签转为中文。
+export function preferChineseLayout(name, description) {
+  const lower = name.toLowerCase();
+  const isName = value => stripEscapes(value.trim()).toLowerCase() === lower;
+  const lines = description.split('\n');
+  let title = null;
+  const identity = [];
+  let start = 0;
+  // 顶部身份块只识别：`# 名称`、`(PHP …)` 版本行、`名称 — 中文标题`。
+  while (start < lines.length) {
+    const line = lines[start];
+    if (!line.trim()) { start += 1; continue; }
+    const heading = line.match(/^#\s+(.+?)\s*$/);
+    if (heading && isName(heading[1])) { start += 1; continue; }
+    const verinfo = line.match(/^(\((?:PHP|PECL)\b[^)]*\))\s*$/);
+    if (verinfo) { identity.push(verinfo[1]); start += 1; continue; }
+    const purpose = line.match(/^(.+?)\s+[—–]\s+(\S.*)$/);
+    if (purpose && isName(purpose[1]) && CJK.test(purpose[2])) {
+      title = purpose[2].trim();
+      start += 1;
+      continue;
+    }
+    break;
+  }
+  const bodyLines = lines.slice(start);
+  const tags = [];
+  while (bodyLines.length) {
+    const last = bodyLines[bodyLines.length - 1];
+    if (!last.trim()) { bodyLines.pop(); continue; }
+    const tag = last.match(/^(@\w+\b.*)$/);
+    if (!tag) break;
+    tags.unshift(tag[1].trim());
+    bodyLines.pop();
+  }
+  let body = bodyLines.join('\n').replace(/^\s+|\s+$/g, '');
+  // 手册类别脚注（如“JSON 函数”）仅在完整手册条目末尾出现。
+  if (body.includes('### ')) {
+    const trimmed = body.replace(/(?:\r?\n[ \t]*)+$/, '');
+    const cut = trimmed.lastIndexOf('\n');
+    if (/^.{1,12} 函数$/.test(trimmed.slice(cut + 1))) body = trimmed.slice(0, cut).replace(/\s+$/, '');
+  }
+  body = body
+    .replace(/\bExample #(\d+)/g, '范例 #$1')
+    .replace(/\*\*(Note|Warning)\*\*\s*:/g, (_m, word) => `**${word === 'Note' ? '注意' : '警告'}**：`)
+    .replace(/(^|>\s+)(Note|Warning)\s*:/gm, (_m, prefix, word) => `${prefix}${word === 'Note' ? '注意' : '警告'}：`);
+  return { title, body, identity: [...identity, ...tags] };
+}
+
 export function extractFunctions(source, sourcePath) {
   const parser = new PhpParser({
     parser: { extractDoc: true, suppressErrors: false, version: '8.0' },
@@ -72,9 +123,19 @@ export function extractFunctions(source, sourcePath) {
     // 签名来自 PHP 文本；动态围栏不能被参数默认字符串中的反引号结束。
     const fence = '`'.repeat(Math.max(3, ...[...declaration.matchAll(/`+/g)].map(m => m[0].length + 1)));
     const manual = `https://www.php.net/manual/zh/function.${name.toLowerCase().replaceAll('_', '-')}.php`;
+    const layout = preferChineseLayout(name, description);
+    const sections = [];
+    // 有汉化标题时优先展示汉语，再展示签名。
+    if (layout.title) sections.push(`**${layout.title}**`);
+    sections.push(`${fence}php\n${declaration}\n${fence}`);
+    if (layout.body) sections.push(layout.body);
+    if (layout.identity.length) {
+      sections.push(`---\n\n\`${name.toLowerCase()}\` · ${layout.identity.join(' · ')}`);
+    }
+    sections.push(`[PHP 官方中文手册](${manual})`);
     entries.push({
       name: name.toLowerCase(),
-      markdown: `${fence}php\n${declaration}\n${fence}\n\n${description}\n\n[PHP 官方中文手册](${manual})`,
+      markdown: sections.join('\n\n'),
       source: sourcePath,
     });
   }
