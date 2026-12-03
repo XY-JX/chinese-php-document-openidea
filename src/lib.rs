@@ -34,6 +34,12 @@ const PHP_KEYWORDS: &[&str] = &[
     "exit", "die", "clone", "instanceof", "and", "or", "xor", "as", "do", "goto", "declare",
 ];
 
+/// 源码卡片支持的其他语言（PHP 之外）；注释原样输出、不翻译。
+const SUPPORTED_LANGUAGES: &[&str] = &[
+    "python", "javascript", "typescript", "javascriptreact", "typescriptreact",
+    "go", "rust", "java", "kotlin", "csharp", "cpp", "c", "ruby", "swift",
+];
+
 #[derive(Default)]
 struct ChinesePhpDocument {
     /// 开关值缓存：None 表示未读取，settings-changed 时失效。
@@ -74,9 +80,9 @@ fn pick_content(name: &str, zh: Option<&str>, en: Option<&str>, hide_lsp: bool, 
     None
 }
 
-/// 开关开启时为框架/自定义符号生成悬浮：查项目符号索引，取定义行与 docblock。
+/// 开关开启时为框架/自定义符号生成悬浮：查项目符号索引，取定义行与注释。
 /// `preferred` 为接收者解析出的类短名，命中时只展示对应实现，其余作兜底。
-fn source_hover(doc_path: &str, name: &str, preferred: Option<&str>) -> Option<String> {
+fn source_hover(doc_path: &str, name: &str, preferred: Option<&str>, language: &str) -> Option<String> {
     let projects = host::projects().ok()?;
     let project = projects.iter()
         .find(|p| p.root().ok().is_some_and(|root| doc_path.starts_with(&root)))
@@ -104,8 +110,8 @@ fn source_hover(doc_path: &str, name: &str, preferred: Option<&str>) -> Option<S
         if seen.contains(&marker) { continue; }
         seen.push(marker);
         let source = project.read_file(relative).ok()?;
-        let definition = source_docs::extract_definition(&source, name)?;
-        blocks.push(render_source_block(&symbol.container, &definition, relative, &symbol.location.path));
+        let definition = source_docs::extract_definition_for(&source, name, language)?;
+        blocks.push(render_source_block(&symbol.container, &definition, relative, &symbol.location.path, language));
     }
     if blocks.is_empty() { return None; }
     Some(blocks.join("\n\n---\n\n"))
@@ -122,13 +128,22 @@ fn render_source_block(
     definition: &source_docs::Definition,
     relative: &str,
     absolute: &str,
+    language: &str,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(container) = container.as_deref().filter(|c| !c.is_empty()) {
         parts.push(format!("**`{container}`**"));
     }
-    // <?php 开头的声明才触发语法高亮；空体让片段保持可解析。
-    parts.push(format!("```php\n<?php\n{} {}\n```", definition.signature, "{}"));
+    // 围栏按语言高亮：PHP 需 <?php 触发解析；Python 签名补 `...` 函数体；其余补空体。
+    let body = match language {
+        "php" => format!("<?php\n{} {{}}", definition.signature),
+        "python" => {
+            let signature = definition.signature.trim_end();
+            if signature.ends_with(':') { format!("{signature} ...") } else { format!("{signature}: ...") }
+        }
+        _ => format!("{} {{}}", definition.signature),
+    };
+    parts.push(format!("```{language}\n{body}\n```"));
     parts.push("---".to_string());
     match &definition.doc {
         Some(doc) => {
@@ -235,10 +250,10 @@ impl ChinesePhpDocument {
         value
     }
 
-    fn source_hover_cached(&self, doc_path: &str, name: &str, preferred: Option<&str>) -> Option<String> {
-        let key = format!("{name}\u{1}{}", preferred.unwrap_or_default());
+    fn source_hover_cached(&self, doc_path: &str, name: &str, preferred: Option<&str>, language: &str) -> Option<String> {
+        let key = format!("{name}\u{1}{}\u{1}{language}", preferred.unwrap_or_default());
         if let Some(cached) = self.source_cache.borrow().get(&key) { return cached.clone(); }
-        let value = source_hover(doc_path, name, preferred);
+        let value = source_hover(doc_path, name, preferred, language);
         let mut cache = self.source_cache.borrow_mut();
         if cache.len() >= 512 { cache.clear(); }
         cache.insert(key, value.clone());
@@ -248,25 +263,27 @@ impl ChinesePhpDocument {
 
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
-        if doc.language != "php" || doc.text.len() > MAX_DOCUMENT { return None; }
+        if doc.language != "php" && !SUPPORTED_LANGUAGES.contains(&doc.language.as_str()) { return None; }
+        if doc.text.len() > MAX_DOCUMENT { return None; }
         let hide_lsp = self.hide_lsp();
-        let analysis = call::analyze(&doc.text, at.line, at.character);
-        if let Some(call) = &analysis.call {
-            if let Some(markdown) = pick_content(
-                &call.name,
-                document_for(&call.name),
-                original_for(&call.name),
-                hide_lsp,
-                is_builtin(&call.name),
-            ) {
-                if markdown.len() > MAX_MARKDOWN { return None; }
-                return Some(Hover::new(markdown).range(Range {
-                    start: text::position(&doc.text, call.start),
-                    end: text::position(&doc.text, call.end),
-                }));
+        if doc.language == "php" {
+            let analysis = call::analyze(&doc.text, at.line, at.character);
+            if let Some(call) = &analysis.call {
+                if let Some(markdown) = pick_content(
+                    &call.name,
+                    document_for(&call.name),
+                    original_for(&call.name),
+                    hide_lsp,
+                    is_builtin(&call.name),
+                ) {
+                    if markdown.len() > MAX_MARKDOWN { return None; }
+                    return Some(Hover::new(markdown).range(Range {
+                        start: text::position(&doc.text, call.start),
+                        end: text::position(&doc.text, call.end),
+                    }));
+                }
             }
-        }
-        if hide_lsp {
+            if !hide_lsp { return None; }
             let word = analysis.word.as_ref()?;
             if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
                 return None;
@@ -274,14 +291,24 @@ impl HoverProvider for ChinesePhpDocument {
             // 接收者消歧：$x-> / Foo:: / $this-> 解析出类名后只展示对应实现。
             let preferred = receiver::receiver_before(&doc.text, word.start)
                 .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
-            let markdown = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref())?;
+            let markdown = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), "php")?;
             if markdown.len() > MAX_MARKDOWN { return None; }
             return Some(Hover::new(markdown).range(Range {
                 start: text::position(&doc.text, word.start),
                 end: text::position(&doc.text, word.end),
             }));
         }
-        None
+        // 其他语言：原样源码卡片（注释不翻译），开关开启时展示。
+        if !hide_lsp { return None; }
+        let word = call::plain_word_at(&doc.text, at.line, at.character)?;
+        let preferred = receiver::receiver_before(&doc.text, word.start)
+            .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
+        let markdown = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), &doc.language)?;
+        if markdown.len() > MAX_MARKDOWN { return None; }
+        Some(Hover::new(markdown).range(Range {
+            start: text::position(&doc.text, word.start),
+            end: text::position(&doc.text, word.end),
+        }))
     }
 }
 
@@ -380,7 +407,7 @@ mod tests {
             }),
         };
         let card = render_source_block(
-            &Some("app\\functions".to_string()), &definition, "app/functions.php", "D:/proj/app/functions.php");
+            &Some("app\\functions".to_string()), &definition, "app/functions.php", "D:/proj/app/functions.php", "php");
         assert!(card.starts_with("**`app\\functions`**"));
         assert!(card.contains("```php\n<?php\nfunction apiReturn(array $data = []): Response {}\n```"));
         assert!(card.contains("**接口统一返回**"));
@@ -401,7 +428,7 @@ mod tests {
                 extra: vec![],
             }),
         };
-        let card = render_source_block(&None, &definition, "a.php", "D:/proj/a.php");
+        let card = render_source_block(&None, &definition, "a.php", "D:/proj/a.php", "php");
         assert!(!card.contains("### 参数"));
         assert!(!card.contains("### 返回值"));
         assert!(card.contains("参数：`mixed $x`"));

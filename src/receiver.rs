@@ -13,7 +13,8 @@ pub fn receiver_before(source: &str, offset: usize) -> Option<Receiver> {
     let rest = before.trim_end();
     let rest = rest.strip_suffix("?->")
         .or_else(|| rest.strip_suffix("->"))
-        .or_else(|| rest.strip_suffix("::"))?;
+        .or_else(|| rest.strip_suffix("::"))
+        .or_else(|| rest.strip_suffix('.'))?;
     let rest = rest.trim_end();
     let bytes = rest.as_bytes();
     let mut start = bytes.len();
@@ -96,32 +97,40 @@ fn enclosing_class(source: &str, offset: usize) -> Option<String> {
 }
 
 fn variable_type(source: &str, offset: usize, var: &str) -> Option<String> {
-    let needle = format!("${var}");
     let before = source.get(..offset)?;
-    let mut at = before.len();
-    let mut best = None;
-    while let Some(found) = find_word(before, &needle, at) {
-        let line_start = before[..found].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let line_end = before[found..].find('\n').map(|i| found + i).unwrap_or(before.len());
-        let line = &before[line_start..line_end];
-        let local = found - line_start;
-        if let Some(kind) = typed_on_line(line, local, var) {
-            best = Some(kind);
-            break;
+    for needle in [format!("${var}"), var.to_string()] {
+        let mut at = before.len();
+        while let Some(found) = find_word(before, &needle, at) {
+            let line_start = before[..found].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line_end = before[found..].find('\n').map(|i| found + i).unwrap_or(before.len());
+            let line = &before[line_start..line_end];
+            let local = found - line_start;
+            if let Some(kind) = typed_on_line(line, local, &needle) {
+                return Some(kind);
+            }
+            if let Some(kind) = new_on_line(line, local) {
+                return Some(kind);
+            }
+            at = found;
         }
-        if best.is_none() { best = new_on_line(line, local, var); }
-        if best.is_some() { break; }
-        at = found;
     }
-    best
+    None
 }
 
-/// 行内 `Type $var` 形式（参数/属性/@var）的类型。
-fn typed_on_line(line: &str, local: usize, var: &str) -> Option<String> {
+/// 行内 `Type $var` / `name: Type` 形式（参数/属性/@var）的类型。
+fn typed_on_line(line: &str, local: usize, needle: &str) -> Option<String> {
     let trimmed = line.trim_start();
     if let Some(rest) = trimmed.strip_prefix("@var") {
         let kind = rest.split_whitespace().next()?;
         return Some(type_short(kind));
+    }
+    // TS/Python：`name: Type` 取冒号后的类型。
+    let after = line.get(local + needle.len()..)?.trim_start();
+    if let Some(rest) = after.strip_prefix(':') {
+        let kind = rest.trim_start().split([',', ')', '=']).next()?.trim();
+        if !kind.is_empty() && !kind.contains('$') {
+            return Some(type_short(kind.trim_start_matches('?')));
+        }
     }
     let head = preceding_word(line, local)?;
     if head == "new" { return None; }
@@ -130,10 +139,14 @@ fn typed_on_line(line: &str, local: usize, var: &str) -> Option<String> {
     Some(type_short(kind))
 }
 
-/// 行内 `$var = new Type` 的类型。
-fn new_on_line(line: &str, local: usize, var: &str) -> Option<String> {
-    let at = line.get(local..)?.find("new ")? + local + 4;
-    let token: String = line[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '\\' || !c.is_ascii()).collect();
+/// 行内 `$var = new Type` / `= Type(` 的类型。
+fn new_on_line(line: &str, local: usize) -> Option<String> {
+    let rest = line.get(local..)?;
+    let eq = rest.find('=')?;
+    let after = rest[eq + 1..].trim_start();
+    if !after.starts_with("new ") && !after.contains('(') { return None; }
+    let tail = after.strip_prefix("new ").unwrap_or(after).trim_start();
+    let token: String = tail.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '\\' || !c.is_ascii()).collect();
     (!token.is_empty()).then(|| type_short(&token))
 }
 

@@ -34,6 +34,23 @@ fn word_starts_with(text: &str, name: &str) -> bool {
     text[name.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '\\')
 }
 
+fn word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\\' || b >= 128
+}
+
+/// 在 text 内从 from 向前找 `word` 的整词出现位置。
+fn find_word(text: &str, word: &str, from: usize) -> Option<usize> {
+    let mut at = from.min(text.len());
+    while let Some(found) = text.get(..at).and_then(|head| head.rfind(word)) {
+        let before_ok = found == 0 || !word_char(text.as_bytes()[found - 1]);
+        let end = found + word.len();
+        let after_ok = text.as_bytes().get(end).is_none_or(|b| !word_char(*b));
+        if before_ok && after_ok { return Some(found); }
+        at = found;
+    }
+    None
+}
+
 fn is_definition_line(line: &str, name: &str) -> bool {
     let rest = strip_modifiers(line);
     if let Some(after) = rest.strip_prefix("function") {
@@ -144,6 +161,158 @@ pub fn extract_definition(source: &str, name: &str) -> Option<Definition> {
     None
 }
 
+/// 按语言提取定义：PHP 走结构化解析；其他语言原样输出注释（不翻译、不解析标签）。
+pub fn extract_definition_for(source: &str, name: &str, language: &str) -> Option<Definition> {
+    if language == "php" { return extract_definition(source, name); }
+    if name.is_empty() || name.len() > 128 { return None; }
+    let lines: Vec<&str> = source.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !is_generic_definition(line, name) { continue; }
+        let signature = line.trim().trim_end_matches(['{', ';']).trim_end().to_string();
+        let doc = generic_doc(&lines, index, language).map(|text| raw_doc(&text));
+        return Some(Definition { signature, doc });
+    }
+    None
+}
+
+/// 通用定义行：语言关键字前缀，或 `name(` 且行内有声明关键字 / `=>` / `=`。
+fn is_generic_definition(line: &str, name: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') { return false; }
+    for prefix in ["async def ", "def ", "class ", "struct ", "enum ", "trait ", "interface "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim_start();
+            return word_starts_with(rest, name)
+                && (rest[name.len()..].trim_start().starts_with('(')
+                    || rest[name.len()..].trim_start().starts_with(':')
+                    || rest[name.len()..].trim_start().is_empty()
+                    || prefix != "class " && prefix != "struct " && prefix != "enum "
+                        && prefix != "trait " && prefix != "interface ");
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("fn ") {
+        let rest = rest.trim_start();
+        return word_starts_with(rest, name) && rest[name.len()..].trim_start().starts_with('(');
+    }
+    if let Some(at) = find_word(trimmed, "fn", trimmed.len()) {
+        let rest = trimmed[at + 2..].trim_start();
+        return word_starts_with(rest, name) && rest[name.len()..].trim_start().starts_with('(');
+    }
+    if trimmed.starts_with("func ") {
+        let after = trimmed[5..].trim_start();
+        let after = match after.find(')') {
+            Some(paren) if after.starts_with('(') => after[paren + 1..].trim_start(),
+            _ => after,
+        };
+        return word_starts_with(after, name) && after[name.len()..].trim_start().starts_with('(');
+    }
+    // 通用兜底：name 后跟 (，且行内含声明关键字或 => / = 赋值，排除 if/while 调用。
+    let Some(at) = find_word(trimmed, name, trimmed.len()) else { return false; };
+    if !trimmed[at + name.len()..].trim_start().starts_with('(') { return false; }
+    if trimmed.split(['(', ';']).next().unwrap_or("").split_whitespace().next().is_some_and(|w| {
+        matches!(w, "if" | "while" | "for" | "switch" | "return" | "echo" | "print" | "match")
+    }) {
+        return false;
+    }
+    ["function", "const", "let", "var", "void", "public", "private", "protected", "static", "final", "async", "export", "type"]
+        .iter().any(|keyword| find_word(trimmed, keyword, trimmed.len()).is_some())
+        || trimmed.contains("=>") || trimmed.contains('=')
+}
+
+/// 定义行附近的注释：上方块/行注释，Python 额外取函数体内的 docstring。原样返回行。
+fn generic_doc(lines: &[&str], index: usize, language: &str) -> Option<Vec<String>> {
+    if language == "python" {
+        if let Some(text) = python_docstring(lines, index) { return Some(text); }
+    }
+    let mut collected: Vec<String> = Vec::new();
+    let mut i = index;
+    while i > 0 {
+        let previous = lines[i - 1].trim();
+        if previous.is_empty() {
+            if collected.is_empty() { i -= 1; continue; }
+            break;
+        }
+        if previous.ends_with("*/") {
+            let mut block = vec![];
+            let mut j = i - 1;
+            loop {
+                let current = lines[j].trim();
+                block.push(clean_doc_line(current));
+                if current.contains("/*") { break; }
+                if j == 0 { break; }
+                j -= 1;
+            }
+            block.reverse();
+            return block.iter().any(|l| !l.is_empty()).then_some(block);
+        }
+        let mut matched = false;
+        for prefix in ["/**", "///", "//", "#", "--", "*"] {
+            if let Some(rest) = previous.strip_prefix(prefix) {
+                collected.push(rest.trim().to_string());
+                matched = true;
+                break;
+            }
+        }
+        if !matched { break; }
+        i -= 1;
+    }
+    collected.reverse();
+    (!collected.is_empty()).then_some(collected)
+}
+
+/// Python docstring：越过签名的 `:` 后，取函数体第一条语句的三引号字符串。
+fn python_docstring(lines: &[&str], index: usize) -> Option<Vec<String>> {
+    let mut depth: i32 = 0;
+    let mut opened = false;
+    let mut i = index;
+    while i < lines.len() && i < index + 40 {
+        for ch in lines[i].chars() {
+            if ch == '(' { depth += 1; opened = true; }
+            else if ch == ')' { depth -= 1; }
+        }
+        i += 1;
+        if opened && depth <= 0 { break; }
+    }
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() { i += 1; continue; }
+        for quote in ["\"\"\"", "'''"] {
+            if let Some(rest) = trimmed.strip_prefix(quote) {
+                let mut text = rest.to_string();
+                if let Some(end) = text.find(quote) {
+                    let head = text[..end].trim().to_string();
+                    return (!head.is_empty()).then_some(head.lines().map(str::to_string).collect());
+                }
+                i += 1;
+                while i < lines.len() {
+                    let current = lines[i].trim_end();
+                    if let Some(end) = current.find(quote) {
+                        text.push('\n');
+                        text.push_str(&current[..end]);
+                        return Some(text.trim().lines().map(|l| l.trim().to_string()).collect());
+                    }
+                    text.push('\n');
+                    text.push_str(current);
+                    i += 1;
+                }
+                return Some(text.trim().lines().map(|l| l.trim().to_string()).collect());
+            }
+        }
+        break;
+    }
+    None
+}
+
+/// 原样注释 → 卡片摘要：首行作标题，其余行保留换行（Markdown 硬换行）。
+fn raw_doc(lines: &[String]) -> DocComment {
+    let cleaned: Vec<String> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+    let mut iter = cleaned.into_iter();
+    let first = iter.next().unwrap_or_default();
+    let rest: Vec<String> = iter.collect();
+    let summary = if rest.is_empty() { first } else { format!("{first}\n\n{}", rest.join("  \n")) };
+    DocComment { summary, params: Vec::new(), returns: None, extra: Vec::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +371,41 @@ mod tests {
         let source = "<?php\nfunction helper() {}\n";
         let def = extract_definition(source, "helper").unwrap();
         assert!(def.doc.is_none());
+    }
+
+    #[test]
+    fn extracts_python_docstring_as_is() {
+        let source = "def send_code(to):\n    \"\"\"发送验证码。\n\n    :param to: 目标邮箱\n    \"\"\"\n    pass\n";
+        let def = extract_definition_for(source, "send_code", "python").unwrap();
+        assert_eq!(def.signature, "def send_code(to):");
+        let doc = def.doc.unwrap();
+        assert!(doc.summary.starts_with("发送验证码。"));
+        assert!(doc.summary.contains(":param to: 目标邮箱"));
+        assert!(doc.params.is_empty(), "原样输出，不解析标签");
+    }
+
+    #[test]
+    fn extracts_javascript_jsdoc_as_is() {
+        let source = "/**\n * 发送验证码。\n * @param {string} to 目标邮箱\n */\nexport function sendCode(to) {\n}\n";
+        let def = extract_definition_for(source, "sendCode", "javascript").unwrap();
+        assert_eq!(def.signature, "export function sendCode(to)");
+        let doc = def.doc.unwrap();
+        assert!(doc.summary.starts_with("发送验证码。"));
+        assert!(doc.summary.contains("@param {string} to 目标邮箱"));
+    }
+
+    #[test]
+    fn extracts_go_and_rust_comments() {
+        let go = "// SendCode 发送验证码。\n// 第二行说明。\nfunc SendCode(to string) error {\n\treturn nil\n}\n";
+        let def = extract_definition_for(go, "SendCode", "go").unwrap();
+        assert_eq!(def.signature, "func SendCode(to string) error");
+        let doc = def.doc.unwrap();
+        assert!(doc.summary.starts_with("SendCode 发送验证码。"));
+        assert!(doc.summary.contains("第二行说明。"));
+
+        let rust = "/// 发送验证码。\npub fn send_code(to: &str) -> Result<(), Error> {\n    Ok(())\n}\n";
+        let def = extract_definition_for(rust, "send_code", "rust").unwrap();
+        assert_eq!(def.signature, "pub fn send_code(to: &str) -> Result<(), Error>");
+        assert!(def.doc.unwrap().summary.starts_with("发送验证码。"));
     }
 }

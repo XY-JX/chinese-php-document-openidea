@@ -123,6 +123,26 @@ pub fn word_at(source: &str, line: u32, character: u32) -> Option<Call> {
     analyze(source, line, character).word
 }
 
+/// 不依赖 PHP 分词器的单词定位：用于 Python/JS/Go 等其他语言的源码卡片。
+pub fn plain_word_at(source: &str, line: u32, character: u32) -> Option<Call> {
+    let offset = byte_offset(source, line, character)?;
+    let bytes = source.as_bytes();
+    let mut start = offset.min(bytes.len());
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_' || bytes[start - 1] == b'\\' || bytes[start - 1] >= 128) {
+        start -= 1;
+    }
+    let mut end = offset.min(bytes.len());
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'\\' || bytes[end] >= 128) {
+        end += 1;
+    }
+    let name = source.get(start..end)?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' )
+        || !name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+        return None;
+    }
+    Some(Call { name: name.to_string(), start, end })
+}
+
 pub struct Analysis {
     pub call: Option<Call>,
     pub word: Option<Call>,

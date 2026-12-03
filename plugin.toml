@@ -18,4 +18,4 @@ schema = "settings.schema.json"
 
 [[contributes.providers]]
 kinds = ["hover"]
-languages = ["php"]
+languages = ["*"]
