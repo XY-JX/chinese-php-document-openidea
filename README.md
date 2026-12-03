@@ -77,7 +77,7 @@
 
 ## 给维护者的命令
 
-数据处理和测试支持 Node.js 20+；云端使用 Node.js 24：
+数据处理和测试支持 Node.js 20+；云端使用 Node.js 24。**开发规范、插件 API 事实清单与踩坑录见 [DEVELOPMENT.md](DEVELOPMENT.md)（AI 协作必读）。**
 
 ```sh
 npm ci --ignore-scripts
