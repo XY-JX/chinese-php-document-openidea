@@ -1,12 +1,20 @@
 id = "local.chinese-php-document"
 name = "PHP 中文文档"
-version = "0.2.0"
-description = "在 PHP 内置函数悬浮提示中显示离线中文文档，内容取自 PHP 手册官方中文译本（php/doc-zh）。"
+version = "0.3.0"
+description = "在 PHP 内置函数悬浮提示中显示离线中文文档，内容取自 PHP 手册官方中文译本（php/doc-zh）。可选开关隐藏语言服务器的英文悬浮。"
 authors = ["Chinese PHP Document adaptation contributors"]
 license = "MIT AND CC-BY-3.0"
 engines.openidea = "^1.18"
 wasm = "dist/plugin.wasm"
 categories = ["languages", "tools"]
+activation = ["on-event:settings-changed", "on-language:php"]
+
+[capabilities]
+required = ["project.read", "events"]
+optional = ["project.write"]
+
+[contributes.settings]
+schema = "settings.schema.json"
 
 [[contributes.providers]]
 kinds = ["hover"]

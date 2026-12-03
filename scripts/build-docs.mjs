@@ -9,6 +9,7 @@ import { collectIds, parseXml, renderEntry, resolveIncludes, rustTable } from '.
 const { values } = parseArgs({ options: {
   source: { type: 'string' },
   'en-entities': { type: 'string' },
+  builtins: { type: 'string' },
   out: { type: 'string', default: 'data' },
 } });
 if (!values.source) throw new Error('用法：node scripts/build-docs.mjs --source <doc-zh 目录> [--en-entities <doc-en entities 目录>] [--out data]');
@@ -146,16 +147,32 @@ for (const [name, entry] of Object.entries(index)) {
 }
 
 const sorted = Object.keys(index).sort();
+// 内置函数名单：doc-en 全量函数名 ∪ 已收录函数名，供未翻译兜底判断。
+const builtinSet = new Set(sorted);
+if (values.builtins) {
+  const names = JSON.parse(await readFile(path.resolve(values.builtins), 'utf8'));
+  if (!Array.isArray(names) || names.length < 1000) throw new Error('内置函数名单异常');
+  for (const name of names) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`不安全的内置函数名：${name}`);
+    builtinSet.add(name);
+  }
+}
+const builtins = [...builtinSet].sort();
 const out = path.resolve(values.out);
 await mkdir(out, { recursive: true });
 await writeFile(path.join(out, 'functions.json'),
   JSON.stringify(Object.fromEntries(sorted.map(name => [name, index[name]])), null, 2) + '\n', 'utf8');
 await writeFile(path.join(out, 'functions.rs'),
   rustTable(sorted.map(name => [name, index[name].markdown])), 'utf8');
+await writeFile(path.join(out, 'builtins.rs'),
+  '// 自动生成，请勿手工编辑。PHP 内置函数名单，来自 php/doc-en 函数页。\n'
+  + 'pub(crate) static BUILTIN_NAMES: &[&str] = &[\n'
+  + builtins.map(name => `    ${JSON.stringify(name)},`).join('\n') + '\n];\n', 'utf8');
 const report = {
   source: 'php/doc-zh（PHP 手册官方中文译本）',
   files: functionFiles.length,
   functions: sorted.length,
+  builtinNames: builtins.length,
   skippedUntranslated,
   skippedMethods,
   abbreviated,

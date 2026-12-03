@@ -69,9 +69,26 @@ for (const [name, spec] of Object.entries(DOC_EN.files)) {
   await writeFile(path.join(enEntities, name), bytes);
 }
 
+// 内置函数名单：php/doc-en 函数页文件名（连字符转下划线）。
+const tree = JSON.parse((await download(
+  `https://api.github.com/repos/${DOC_EN.repository}/git/trees/${DOC_EN.revision}?recursive=1`,
+)).toString('utf8'));
+if (tree.truncated) throw new Error('doc-en 目录树不完整');
+const builtins = [...new Set(tree.tree
+  .filter(entry => entry.type === 'blob' && /reference\/.+\/functions\/[^/]+\.xml$/.test(entry.path)
+    && !entry.path.endsWith('/summary.xml'))
+  .map(entry => entry.path.split('/').pop().slice(0, -4).replaceAll('-', '_')))]
+  .filter(name => /^[a-z_][a-z0-9_]*$/.test(name))
+  .sort();
+if (builtins.length < 1000) throw new Error(`doc-en 内置函数名单数量异常：${builtins.length}`);
+const builtinsPath = path.join(directory, 'builtins.json');
+await writeFile(builtinsPath, JSON.stringify(builtins, null, 2) + '\n', 'utf8');
+
 const source = path.join(directory, `doc-zh-${DOC_ZH.revision}`);
 console.log(`已验证并解包官方中文译本：${source}`);
 console.log(`doc-en 实体回退：${enEntities}`);
+console.log(`内置函数名单：${builtins.length} 个 → ${builtinsPath}`);
 if (process.env.GITHUB_OUTPUT) {
-  await appendFile(process.env.GITHUB_OUTPUT, `source=${source}\nen_entities=${enEntities}\n`);
+  await appendFile(process.env.GITHUB_OUTPUT,
+    `source=${source}\nen_entities=${enEntities}\nbuiltins=${builtinsPath}\n`);
 }

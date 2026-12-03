@@ -48,7 +48,8 @@ jobs:
         env:
           SOURCE: ${{ steps.source.outputs.source }}
           EN_ENTITIES: ${{ steps.source.outputs.en_entities }}
-        run: node scripts/build-docs.mjs --source "$SOURCE" --en-entities "$EN_ENTITIES" --out data
+          BUILTINS: ${{ steps.source.outputs.builtins }}
+        run: node scripts/build-docs.mjs --source "$SOURCE" --en-entities "$EN_ENTITIES" --builtins "$BUILTINS" --out data
 
       - name: 配置云端 Rust 工具链
         run: |
