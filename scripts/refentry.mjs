@@ -406,7 +406,10 @@ function renderSynopsis(syn) {
       chips.push('...');
     }
   }
-  const signature = returnType ? `${name}(${params.join(', ')}): ${returnType}` : `${name}(${params.join(', ')})`;
+  // 声明式签名（带 function 关键字），围栏内以 <?php 开头才能触发 PHP 语法高亮。
+  const signature = returnType
+    ? `function ${name}(${params.join(', ')}): ${returnType}`
+    : `function ${name}(${params.join(', ')})`;
   return { signature, chips };
 }
 
@@ -435,11 +438,11 @@ export function renderEntry(doc, { language = 'zh' } = {}) {
   const rendered = synopsis ? renderSynopsis(synopsis) : { signature: '', chips: [] };
 
   const parts = [];
-  if (rendered.signature) parts.push(codeFence('php', rendered.signature));
+  if (rendered.signature) parts.push(codeFence('php', `<?php\n${rendered.signature} {}`));
   parts.push('---');
   if (purpose) parts.push(`**${purpose}**`);
   if (rendered.chips.length) {
-    parts.push(`参数：${rendered.chips.map(chip => code(chip)).join(' ')}`);
+    parts.push(`参数：${rendered.chips.map(chip => code(chip)).join(' · ')}`);
   }
 
   for (const role of SECTION_ORDER) {

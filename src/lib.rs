@@ -91,37 +91,39 @@ fn source_hover(doc_path: &str, name: &str) -> Option<String> {
         seen.push(marker);
         let source = project.read_file(relative).ok()?;
         let definition = source_docs::extract_definition(&source, name)?;
-        blocks.push(render_source_block(&symbol.container, &definition, relative, name));
+        blocks.push(render_source_block(&symbol.container, &definition, relative));
     }
     if blocks.is_empty() { return None; }
-    Some(blocks.join("\n\n"))
+    Some(blocks.join("\n\n---\n\n"))
 }
 
 /// 源码悬浮的卡片布局：容器名 → 签名 → 分隔线 → 一句话标题 → 参数速览 → 来源。
-fn render_source_block(container: &Option<String>, definition: &source_docs::Definition, relative: &str, name: &str) -> String {
+fn render_source_block(container: &Option<String>, definition: &source_docs::Definition, relative: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(container) = container.as_deref().filter(|c| !c.is_empty()) {
         parts.push(format!("**`{container}`**"));
     }
-    parts.push(format!("```php\n{}\n```", definition.signature));
+    // <?php 开头的声明才触发语法高亮；空体让片段保持可解析。
+    parts.push(format!("```php\n<?php\n{} {}\n```", definition.signature, "{}"));
     parts.push("---".to_string());
     match &definition.doc {
         Some(doc) => {
             let mut paragraphs = doc.summary.split("\n\n").map(str::trim).filter(|p| !p.is_empty());
-            let title = paragraphs.next().unwrap_or(name);
-            parts.push(format!("**{title}**"));
+            if let Some(title) = paragraphs.next() {
+                parts.push(format!("**{title}**"));
+            }
             for rest in paragraphs {
                 parts.push(rest.to_string());
             }
             if !doc.params.is_empty() {
                 let chips: Vec<String> = doc.params.iter().map(|(head, _)| format!("`{head}`")).collect();
-                parts.push(format!("参数：{}", chips.join(" ")));
+                parts.push(format!("参数：{}", chips.join(" · ")));
             }
             for extra in &doc.extra {
                 parts.push(format!("- {extra}"));
             }
         }
-        None => parts.push(format!("**`{name}`**")),
+        None => {}
     }
     parts.push(format!("来源：`{relative}`"));
     parts.join("\n\n")
