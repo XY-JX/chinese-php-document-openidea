@@ -26,7 +26,13 @@ test('渲染：中文标题置顶、签名现代式、章节与参见链接', ()
 </refentry>`;
   const { name, markdown } = render(page);
   assert.equal(name, 'strlen');
-  assert.ok(markdown.indexOf('**获取字符串长度**') < markdown.indexOf('```php'), '中文标题必须在签名之前');
+  assert.ok(markdown.startsWith('```php\nstrlen(string $string): int'), '签名必须置顶');
+  const divider = markdown.indexOf('\n---\n');
+  const title = markdown.indexOf('**获取字符串长度**');
+  const chips = markdown.indexOf('参数：`string $string`');
+  assert.ok(divider > 0 && title > divider, '分隔线之后是中文标题');
+  assert.ok(chips > title, '参数速览在标题之后');
+  assert.ok(markdown.indexOf('### 说明') > chips, '详情在速览之后');
   assert.match(markdown, /strlen\(string \$string\): int/);
   assert.match(markdown, /### 说明\n\n返回 `string` 的长度。/);
   assert.match(markdown, /- `string`：输入字符串。/);

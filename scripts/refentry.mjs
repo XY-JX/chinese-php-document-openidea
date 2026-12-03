@@ -360,6 +360,7 @@ function seealsoMember(member, base) {
 function renderSynopsis(syn) {
   let name = '';
   const params = [];
+  const chips = [];
   let returnType = '';
   const typeOf = node => {
     if (node.getAttribute?.('class') === 'union') {
@@ -399,10 +400,14 @@ function renderSynopsis(syn) {
       if (initial) rendered += ` = ${initial}`;
       else if (optional) rendered += ' = null';
       params.push(rendered);
-    } else if (tag === 'varargs') params.push('...');
+      chips.push([type, param ? `$${param}` : '_'].filter(Boolean).join(' '));
+    } else if (tag === 'varargs') {
+      params.push('...');
+      chips.push('...');
+    }
   }
-  const signature = `${name}(${params.join(', ')})`;
-  return returnType ? `${signature}: ${returnType}` : signature;
+  const signature = returnType ? `${name}(${params.join(', ')}): ${returnType}` : `${name}(${params.join(', ')})`;
+  return { signature, chips };
 }
 
 export function renderEntry(doc, { language = 'zh' } = {}) {
@@ -427,11 +432,15 @@ export function renderEntry(doc, { language = 'zh' } = {}) {
   collect(refentry);
 
   const synopsis = findFirst(refentry, 'methodsynopsis');
-  const signature = synopsis ? renderSynopsis(synopsis) : '';
+  const rendered = synopsis ? renderSynopsis(synopsis) : { signature: '', chips: [] };
 
   const parts = [];
+  if (rendered.signature) parts.push(codeFence('php', rendered.signature));
+  parts.push('---');
   if (purpose) parts.push(`**${purpose}**`);
-  if (signature) parts.push(codeFence('php', signature));
+  if (rendered.chips.length) {
+    parts.push(`参数：${rendered.chips.map(chip => code(chip)).join(' ')}`);
+  }
 
   for (const role of SECTION_ORDER) {
     for (const section of sections.filter(s => s.getAttribute('role') === role)) {

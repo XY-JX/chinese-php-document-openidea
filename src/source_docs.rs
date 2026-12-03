@@ -1,9 +1,17 @@
 //! 从项目源码文本中提取函数/类定义行与紧邻的 docblock，供悬浮开关开启时
-//! 为框架、自定义符号提供“来自源码”的悬浮内容。
+//! 为框架、自定义符号提供“来自源码”的悬浮内容。docblock 解析为结构化摘要/参数/返回。
 
 pub struct Definition {
     pub signature: String,
-    pub doc: Option<String>,
+    pub doc: Option<DocComment>,
+}
+
+/// 结构化 docblock：一句话标题 + 参数列表 + 返回 + 其余标注。
+pub struct DocComment {
+    pub summary: String,
+    pub params: Vec<(String, String)>,
+    pub returns: Option<String>,
+    pub extra: Vec<String>,
 }
 
 const MODIFIERS: &[&str] = &["abstract ", "final ", "readonly ", "public ", "protected ", "private ", "static "];
@@ -43,25 +51,78 @@ fn is_definition_line(line: &str, name: &str) -> bool {
     false
 }
 
-fn docblock_above(lines: &[&str], index: usize) -> Option<String> {
+/// 清理一行 docblock：去掉 `/**`、`*/` 与行首 `*`。
+fn clean_doc_line(line: &str) -> String {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_suffix("*/") { s = rest.trim_end(); }
+    if let Some(rest) = s.strip_prefix("/**") { s = rest; }
+    else if let Some(rest) = s.strip_prefix("/*") { s = rest; }
+    else if let Some(rest) = s.strip_prefix('*') { s = rest; }
+    s.trim().to_string()
+}
+
+fn docblock_lines(lines: &[&str], index: usize) -> Option<Vec<String>> {
     let mut i = index;
     while i > 0 {
         let previous = lines[i - 1].trim();
         if previous.is_empty() || previous.starts_with("#[") { i -= 1; continue; }
-        if !previous.ends_with("*/") { return None; }
+        if !previous.ends_with("*/") && !previous.starts_with("/**") { return None; }
         let mut block = vec![];
         while i > 0 {
             i -= 1;
             let current = lines[i].trim();
-            block.push(current.trim_start_matches(['*', ' ']).to_string());
+            block.push(clean_doc_line(current));
             if current.starts_with("/**") { break; }
             if i == 0 { return None; }
         }
         block.reverse();
-        let text = block.join("\n").trim().to_string();
-        return (!text.is_empty()).then_some(text);
+        return Some(block);
     }
     None
+}
+
+/// 把 docblock 行解析为标题、参数、返回与其他标注。
+pub fn parse_docblock(raw: &[String]) -> DocComment {
+    let mut summary = Vec::new();
+    let mut params = Vec::new();
+    let mut returns = None;
+    let mut extra = Vec::new();
+    for line in raw {
+        let text = line.trim();
+        if let Some(rest) = text.strip_prefix("@param") {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            let name_at = words.iter().position(|w| w.starts_with('$'));
+            let (head, tail) = match name_at {
+                Some(at) => (words[..=at].join(" "), words[at + 1..].join(" ")),
+                None => (words.join(" "), String::new()),
+            };
+            params.push((head.trim().to_string(), tail.trim().to_string()));
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("@return") {
+            let trimmed = rest.trim();
+            returns = Some(trimmed.to_string());
+            continue;
+        }
+        if text.starts_with('@') {
+            extra.push(text.to_string());
+            continue;
+        }
+        summary.push(text.to_string());
+    }
+    // 摘要段落：空行分段，段内用空格连接。
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in summary {
+        if line.is_empty() {
+            if !current.is_empty() { paragraphs.push(std::mem::take(&mut current)); }
+        } else {
+            if !current.is_empty() { current.push(' '); }
+            current.push_str(line.trim());
+        }
+    }
+    if !current.is_empty() { paragraphs.push(current); }
+    DocComment { summary: paragraphs.join("\n\n"), params, returns, extra }
 }
 
 /// 提取 `name` 的第一条定义（签名行 + 紧邻 docblock）。
@@ -71,7 +132,8 @@ pub fn extract_definition(source: &str, name: &str) -> Option<Definition> {
     for (index, line) in lines.iter().enumerate() {
         if !is_definition_line(line, name) { continue; }
         let signature = line.trim().trim_end_matches(['{', ';']).trim_end().to_string();
-        return Some(Definition { signature, doc: docblock_above(&lines, index) });
+        let doc = docblock_lines(&lines, index).map(|raw| parse_docblock(&raw));
+        return Some(Definition { signature, doc });
     }
     None
 }
@@ -81,11 +143,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_function_signature_and_docblock() {
-        let source = "<?php\n\n/**\n * 发送验证码\n * @return void\n */\nfunction sendCode(string $to): void\n{\n}\n";
+    fn extracts_function_signature_and_structured_doc() {
+        let source = "<?php\n\n/**\n * 发送验证码\n * @param string $to 目标邮箱\n * @return void\n */\nfunction sendCode(string $to): void\n{\n}\n";
         let def = extract_definition(source, "sendCode").unwrap();
         assert_eq!(def.signature, "function sendCode(string $to): void");
-        assert!(def.doc.unwrap().contains("发送验证码"));
+        let doc = def.doc.unwrap();
+        assert_eq!(doc.summary, "发送验证码");
+        assert_eq!(doc.params, vec![("string $to".to_string(), "目标邮箱".to_string())]);
+        assert_eq!(doc.returns.as_deref(), Some("void"));
+        assert!(doc.extra.is_empty());
     }
 
     #[test]
@@ -93,7 +159,19 @@ mod tests {
         let source = "<?php\nclass Login {\n    /** 登录入口 */\n    #[Route('/')]\n    public function index(): string\n    {\n    }\n}\n";
         let def = extract_definition(source, "index").unwrap();
         assert_eq!(def.signature, "public function index(): string");
-        assert!(def.doc.unwrap().contains("登录入口"));
+        assert_eq!(def.doc.unwrap().summary, "登录入口");
+    }
+
+    #[test]
+    fn docblock_cleans_markers_and_splits_tags() {
+        let source = "<?php\n/**\n * api返回失败\n *\n * @param string $msg 描述\n * @param int $code 错误码\n * @return Response 响应体\n * @see apiOk()\n */\nfunction apiFailed($msg, $code) {}\n";
+        let def = extract_definition(source, "apiFailed").unwrap();
+        let doc = def.doc.unwrap();
+        assert_eq!(doc.summary, "api返回失败");
+        assert_eq!(doc.params.len(), 2);
+        assert_eq!(doc.params[1], ("int $code".to_string(), "错误码".to_string()));
+        assert_eq!(doc.returns.as_deref(), Some("Response 响应体"));
+        assert_eq!(doc.extra, vec!["@see apiOk()".to_string()]);
     }
 
     #[test]
@@ -101,6 +179,7 @@ mod tests {
         let source = "<?php\n/** 用户模型 */\nfinal class UserModel extends Model\n{\n}\n";
         let def = extract_definition(source, "UserModel").unwrap();
         assert_eq!(def.signature, "final class UserModel extends Model");
+        assert_eq!(def.doc.unwrap().summary, "用户模型");
     }
 
     #[test]

@@ -22,7 +22,6 @@ const SETTING_HIDE_LSP: &str = "hideLspHover";
 const SETTINGS_PATH: &str = ".openidea/settings.toml";
 const ATTRIBUTION_ZH: &str = "\n\n---\nPHP 手册中文译本 · PHP Documentation Group 与中文翻译小组（CC BY 3.0+）\n\n内容取自官方仓库 php/doc-zh 的对应函数页；签名与行为以当前官方手册为准。";
 const ATTRIBUTION_EN: &str = "\n\n---\nPHP Manual · PHP Documentation Group（CC BY 3.0+）\n\n未收录中文翻译，以上为 php/doc-en 官方英文原文；签名与行为以当前官方手册为准。";
-const ORIGINAL_NOTICE: &str = "未收录中文翻译，以下为官方英文原文。\n\n";
 
 /// PHP 关键字：不为这些词生成源码悬浮。
 const PHP_KEYWORDS: &[&str] = &[
@@ -68,7 +67,7 @@ fn pick_content(name: &str, zh: Option<&str>, en: Option<&str>, hide_lsp: bool, 
     }
     if !hide_lsp { return None; }
     if let Some(original) = en {
-        return Some(format!("{ORIGINAL_NOTICE}{original}{ATTRIBUTION_EN}"));
+        return Some(format!("{original}{ATTRIBUTION_EN}"));
     }
     if builtin { return Some(fallback_markdown(name)); }
     None
@@ -81,7 +80,7 @@ fn source_hover(doc_path: &str, name: &str) -> Option<String> {
         .find(|p| p.root().ok().is_some_and(|root| doc_path.starts_with(&root)))
         .or_else(|| projects.first())?;
     let root = project.root().unwrap_or_default();
-    let mut parts: Vec<String> = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for symbol in project.symbols(name, 8).ok()?.iter()
         .filter(|s| s.name.eq_ignore_ascii_case(name)).take(3) {
@@ -92,20 +91,40 @@ fn source_hover(doc_path: &str, name: &str) -> Option<String> {
         seen.push(marker);
         let source = project.read_file(relative).ok()?;
         let definition = source_docs::extract_definition(&source, name)?;
-        let label = match &symbol.container {
-            Some(container) if !container.is_empty() => format!("{container}::{}", symbol.name),
-            _ => symbol.name.clone(),
-        };
-        let mut block = format!("**`{label}`** · {}\n\n```php\n{}\n```", symbol.kind, definition.signature);
-        if let Some(doc) = definition.doc {
-            let brief: Vec<&str> = doc.lines().take(8).collect();
-            block.push_str(&format!("\n\n{}", brief.join("\n")));
-        }
-        block.push_str(&format!("\n\n`{relative}`"));
-        parts.push(block);
+        blocks.push(render_source_block(&symbol.container, &definition, relative, name));
     }
-    if parts.is_empty() { return None; }
-    Some(format!("**来自项目源码**\n\n{}", parts.join("\n\n---\n\n")))
+    if blocks.is_empty() { return None; }
+    Some(blocks.join("\n\n"))
+}
+
+/// 源码悬浮的卡片布局：容器名 → 签名 → 分隔线 → 一句话标题 → 参数速览 → 来源。
+fn render_source_block(container: &Option<String>, definition: &source_docs::Definition, relative: &str, name: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(container) = container.as_deref().filter(|c| !c.is_empty()) {
+        parts.push(format!("**`{container}`**"));
+    }
+    parts.push(format!("```php\n{}\n```", definition.signature));
+    parts.push("---".to_string());
+    match &definition.doc {
+        Some(doc) => {
+            let mut paragraphs = doc.summary.split("\n\n").map(str::trim).filter(|p| !p.is_empty());
+            let title = paragraphs.next().unwrap_or(name);
+            parts.push(format!("**{title}**"));
+            for rest in paragraphs {
+                parts.push(rest.to_string());
+            }
+            if !doc.params.is_empty() {
+                let chips: Vec<String> = doc.params.iter().map(|(head, _)| format!("`{head}`")).collect();
+                parts.push(format!("参数：{}", chips.join(" ")));
+            }
+            for extra in &doc.extra {
+                parts.push(format!("- {extra}"));
+            }
+        }
+        None => parts.push(format!("**`{name}`**")),
+    }
+    parts.push(format!("来源：`{relative}`"));
+    parts.join("\n\n")
 }
 
 fn sync_project(project: &Project, hide: bool) {
@@ -251,7 +270,8 @@ mod tests {
         for name in ["strlen", "strpos", "array_map", "json_encode", "mb_strlen"] {
             let text = document_for(name).unwrap_or_else(|| panic!("缺失文档：{name}"));
             assert!(text.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
-            assert!(text.trim_start().starts_with("**"), "应以中文标题开头：{name}");
+            assert!(text.starts_with("```php"), "应以签名置顶：{name}");
+            assert!(text.contains("**") && text.contains("### 说明"), "应含中文标题与章节：{name}");
             assert!(is_builtin(name), "应登记为内置函数：{name}");
             assert!(original_for(name).is_none(), "已翻译条目不应进原文表：{name}");
         }
