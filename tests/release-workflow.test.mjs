@@ -54,3 +54,7 @@ test('文档构建走官方中文译本管线并随包保存覆盖率报告', ()
   assert.match(workflow, /cp data\/coverage\.json artifacts\//);
   assert.match(workflow, /php\/doc-zh/);
 });
+
+test('发行目录包含清单引用的设置 schema 文件', () => {
+  assert.match(workflow, /cp plugin\.toml LICENSE NOTICE\.md README\.md settings\.schema\.json staging\//);
+});

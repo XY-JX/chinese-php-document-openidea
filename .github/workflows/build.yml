@@ -82,7 +82,7 @@ jobs:
         run: |
           set -eu
           mkdir -p staging/dist
-          cp plugin.toml LICENSE NOTICE.md README.md staging/
+          cp plugin.toml LICENSE NOTICE.md README.md settings.schema.json staging/
           cp target/wasm32-wasip2/release/chinese_php_document.wasm staging/dist/plugin.wasm
           curl --fail --location --retry 3 --max-time 60 \
             'https://raw.githubusercontent.com/l0ng-ai/openidea/ba880dac06a921162ae71c0f402c3655096bb1c2/LICENSE' \
