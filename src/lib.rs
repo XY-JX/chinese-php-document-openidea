@@ -1,4 +1,5 @@
 mod call;
+mod receiver;
 mod settings_sync;
 mod source_docs;
 
@@ -74,16 +75,29 @@ fn pick_content(name: &str, zh: Option<&str>, en: Option<&str>, hide_lsp: bool, 
 }
 
 /// 开关开启时为框架/自定义符号生成悬浮：查项目符号索引，取定义行与 docblock。
-fn source_hover(doc_path: &str, name: &str) -> Option<String> {
+/// `preferred` 为接收者解析出的类短名，命中时只展示对应实现，其余作兜底。
+fn source_hover(doc_path: &str, name: &str, preferred: Option<&str>) -> Option<String> {
     let projects = host::projects().ok()?;
     let project = projects.iter()
         .find(|p| p.root().ok().is_some_and(|root| doc_path.starts_with(&root)))
         .or_else(|| projects.first())?;
     let root = project.root().unwrap_or_default();
+    let symbols = project.symbols(name, 8).ok()?;
+    let candidates: Vec<_> = symbols.iter().filter(|s| s.name.eq_ignore_ascii_case(name)).collect();
+    let picked: Vec<_> = match preferred {
+        Some(preferred) => {
+            let matched: Vec<_> = candidates.iter().copied()
+                .filter(|s| s.container.as_deref()
+                    .map(|c| receiver::short_name(c).eq_ignore_ascii_case(preferred))
+                    .unwrap_or(false))
+                .collect();
+            if matched.is_empty() { candidates } else { matched }
+        }
+        None => candidates,
+    };
     let mut blocks: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    for symbol in project.symbols(name, 8).ok()?.iter()
-        .filter(|s| s.name.eq_ignore_ascii_case(name)).take(3) {
+    for symbol in picked.iter().take(3) {
         let relative = symbol.location.path.strip_prefix(&root)
             .unwrap_or(&symbol.location.path).trim_start_matches(['/', '\\']);
         let marker = format!("{relative}:{}", symbol.location.range.start.line);
@@ -91,14 +105,24 @@ fn source_hover(doc_path: &str, name: &str) -> Option<String> {
         seen.push(marker);
         let source = project.read_file(relative).ok()?;
         let definition = source_docs::extract_definition(&source, name)?;
-        blocks.push(render_source_block(&symbol.container, &definition, relative));
+        blocks.push(render_source_block(&symbol.container, &definition, relative, &symbol.location.path));
     }
     if blocks.is_empty() { return None; }
     Some(blocks.join("\n\n---\n\n"))
 }
 
+fn file_uri(path: &str) -> String {
+    let p = path.replace('\\', "/").replace('%', "%25").replace(' ', "%20");
+    if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") }
+}
+
 /// 源码悬浮的卡片布局：容器名 → 签名 → 分隔线 → 一句话标题 → 参数速览 → 来源。
-fn render_source_block(container: &Option<String>, definition: &source_docs::Definition, relative: &str) -> String {
+fn render_source_block(
+    container: &Option<String>,
+    definition: &source_docs::Definition,
+    relative: &str,
+    absolute: &str,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(container) = container.as_deref().filter(|c| !c.is_empty()) {
         parts.push(format!("**`{container}`**"));
@@ -139,7 +163,7 @@ fn render_source_block(container: &Option<String>, definition: &source_docs::Def
         }
         None => {}
     }
-    parts.push(format!("来源：`{relative}`"));
+    parts.push(format!("来源：[`{relative}`]({})", file_uri(absolute)));
     parts.join("\n\n")
 }
 
@@ -211,12 +235,13 @@ impl ChinesePhpDocument {
         value
     }
 
-    fn source_hover_cached(&self, doc_path: &str, name: &str) -> Option<String> {
-        if let Some(cached) = self.source_cache.borrow().get(name) { return cached.clone(); }
-        let value = source_hover(doc_path, name);
+    fn source_hover_cached(&self, doc_path: &str, name: &str, preferred: Option<&str>) -> Option<String> {
+        let key = format!("{name}\u{1}{}", preferred.unwrap_or_default());
+        if let Some(cached) = self.source_cache.borrow().get(&key) { return cached.clone(); }
+        let value = source_hover(doc_path, name, preferred);
         let mut cache = self.source_cache.borrow_mut();
         if cache.len() >= 512 { cache.clear(); }
-        cache.insert(name.to_string(), value.clone());
+        cache.insert(key, value.clone());
         value
     }
 }
@@ -246,7 +271,10 @@ impl HoverProvider for ChinesePhpDocument {
             if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
                 return None;
             }
-            let markdown = self.source_hover_cached(&doc.path, &word.name)?;
+            // 接收者消歧：$x-> / Foo:: / $this-> 解析出类名后只展示对应实现。
+            let preferred = receiver::receiver_before(&doc.text, word.start)
+                .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
+            let markdown = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref())?;
             if markdown.len() > MAX_MARKDOWN { return None; }
             return Some(Hover::new(markdown).range(Range {
                 start: text::position(&doc.text, word.start),
@@ -351,14 +379,15 @@ mod tests {
                 extra: vec!["@see apiOk()".to_string()],
             }),
         };
-        let card = render_source_block(&Some("app\\functions".to_string()), &definition, "app/functions.php");
+        let card = render_source_block(
+            &Some("app\\functions".to_string()), &definition, "app/functions.php", "D:/proj/app/functions.php");
         assert!(card.starts_with("**`app\\functions`**"));
         assert!(card.contains("```php\n<?php\nfunction apiReturn(array $data = []): Response {}\n```"));
         assert!(card.contains("**接口统一返回**"));
         assert!(card.contains("### 参数\n\n- `array $data`：返回数据\n- `int $code`"));
         assert!(card.contains("### 返回值\n\n返回 `Response`：响应体"));
         assert!(card.contains("- @see apiOk()"));
-        assert!(card.contains("来源：`app/functions.php`"));
+        assert!(card.contains("来源：[`app/functions.php`](file:///D:/proj/app/functions.php)"));
     }
 
     #[test]
@@ -372,7 +401,7 @@ mod tests {
                 extra: vec![],
             }),
         };
-        let card = render_source_block(&None, &definition, "a.php");
+        let card = render_source_block(&None, &definition, "a.php", "D:/proj/a.php");
         assert!(!card.contains("### 参数"));
         assert!(!card.contains("### 返回值"));
         assert!(card.contains("参数：`mixed $x`"));
