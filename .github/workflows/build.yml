@@ -47,9 +47,9 @@ jobs:
       - name: 生成静态中文文档表及覆盖率报告
         env:
           SOURCE: ${{ steps.source.outputs.source }}
+          EN_SOURCE: ${{ steps.source.outputs.en_source }}
           EN_ENTITIES: ${{ steps.source.outputs.en_entities }}
-          BUILTINS: ${{ steps.source.outputs.builtins }}
-        run: node scripts/build-docs.mjs --source "$SOURCE" --en-entities "$EN_ENTITIES" --builtins "$BUILTINS" --out data
+        run: node scripts/build-docs.mjs --source "$SOURCE" --en-source "$EN_SOURCE" --en-entities "$EN_ENTITIES" --out data
 
       - name: 配置云端 Rust 工具链
         run: |

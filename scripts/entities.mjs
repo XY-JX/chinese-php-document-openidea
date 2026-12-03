@@ -21,10 +21,12 @@ function parseXmlEntities(text) {
 }
 
 // 汇总实体表；zh 优先，doc-en 仅作未定义实体的回退（类型词、URL 等中性文本）。
+// 每份文本同时识别 DTD（<!ENTITY …>）与 XML（<entity name>…）两种定义风格。
 export function collectEntities(zhTexts, enTexts) {
   const map = new Map(CHAR_ENTITIES);
-  for (const text of zhTexts) for (const [name, value] of parseDtdEntities(text)) map.set(name, value);
-  for (const text of enTexts) for (const [name, value] of parseXmlEntities(text)) {
+  const both = text => [...parseDtdEntities(text), ...parseXmlEntities(text)];
+  for (const text of zhTexts) for (const [name, value] of both(text)) map.set(name, value);
+  for (const text of enTexts) for (const [name, value] of both(text)) {
     if (!map.has(name)) map.set(name, value);
   }
   return map;

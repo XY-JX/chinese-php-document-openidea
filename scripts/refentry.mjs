@@ -4,6 +4,8 @@
 import { DOMParser } from '@xmldom/xmldom';
 
 export const MANUAL_ZH = 'https://www.php.net/manual/zh';
+const MANUAL_EN = 'https://www.php.net/manual/en';
+const MANUAL_LABELS = { zh: 'PHP 官方中文手册', en: 'PHP Manual' };
 
 const SECTION_ORDER = ['description', 'parameters', 'returnvalues', 'examples', 'notes', 'seealso'];
 const SECTION_FALLBACK = {
@@ -49,6 +51,8 @@ const XPOINTER_CALL = /^(?:xmlns\([^)]*\)\s*)?xpointer\((.+)\)$/;
 const ID_REFSECT = /^id\('([^']+)'\)\/db:refsect1\[@role='([^']+)'\](\/\*|\/\.)?$/;
 // id(...)/refsect1[@role=...]//db:elem[db:sub[text()='v']] 或再深一层 db:sub2[text()='v']。
 const ID_PREDICATE = /^id\('([^']+)'\)\/db:refsect1\[@role='([^']+)'\]\/\/db:(\w+)\[db:(\w+)(?:\[db:(\w+)\[text\(\)='([^']+)'\]\]|\[text\(\)='([^']+)'\])\]\/\.$/;
+// id(...)/refsect1[@role=...]/descendant::db:elem[N] —— 第 N 个（1 起）同名后代。
+const ID_POSITIONAL = /^id\('([^']+)'\)\/db:refsect1\[@role='([^']+)'\]\/descendant::db:(\w+)\[(\d+)\]$/;
 // id(...)/refsect1[@role=...]//db:elem/. —— 全部同名后代。
 const ID_DESCENDANT = /^id\('([^']+)'\)\/db:refsect1\[@role='([^']+)'\]\/\/db:(\w+)\/\.$/;
 const BARE_ID = /^[\w.-]+$/;
@@ -84,7 +88,8 @@ export function resolveIncludes(doc, idIndex) {
     const xpointer = rawPointer.match(XPOINTER_CALL)?.[1] ?? rawPointer;
     let target = null;
     const predicate = xpointer.match(ID_PREDICATE);
-    const descendant = predicate ?? xpointer.match(ID_DESCENDANT);
+    const positional = predicate ?? xpointer.match(ID_POSITIONAL);
+    const descendant = positional ?? xpointer.match(ID_DESCENDANT);
     const refsect = descendant ?? xpointer.match(ID_REFSECT);
     if (predicate) {
       const root = idIndex.get(predicate[1]);
@@ -105,6 +110,22 @@ export function resolveIncludes(doc, idIndex) {
         };
         scan(section);
         target = found;
+      }
+    } else if (positional) {
+      const root = idIndex.get(positional[1]);
+      const section = root && findSections(root, positional[2])[0];
+      if (section) {
+        const found = [];
+        const scan = node => {
+          for (let child = node.firstChild; child; child = child.nextSibling) {
+            if (child.nodeType !== 1) continue;
+            if (child.localName === positional[3]) found.push(child);
+            else scan(child);
+          }
+        };
+        scan(section);
+        const nth = Number(positional[4]) - 1;
+        target = nth >= 0 && nth < found.length ? [found[nth]] : [];
       }
     } else if (descendant) {
       const root = idIndex.get(descendant[1]);
@@ -162,8 +183,8 @@ function code(text) {
   return `${fence}${clean}${fence}`;
 }
 
-function manualUrl(linkend) {
-  return `${MANUAL_ZH}/${linkend}.php`;
+function manualUrl(linkend, base = MANUAL_ZH) {
+  return `${base}/${linkend}.php`;
 }
 
 function inline(node, ctx = {}) {
@@ -177,15 +198,16 @@ function inline(node, ctx = {}) {
       const linkend = child.getAttribute('linkend');
       const href = child.getAttribute('xlink:href') ?? child.getAttribute('href');
       const text = inline(child, ctx);
-      if (linkend) out += `[${text}](${manualUrl(linkend)})`;
-      else if (href?.startsWith(`${MANUAL_ZH}/`)) out += `[${text}](${href})`;
+      const base = ctx.manual ?? MANUAL_ZH;
+      if (linkend) out += `[${text}](${manualUrl(linkend, base)})`;
+      else if (href?.startsWith(`${MANUAL_ZH}/`) || href?.startsWith(`${MANUAL_EN}/`)) out += `[${text}](${href})`;
       else out += text;
       continue;
     }
     if (name === 'xref') {
       const linkend = child.getAttribute('linkend');
       const text = inline(child, ctx) || (linkend ? linkend.split('.').pop() : '');
-      out += linkend ? `[${text}](${manualUrl(linkend)})` : text;
+      out += linkend ? `[${text}](${manualUrl(linkend, ctx.manual ?? MANUAL_ZH)})` : text;
       continue;
     }
     if (name === 'type' && child.getAttribute('class') === 'union') {
@@ -288,7 +310,7 @@ function block(node, ctx = {}) {
     const members = [];
     for (let item = node.firstChild; item; item = item.nextSibling) {
       if (item.nodeType === 1 && item.localName === 'member') {
-        const text = ctx.seealso ? seealsoMember(item) : inline(item, ctx).trim();
+        const text = ctx.seealso ? seealsoMember(item, ctx.manual ?? MANUAL_ZH) : inline(item, ctx).trim();
         if (text) members.push(text);
       }
     }
@@ -320,19 +342,19 @@ function block(node, ctx = {}) {
   return inner.length ? inner : [];
 }
 
-function seealsoMember(member) {
+function seealsoMember(member, base) {
   for (let child = member.firstChild; child; child = child.nextSibling) {
     if (child.nodeType === 1 && child.localName === 'function') {
       const name = (child.textContent ?? '').trim();
-      return `[${code(name)}](${manualUrl(`function.${name.replaceAll('_', '-')}`)})`;
+      return `[${code(name)}](${manualUrl(`function.${name.replaceAll('_', '-')}`, base)})`;
     }
     if (child.nodeType === 1 && child.localName === 'link') {
       const linkend = child.getAttribute('linkend');
-      const text = inline(child).trim();
-      return linkend ? `[${text}](${manualUrl(linkend)})` : text;
+      const text = inline(child, { manual: base }).trim();
+      return linkend ? `[${text}](${manualUrl(linkend, base)})` : text;
     }
   }
-  return inline(member).trim();
+  return inline(member, { manual: base }).trim();
 }
 
 function renderSynopsis(syn) {
@@ -383,7 +405,9 @@ function renderSynopsis(syn) {
   return returnType ? `${signature}: ${returnType}` : signature;
 }
 
-export function renderEntry(doc) {
+export function renderEntry(doc, { language = 'zh' } = {}) {
+  const manual = language === 'en' ? MANUAL_EN : MANUAL_ZH;
+  const ctx = { manual };
   const root = doc.documentElement ?? doc;
   const refentry = root.localName === 'refentry' ? root : findFirst(root, 'refentry');
   if (!refentry) throw new Error('缺少 refentry');
@@ -415,7 +439,7 @@ export function renderEntry(doc) {
       const lines = [];
       for (let child = section.firstChild; child; child = child.nextSibling) {
         if (child.nodeType !== 1 || (child.localName ?? child.nodeName) === 'title') continue;
-        lines.push(...block(child, { seealso: role === 'seealso' }));
+        lines.push(...block(child, { seealso: role === 'seealso', manual }));
       }
       if (!lines.length) continue;
       parts.push(`### ${title}`, lines.join('\n\n'));
@@ -423,7 +447,7 @@ export function renderEntry(doc) {
   }
 
   const id = refentry.getAttribute('xml:id') ?? `function.${refname.replaceAll('_', '-')}`;
-  parts.push(`[PHP 官方中文手册](${manualUrl(id)})`);
+  parts.push(`[${MANUAL_LABELS[language]}](${manualUrl(id, manual)})`);
   return { name: refname.toLowerCase(), title: purpose, markdown: parts.join('\n\n') };
 }
 
@@ -440,7 +464,7 @@ function findFirst(node, localName) {
 }
 
 // 生成 Rust 静态表；动态围栏避免文档内容提前闭合原始字符串。
-export function rustTable(rows) {
+export function rustTable(rows, symbol = 'DOCUMENTS') {
   const raw = value => {
     let hashes = '#';
     while (value.includes(`"${hashes}`)) hashes += '#';
@@ -448,5 +472,5 @@ export function rustTable(rows) {
   };
   const lines = rows.map(([name, markdown]) => `    (${JSON.stringify(name)}, ${raw(markdown)}),`);
   return '// 自动生成，请勿手工编辑。数据来源与许可见 NOTICE.md。\n'
-    + 'pub(crate) static DOCUMENTS: &[(&str, &str)] = &[\n' + lines.join('\n') + '\n];\n';
+    + `pub(crate) static ${symbol}: &[(&str, &str)] = &[\n` + lines.join('\n') + '\n];\n';
 }

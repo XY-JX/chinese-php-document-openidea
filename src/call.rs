@@ -115,8 +115,42 @@ fn tokens(source: &str) -> Vec<Token> {
 }
 
 pub fn function_at(source: &str, line: u32, character: u32) -> Option<Call> {
-    let offset = byte_offset(source, line, character)?;
+    analyze(source, line, character).call
+}
+
+/// 任意标识符（含 `->method`、`::method`、类名等）的单词定位，不限于全局函数调用。
+pub fn word_at(source: &str, line: u32, character: u32) -> Option<Call> {
+    analyze(source, line, character).word
+}
+
+pub struct Analysis {
+    pub call: Option<Call>,
+    pub word: Option<Call>,
+}
+
+/// 一次分词同时给出全局函数调用与任意标识符的定位。
+pub fn analyze(source: &str, line: u32, character: u32) -> Analysis {
+    let Some(offset) = byte_offset(source, line, character) else {
+        return Analysis { call: None, word: None };
+    };
     let tokens = tokens(source);
+    let word = tokens.iter()
+        .find(|t| t.start <= offset && offset < t.end && t.word)
+        .and_then(|t| word_from(source, t));
+    let call = function_call_at(&tokens, source, offset);
+    Analysis { call, word }
+}
+
+fn word_from(source: &str, token: &Token) -> Option<Call> {
+    let name = source.get(token.start..token.end)?;
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+        return None;
+    }
+    Some(Call { name: name.to_string(), start: token.start, end: token.end })
+}
+
+fn function_call_at(tokens: &[Token], source: &str, offset: usize) -> Option<Call> {
     let n = tokens.iter().position(|t| t.start <= offset && offset < t.end && t.word)?;
     let token = &tokens[n];
     let name = source.get(token.start..token.end)?;
@@ -143,19 +177,6 @@ pub fn function_at(source: &str, line: u32, character: u32) -> Option<Call> {
         return None;
     }
     Some(Call { name: name.to_ascii_lowercase(), start: token.start, end: token.end })
-}
-
-/// 任意标识符（含 `->method`、`::method`、类名等）的单词定位，不限于全局函数调用。
-pub fn word_at(source: &str, line: u32, character: u32) -> Option<Call> {
-    let offset = byte_offset(source, line, character)?;
-    let tokens = tokens(source);
-    let token = tokens.iter().find(|t| t.start <= offset && offset < t.end && t.word)?;
-    let name = source.get(token.start..token.end)?;
-    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || !name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
-        return None;
-    }
-    Some(Call { name: name.to_string(), start: token.start, end: token.end })
 }
 
 #[cfg(test)]

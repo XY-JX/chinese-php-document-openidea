@@ -8,6 +8,7 @@ import { collectIds, parseXml, renderEntry, resolveIncludes, rustTable } from '.
 
 const { values } = parseArgs({ options: {
   source: { type: 'string' },
+  'en-source': { type: 'string' },
   'en-entities': { type: 'string' },
   builtins: { type: 'string' },
   out: { type: 'string', default: 'data' },
@@ -47,28 +48,32 @@ const entities = collectEntities(zhTexts, enTexts);
 // doc-base 构建期机制的两类缺失实体：
 // 1) 文件包含实体 dir.dir.file → dir/dir/file.xml；
 // 2) 只出现在跳过章节（errors 等）的片段，登记为空串并在 coverage 中记录。
-const includeFiles = new Map();
-for (const filename of await collectFiles(path.join(root, 'reference'), name => name.endsWith('.xml'))) {
-  const dotted = path.relative(root, filename).split(path.sep).join('/').replace(/\.xml$/, '').replaceAll('/', '.');
-  includeFiles.set(dotted, filename);
+function makeOnMissing(root, name) {
+  const includeFiles = new Map();
+  return { includeFiles, onMissing: (entityName) => {
+    const count = () => missingUsage.set(entityName, (missingUsage.get(entityName) ?? 0) + 1);
+    if (registeredMissing.has(entityName)) { count(); return registeredMissing.get(entityName); }
+    const filename = includeFiles.get(entityName);
+    if (filename) {
+      count();
+      return readSync(filename, 'utf8')
+        .replace(/<\?xml[^>]*\?>/g, '')
+        .replace(/<!--[\s\S]*?-->/g, '');
+    }
+    return null;
+  } };
 }
 const registeredMissing = new Map([
   ['errors.no.unusual.errors', ''],
   ['errors.no.unusual.warnings', ''],
 ]);
 const missingUsage = new Map();
-const onMissing = name => {
-  const count = () => missingUsage.set(name, (missingUsage.get(name) ?? 0) + 1);
-  if (registeredMissing.has(name)) { count(); return registeredMissing.get(name); }
-  const filename = includeFiles.get(name);
-  if (filename) {
-    count();
-    return readSync(filename, 'utf8')
-      .replace(/<\?xml[^>]*\?>/g, '')
-      .replace(/<!--[\s\S]*?-->/g, '');
-  }
-  return null;
-};
+const zhMissing = makeOnMissing(root, 'zh');
+for (const filename of await collectFiles(path.join(root, 'reference'), name => name.endsWith('.xml'))) {
+  const dotted = path.relative(root, filename).split(path.sep).join('/').replace(/\.xml$/, '').replaceAll('/', '.');
+  zhMissing.includeFiles.set(dotted, filename);
+}
+const onMissing = zhMissing.onMissing;
 
 const functionFiles = await collectFiles(path.join(root, 'reference'),
   filename => filename.endsWith('.xml') && !filename.endsWith('summary.xml')
@@ -134,36 +139,104 @@ for (const { relative, doc } of entries) {
   index[rendered.name] = { markdown: rendered.markdown, title: rendered.title, source: relative };
 }
 
+// 英文原文兜底：doc-en 函数页中未收录中文翻译的条目，原样渲染（章节标题为英文）。
+const indexEn = Object.create(null);
+const enPageNames = new Set();
+let enMissing = null;
+if (values['en-source']) {
+  const enRoot = path.resolve(values['en-source']);
+  const enEntityTexts = [...enTexts];
+  for (const filename of await collectFiles(path.join(enRoot, 'reference'),
+    filename => filename.endsWith(`${path.sep}entities.ent`) || filename.endsWith('/entities.ent'))) {
+    enEntityTexts.push(await readFile(filename, 'utf8'));
+  }
+  const entitiesEn = collectEntities(enEntityTexts, []);
+  enMissing = makeOnMissing(enRoot, 'en');
+  for (const filename of await collectFiles(path.join(enRoot, 'reference'), name => name.endsWith('.xml'))) {
+    const dotted = path.relative(enRoot, filename).split(path.sep).join('/').replace(/\.xml$/, '').replaceAll('/', '.');
+    enMissing.includeFiles.set(dotted, filename);
+  }
+  const enFiles = await collectFiles(path.join(enRoot, 'reference'),
+    filename => filename.endsWith('.xml') && !filename.endsWith('summary.xml')
+      && /[/\\]functions[/\\]/.test(filename));
+  const enEntries = [];
+  const enIdIndex = new Map();
+  const referenced = new Set();
+  for (const filename of enFiles) {
+    const relative = path.relative(enRoot, filename).split(path.sep).join('/');
+    enPageNames.add(path.basename(filename, '.xml').replaceAll('-', '_'));
+    const raw = await readFile(filename, 'utf8');
+    for (const m of raw.matchAll(/xpointer="([^"]*)"/g)) {
+      const inner = m[1].replace(/^(?:xmlns\([^)]*\)\s*)?xpointer\((.+)\)$/s, '$1');
+      const idMatch = inner.match(/^id\('([^']+)'\)/);
+      if (idMatch) referenced.add(idMatch[1]);
+      else if (/^[\w.-]+$/.test(inner)) referenced.add(inner);
+    }
+    let doc;
+    try {
+      doc = parseXml(expandEntities(raw, entitiesEn, { onMissing: enMissing.onMissing }), relative);
+    } catch (error) {
+      throw new Error(`解析英文原文 ${relative} 失败`, { cause: error });
+    }
+    collectIds(doc, enIdIndex);
+    enEntries.push({ relative, doc });
+  }
+  // 跨页 xi:include 目标：全树登记 xml:id 位置，按需补解析目标页。
+  const idFiles = new Map();
+  for (const filename of await collectFiles(path.join(enRoot, 'reference'), name => name.endsWith('.xml'))) {
+    if (enFiles.includes(filename)) continue;
+    const text = await readFile(filename, 'utf8');
+    for (const m of text.matchAll(/xml:id="([^"]+)"/g)) idFiles.set(m[1], filename);
+  }
+  for (const id of referenced) {
+    if (enIdIndex.has(id)) continue;
+    const filename = idFiles.get(id);
+    if (!filename) throw new Error(`未知的 xi:include 目标：${id}`);
+    const relative = path.relative(enRoot, filename).split(path.sep).join('/');
+    const doc = parseXml(
+      expandEntities(await readFile(filename, 'utf8'), entitiesEn, { onMissing: enMissing.onMissing }), relative);
+    collectIds(doc, enIdIndex);
+  }
+  for (const entry of enEntries) resolveIncludes(entry.doc, enIdIndex);
+  for (const { relative, doc } of enEntries) {
+    const rendered = renderEntry(doc, { language: 'en' });
+    if (!/^[a-z_][a-z0-9_]*$/.test(rendered.name)) continue;
+    if (Object.hasOwn(index, rendered.name)) continue;
+    if (Object.hasOwn(indexEn, rendered.name)) {
+      if (indexEn[rendered.name].markdown !== rendered.markdown) {
+        throw new Error(`英文原文重复函数：${rendered.name}（${relative}）`);
+      }
+      continue;
+    }
+    indexEn[rendered.name] = { markdown: rendered.markdown, title: rendered.title, source: `en:${relative}` };
+  }
+}
+
 for (const name of ['strlen', 'strpos', 'array_map', 'json_encode', 'mb_strlen']) {
   if (!Object.hasOwn(index, name)) throw new Error(`缺失必要中文文档：${name}`);
 }
 
 let abbreviated = 0;
-for (const [name, entry] of Object.entries(index)) {
+for (const entry of [...Object.values(index), ...Object.values(indexEn)]) {
   if (Buffer.byteLength(entry.markdown, 'utf8') >= ABBREVIATE_BYTES) {
     abbreviated += 1;
-    entry.markdown = `**${entry.title || name}**\n\n该函数的中文文档较长，请查看 [PHP 官方中文手册](https://www.php.net/manual/zh/function.${name.replaceAll('_', '-')}.php)。`;
+    entry.markdown = `**${entry.title || '文档较长'}**\n\n该函数的文档较长，请查看 [PHP 官方手册](https://www.php.net/manual/zh/function.${entry.source.replace(/^en:/, '').split('/').pop().replace(/\.xml$/, '').replaceAll('-', '_').replaceAll('_', '-')}.php)。`;
   }
 }
 
 const sorted = Object.keys(index).sort();
-// 内置函数名单：doc-en 全量函数名 ∪ 已收录函数名，供未翻译兜底判断。
-const builtinSet = new Set(sorted);
-if (values.builtins) {
-  const names = JSON.parse(await readFile(path.resolve(values.builtins), 'utf8'));
-  if (!Array.isArray(names) || names.length < 1000) throw new Error('内置函数名单异常');
-  for (const name of names) {
-    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`不安全的内置函数名：${name}`);
-    builtinSet.add(name);
-  }
-}
-const builtins = [...builtinSet].sort();
+const sortedEn = Object.keys(indexEn).sort();
+// 内置函数名单：doc-en 函数页文件名 ∪ 已收录函数名，供兜底判断。
+const builtins = [...new Set([...sorted, ...enPageNames])].sort();
+if (builtins.length < 1000) throw new Error(`内置函数名单数量异常：${builtins.length}`);
 const out = path.resolve(values.out);
 await mkdir(out, { recursive: true });
 await writeFile(path.join(out, 'functions.json'),
   JSON.stringify(Object.fromEntries(sorted.map(name => [name, index[name]])), null, 2) + '\n', 'utf8');
 await writeFile(path.join(out, 'functions.rs'),
   rustTable(sorted.map(name => [name, index[name].markdown])), 'utf8');
+await writeFile(path.join(out, 'functions_en.rs'),
+  rustTable(sortedEn.map(name => [name, indexEn[name].markdown]), 'DOCUMENTS_EN'), 'utf8');
 await writeFile(path.join(out, 'builtins.rs'),
   '// 自动生成，请勿手工编辑。PHP 内置函数名单，来自 php/doc-en 函数页。\n'
   + 'pub(crate) static BUILTIN_NAMES: &[&str] = &[\n'
@@ -172,6 +245,7 @@ const report = {
   source: 'php/doc-zh（PHP 手册官方中文译本）',
   files: functionFiles.length,
   functions: sorted.length,
+  englishEntries: sortedEn.length,
   builtinNames: builtins.length,
   skippedUntranslated,
   skippedMethods,

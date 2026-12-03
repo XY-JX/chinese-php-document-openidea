@@ -2,20 +2,27 @@ mod call;
 mod settings_sync;
 mod source_docs;
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
 use openidea_plugin::hover::{Document, Hover, HoverProvider};
 use openidea_plugin::host::Project;
 use openidea_plugin::{host, Context, Error, Event, EventKind, Invocation, NotificationLevel, Plugin, Position, Range, register_plugin, text};
 
 // 由 Node 构建器从 php/doc-zh 官方中文译本生成静态有序表，避免首次 Hover 解析整份 JSON。
 include!("../data/functions.rs");
-// PHP 内置函数名单（php/doc-en 函数页文件名），用于开关开启时的未翻译兜底。
+// 未收录中文翻译的内置函数，保留 php/doc-en 官方英文原文。
+include!("../data/functions_en.rs");
+// PHP 内置函数名单（php/doc-en 函数页文件名），用于兜底判断。
 include!("../data/builtins.rs");
 
 const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 const MAX_MARKDOWN: usize = 60 * 1024;
 const SETTING_HIDE_LSP: &str = "hideLspHover";
 const SETTINGS_PATH: &str = ".openidea/settings.toml";
-const ATTRIBUTION: &str = "\n\n---\nPHP 手册中文译本 · PHP Documentation Group 与中文翻译小组（CC BY 3.0+）\n\n内容取自官方仓库 php/doc-zh 的对应函数页；签名与行为以当前官方手册为准。";
+const ATTRIBUTION_ZH: &str = "\n\n---\nPHP 手册中文译本 · PHP Documentation Group 与中文翻译小组（CC BY 3.0+）\n\n内容取自官方仓库 php/doc-zh 的对应函数页；签名与行为以当前官方手册为准。";
+const ATTRIBUTION_EN: &str = "\n\n---\nPHP Manual · PHP Documentation Group（CC BY 3.0+）\n\n未收录中文翻译，以上为 php/doc-en 官方英文原文；签名与行为以当前官方手册为准。";
+const ORIGINAL_NOTICE: &str = "未收录中文翻译，以下为官方英文原文。\n\n";
 
 /// PHP 关键字：不为这些词生成源码悬浮。
 const PHP_KEYWORDS: &[&str] = &[
@@ -28,29 +35,43 @@ const PHP_KEYWORDS: &[&str] = &[
 ];
 
 #[derive(Default)]
-struct ChinesePhpDocument;
+struct ChinesePhpDocument {
+    /// 开关值缓存：None 表示未读取，settings-changed 时失效。
+    hide_lsp: Cell<Option<bool>>,
+    /// 源码悬浮缓存：同名符号不重复查索引与读文件。
+    source_cache: RefCell<HashMap<String, Option<String>>>,
+}
 
 fn document_for(name: &str) -> Option<&'static str> {
     let at = DOCUMENTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
     Some(DOCUMENTS[at].1)
 }
 
+fn original_for(name: &str) -> Option<&'static str> {
+    let at = DOCUMENTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
+    Some(DOCUMENTS_EN[at].1)
+}
+
 fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.binary_search(&name).is_ok()
 }
 
-// 兜底：内置函数但未收录翻译时，至少给出官方中文手册入口。
+/// 兜底：内置函数既无译文也无原文时，至少给出官方中文手册入口。
 fn fallback_markdown(name: &str) -> String {
     let manual = format!("https://www.php.net/manual/zh/function.{}.php", name.replace('_', "-"));
-    format!("**`{name}`**（暂未收录中文文档）\n\n[PHP 官方中文手册]({manual})")
+    format!("**`{name}`**（暂未收录文档）\n\n[PHP 官方中文手册]({manual})")
 }
 
-fn hover_content(name: &str, translated: Option<&str>, hide_lsp: bool, builtin: bool) -> Option<String> {
-    match translated {
-        Some(description) => Some(format!("{description}{ATTRIBUTION}")),
-        None if hide_lsp && builtin => Some(fallback_markdown(name)),
-        None => None,
+fn pick_content(name: &str, zh: Option<&str>, en: Option<&str>, hide_lsp: bool, builtin: bool) -> Option<String> {
+    if let Some(translated) = zh {
+        return Some(format!("{translated}{ATTRIBUTION_ZH}"));
     }
+    if !hide_lsp { return None; }
+    if let Some(original) = en {
+        return Some(format!("{ORIGINAL_NOTICE}{original}{ATTRIBUTION_EN}"));
+    }
+    if builtin { return Some(fallback_markdown(name)); }
+    None
 }
 
 /// 开关开启时为框架/自定义符号生成悬浮：查项目符号索引，取定义行与 docblock。
@@ -134,6 +155,8 @@ impl Plugin for ChinesePhpDocument {
         for event in events {
             if let Event::Other { kind, .. } = event {
                 if kind == "settings-changed" {
+                    self.hide_lsp.set(None);
+                    self.source_cache.borrow_mut().clear();
                     sync_all(Some(ctx));
                 }
             }
@@ -145,14 +168,34 @@ impl Plugin for ChinesePhpDocument {
     }
 }
 
+impl ChinesePhpDocument {
+    fn hide_lsp(&self) -> bool {
+        if let Some(cached) = self.hide_lsp.get() { return cached; }
+        let value = host::setting_bool(SETTING_HIDE_LSP).unwrap_or(false);
+        self.hide_lsp.set(Some(value));
+        value
+    }
+
+    fn source_hover_cached(&self, doc_path: &str, name: &str) -> Option<String> {
+        if let Some(cached) = self.source_cache.borrow().get(name) { return cached.clone(); }
+        let value = source_hover(doc_path, name);
+        let mut cache = self.source_cache.borrow_mut();
+        if cache.len() >= 512 { cache.clear(); }
+        cache.insert(name.to_string(), value.clone());
+        value
+    }
+}
+
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
         if doc.language != "php" || doc.text.len() > MAX_DOCUMENT { return None; }
-        let hide_lsp = host::setting_bool(SETTING_HIDE_LSP).unwrap_or(false);
-        if let Some(call) = call::function_at(&doc.text, at.line, at.character) {
-            if let Some(markdown) = hover_content(
+        let hide_lsp = self.hide_lsp();
+        let analysis = call::analyze(&doc.text, at.line, at.character);
+        if let Some(call) = &analysis.call {
+            if let Some(markdown) = pick_content(
                 &call.name,
                 document_for(&call.name),
+                original_for(&call.name),
                 hide_lsp,
                 is_builtin(&call.name),
             ) {
@@ -164,11 +207,11 @@ impl HoverProvider for ChinesePhpDocument {
             }
         }
         if hide_lsp {
-            let word = call::word_at(&doc.text, at.line, at.character)?;
+            let word = analysis.word.as_ref()?;
             if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
                 return None;
             }
-            let markdown = source_hover(&doc.path, &word.name)?;
+            let markdown = self.source_hover_cached(&doc.path, &word.name)?;
             if markdown.len() > MAX_MARKDOWN { return None; }
             return Some(Hover::new(markdown).range(Range {
                 start: text::position(&doc.text, word.start),
@@ -194,10 +237,12 @@ mod tests {
     fn generated_table_is_nonempty_sorted_and_bounded() {
         assert!(DOCUMENTS.len() >= 5);
         assert!(DOCUMENTS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(DOCUMENTS_EN.len() >= 100, "英文原文兜底表应有内容");
+        assert!(DOCUMENTS_EN.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert!(BUILTIN_NAMES.len() >= 1000);
         assert!(BUILTIN_NAMES.windows(2).all(|pair| pair[0] < pair[1]));
-        for (_, markdown) in DOCUMENTS {
-            assert!(markdown.len() + ATTRIBUTION.len() < MAX_MARKDOWN);
+        for (_, markdown) in DOCUMENTS.iter().chain(DOCUMENTS_EN.iter()) {
+            assert!(markdown.len() + ATTRIBUTION_ZH.len() < MAX_MARKDOWN);
         }
     }
 
@@ -208,6 +253,7 @@ mod tests {
             assert!(text.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
             assert!(text.trim_start().starts_with("**"), "应以中文标题开头：{name}");
             assert!(is_builtin(name), "应登记为内置函数：{name}");
+            assert!(original_for(name).is_none(), "已翻译条目不应进原文表：{name}");
         }
         assert!(document_for("not_a_real_php_builtin_987654").is_none());
     }
@@ -215,8 +261,9 @@ mod tests {
     #[test]
     fn hover_returns_name_range_and_attribution() {
         let _mock = MockHost::install();
+        let mut plugin = ChinesePhpDocument::default();
         let doc = document("php", "<?php STRLEN('x');");
-        let hover = ChinesePhpDocument.hover(&doc, Position { line: 0, character: 8 }).unwrap();
+        let hover = plugin.hover(&doc, Position { line: 0, character: 8 }).unwrap();
         assert!(hover.markdown.contains("CC BY 3.0"));
         assert!(hover.markdown.contains("PHP 手册中文译本"));
         assert_eq!(hover.range, Some(Range {
@@ -228,25 +275,29 @@ mod tests {
     #[test]
     fn hover_ignores_other_languages_unknown_functions_and_strings() {
         let _mock = MockHost::install();
+        let mut plugin = ChinesePhpDocument::default();
         let at = Position { line: 0, character: 8 };
-        assert!(ChinesePhpDocument.hover(&document("javascript", "<?php strlen('x');"), at).is_none());
-        assert!(ChinesePhpDocument.hover(&document("php", "<?php unknown_987();"), at).is_none());
-        assert!(ChinesePhpDocument.hover(&document("php", "<?php 'strlen(x)';"), at).is_none());
+        assert!(plugin.hover(&document("javascript", "<?php strlen('x');"), at).is_none());
+        assert!(plugin.hover(&document("php", "<?php unknown_987();"), at).is_none());
+        assert!(plugin.hover(&document("php", "<?php 'strlen(x)';"), at).is_none());
     }
 
     #[test]
-    fn fallback_shows_only_for_builtins_when_hide_enabled() {
-        let fallback = hover_content("strlen", None, true, true).unwrap();
-        assert!(fallback.contains("暂未收录中文文档"));
-        assert!(fallback.contains("https://www.php.net/manual/zh/function.strlen.php"));
-        assert!(hover_content("my_helper", None, true, false).is_none());
-        assert!(hover_content("strlen", None, false, true).is_none());
+    fn fallback_shows_original_or_link_only_when_hide_enabled() {
+        let original = pick_content("array_find", None, Some("English body"), true, true).unwrap();
+        assert!(original.contains("未收录中文翻译"));
+        assert!(original.contains("English body"));
+        assert!(pick_content("my_helper", None, Some("English body"), false, false).is_none());
+        let link = pick_content("strlen", None, None, true, true).unwrap();
+        assert!(link.contains("暂未收录文档"));
+        assert!(link.contains("https://www.php.net/manual/zh/function.strlen.php"));
+        assert!(pick_content("my_helper", None, None, true, false).is_none());
     }
 
     #[test]
-    fn translated_documents_dominate_over_fallback() {
-        let content = hover_content("strlen", Some("正文"), true, true).unwrap();
+    fn translated_documents_dominate_over_original() {
+        let content = pick_content("strlen", Some("正文"), Some("English body"), true, true).unwrap();
         assert!(content.starts_with("正文"));
-        assert!(!content.contains("暂未收录"));
+        assert!(!content.contains("English body"));
     }
 }
