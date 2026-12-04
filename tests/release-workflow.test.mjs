@@ -24,8 +24,8 @@ test('只有依赖成功构建的 tag 发布任务拥有写权限', () => {
 test('产物文件名来自校验后的版本，没有固定旧版本或原始 tag shell 插值', () => {
   assert.match(workflow, /node scripts\/release-version\.mjs/);
   assert.match(workflow, /steps\.version\.outputs\.version/);
-  assert.match(workflow, /local\.chinese-php-document-\$\{VERSION\}\.oiplugin/);
-  assert.doesNotMatch(workflow, /local\.chinese-php-document-0\.1\.0\.oiplugin/);
+  assert.match(workflow, /xy-jx\.chinese-php-document-\$\{VERSION\}\.oiplugin/);
+  assert.doesNotMatch(workflow, /xy-jx\.chinese-php-document-0\.1\.0\.oiplugin/);
   assert.doesNotMatch(workflow, /\$\{\{\s*github\.ref_name\s*\}\}/);
 });
 

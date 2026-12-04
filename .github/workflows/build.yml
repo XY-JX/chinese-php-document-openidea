@@ -161,7 +161,7 @@ jobs:
             '文档来源与署名说明保留在安装包的 NOTICE.md。' \
             > "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG" \
-            "local.chinese-php-document-${VERSION}.oiplugin" \
+            "xy-jx.chinese-php-document-${VERSION}.oiplugin" \
             SHA256SUMS coverage.json toolchain.txt Cargo.lock build-tool.sha256 \
             --verify-tag --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
