@@ -80,6 +80,26 @@ fn constant_content(name: &str, hide_lsp: bool) -> Option<String> {
     constant_original_for(name).map(|original| format!("{original}{ATTRIBUTION_EN}"))
 }
 
+/// PHP 超全局变量简卡：类型维度与官方手册入口。
+fn superglobal_card(name: &str) -> Option<String> {
+    let (summary, kind) = match name {
+        "_GET" => ("HTTP GET 参数", "array"),
+        "_POST" => ("HTTP POST 参数", "array"),
+        "_COOKIE" => ("HTTP Cookie", "array"),
+        "_FILES" => ("上传文件", "array"),
+        "_ENV" => ("环境变量", "array"),
+        "_REQUEST" => ("请求参数（GET/POST/Cookie 合并）", "array"),
+        "_SERVER" => ("执行环境与请求信息", "array"),
+        "_SESSION" => ("会话数据", "array"),
+        "GLOBALS" => ("全局变量表", "array"),
+        _ => return None,
+    };
+    let manual = "https://www.php.net/manual/zh/reserved.variables.php";
+    Some(format!(
+        "**`{name}`**\n\n类型：`{kind}` · {summary}\n\n[PHP 官方中文手册]({manual})"
+    ))
+}
+
 fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.binary_search(&name).is_ok()
 }
@@ -142,6 +162,10 @@ fn source_hover(doc_path: &str, name: &str, preferred: Option<&str>, language: &
 fn file_uri(path: &str) -> String {
     let p = path.replace('\\', "/").replace('%', "%25").replace(' ', "%20");
     if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") }
+}
+
+fn byte_before_dollar(text: &str, start: usize) -> bool {
+    start.checked_sub(1).and_then(|i| text.as_bytes().get(i)).copied() == Some(b'$')
 }
 
 /// 源码悬浮的卡片布局：容器名 → 签名 → 分隔线 → 一句话标题 → 参数速览 → 来源。
@@ -292,25 +316,35 @@ impl ChinesePhpDocument {
         if let Some(card) = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), language) {
             return Some(card);
         }
-        // b) 变量 → 解析出类型的定义卡片（类/接口等）。
+        // b) 变量 → 类型定义卡片：$this/self 所在类，或类型提示/赋值解析出的类。
         let byte_before = word.start.checked_sub(1).and_then(|i| doc.text.as_bytes().get(i)).copied();
         let is_variable = language != "php" || byte_before == Some(b'$');
-        if is_variable {
-            if let Some(class) = receiver::resolve_class(&doc.text, word.start, &receiver::Receiver::Variable(word.name.clone())) {
-                if !class.eq_ignore_ascii_case(&word.name) {
-                    if let Some(card) = self.source_hover_cached(&doc.path, &class, Some(class.as_str()), language) {
-                        return Some(card);
-                    }
+        let lowered = word.name.to_ascii_lowercase();
+        let this_like = matches!(lowered.as_str(), "this" | "self" | "static");
+        let mut resolved = if this_like {
+            receiver::resolve_class(&doc.text, word.start, &receiver::Receiver::This)
+        } else if is_variable {
+            receiver::resolve_class(&doc.text, word.start, &receiver::Receiver::Variable(word.name.clone()))
+        } else {
+            None
+        };
+        if let Some(class) = resolved.clone() {
+            if !class.eq_ignore_ascii_case(&word.name) {
+                if let Some(card) = self.source_hover_cached(&doc.path, &class, Some(class.as_str()), language) {
+                    return Some(card);
                 }
             }
         }
-        // c) 文件内定义卡片。
+        // c) 文件内定义卡片（解析出的类型降级为卡片头部标注）。
         let definition = source_docs::extract_definition_for(&doc.text, &word.name, language)?;
+        if resolved.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&word.name)) {
+            resolved = None;
+        }
         let root = host::projects().ok()
             .and_then(|projects| projects.first().and_then(|p| p.root().ok()))
             .unwrap_or_default();
         let relative = doc.path.strip_prefix(&root).unwrap_or(&doc.path).trim_start_matches(['/', '\\']);
-        Some(render_source_block(&None, &definition, relative, &doc.path, language))
+        Some(render_source_block(&resolved, &definition, relative, &doc.path, language))
     }
 
     fn hover_to(&self, doc: &Document, word: &call::Call, language: &str) -> Option<Hover> {
@@ -353,6 +387,15 @@ impl HoverProvider for ChinesePhpDocument {
                     start: text::position(&doc.text, word.start),
                     end: text::position(&doc.text, word.end),
                 }));
+            }
+            // 超全局变量（$_SERVER 等）：类型维度简卡，不受开关限制。
+            if analysis.call.is_none() && byte_before_dollar(&doc.text, word.start) {
+                if let Some(markdown) = superglobal_card(&word.name) {
+                    return Some(Hover::new(markdown).range(Range {
+                        start: text::position(&doc.text, word.start),
+                        end: text::position(&doc.text, word.end),
+                    }));
+                }
             }
             if !hide_lsp { return None; }
             if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
@@ -453,6 +496,15 @@ mod tests {
         assert!(zh.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
         assert!(constant_for("SORT_ASC").is_some());
         assert!(constant_content("NOT_A_REAL_CONST_XYZ", true).is_none());
+    }
+
+    #[test]
+    fn superglobal_cards_show_type_dimension() {
+        let card = superglobal_card("_SERVER").unwrap();
+        assert!(card.contains("**`_SERVER`**"));
+        assert!(card.contains("类型：`array`"));
+        assert!(card.contains("reserved.variables.php"));
+        assert!(superglobal_card("_NOT_A_SUPERGLOBAL").is_none());
     }
     #[test]
     fn source_card_includes_full_doc_comments() {
