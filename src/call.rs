@@ -156,9 +156,28 @@ pub fn analyze(source: &str, line: u32, character: u32) -> Analysis {
     let tokens = tokens(source);
     let word = tokens.iter()
         .find(|t| t.start <= offset && offset < t.end && t.word)
-        .and_then(|t| word_from(source, t));
+        .and_then(|t| word_from(source, t))
+        .or_else(|| {
+            // 字符串字面量内的标识符（define('NAME') 等）。
+            let token = tokens.iter().find(|t| t.start <= offset && offset < t.end && !t.word)?;
+            identifier_in_span(source, token.start, token.end, offset)
+        });
     let call = function_call_at(&tokens, source, offset);
     Analysis { call, word }
+}
+
+fn identifier_in_span(source: &str, start: usize, end: usize, offset: usize) -> Option<Call> {
+    if offset < start || offset >= end { return None; }
+    let bytes = source.as_bytes();
+    let mut s = offset;
+    while s > start && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_') { s -= 1; }
+    let mut e = offset;
+    while e < end && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') { e += 1; }
+    let name = source.get(s..e)?;
+    if name.is_empty() || !(name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_') {
+        return None;
+    }
+    Some(Call { name: name.to_string(), start: s, end: e })
 }
 
 fn word_from(source: &str, token: &Token) -> Option<Call> {
@@ -285,7 +304,8 @@ mod tests {
         assert_eq!(at_word("<?php Login::run();", "Login").unwrap().name, "Login");
         assert_eq!(at_word("<?php Login::run();", "run").unwrap().name, "run");
         assert_eq!(at_word("<?php strlen('x');", "strlen").unwrap().name, "strlen");
-        assert!(at_word("<?php 'post()';", "post()").is_none());
+        // 字符串内标识符可用于 define('NAME') 等常量定位。
+        assert_eq!(at_word("<?php define('MY_CONST', 1);", "MY_CONST").unwrap().name, "MY_CONST");
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn is_definition_line(line: &str, name: &str) -> bool {
     if let Some(after) = rest.strip_prefix("function") {
         if after.starts_with(|c: char| c.is_whitespace()) {
             let callee = after.trim_start().trim_start_matches('&').trim_start();
-            return word_starts_with(callee, name) && callee[name.len()..].trim_start().starts_with('(');
+            if word_starts_with(callee, name) && callee[name.len()..].trim_start().starts_with('(') { return true; }
         }
     }
     // 常量：const NAME = …（类常量可带修饰符）。
@@ -66,31 +66,53 @@ fn is_definition_line(line: &str, name: &str) -> bool {
             return word_starts_with(target, name) && target[name.len()..].trim_start().starts_with(['=', ';']);
         }
     }
-    for kind in CLASS_KINDS {
-        if let Some(after) = rest.strip_prefix(*kind) {
-            if after.starts_with(|c: char| c.is_whitespace()) {
-                return word_starts_with(after.trim_start(), name);
+    let trimmed = line.trim();
+    // define('NAME', …) 形式的常量定义（大小写不敏感）。
+    if let Some(at) = trimmed.find("define(") {
+        let arg = trimmed[at + 7..].trim_start();
+        if let Some(quote) = arg.chars().next().filter(|c| *c == '\'' || *c == '"') {
+            if let Some(end) = arg[1..].find(quote) {
+                if arg[1..1 + end].eq_ignore_ascii_case(name) { return true; }
             }
         }
     }
-    // 属性：[修饰符][类型] $name；排除语句行与函数调用行。
+    for kind in CLASS_KINDS {
+        if let Some(after) = rest.strip_prefix(*kind) {
+            if after.starts_with(|c: char| c.is_whitespace()) {
+                if word_starts_with(after.trim_start(), name) { return true; }
+            }
+        }
+    }
     let dollar = format!("${name}");
-    let trimmed = line.trim();
     if let Some(at) = find_word(trimmed, &dollar, trimmed.len()) {
+        let after = trimmed[at + dollar.len()..].trim_start();
+        // 变量赋值：$name = …（排除 == 比较与 => 键值对）。
+        if after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>") {
+            return true;
+        }
+        // 属性与签名参数：[修饰符][类型] $name。
         let first = trimmed.split_whitespace().next().unwrap_or("");
         let is_statement = matches!(first, "return" | "echo" | "throw" | "print" | "case" | "new" | "yield"
             | "global" | "if" | "while" | "switch" | "foreach" | "for" | "do" | "unset" | "isset" | "empty");
-        if !trimmed.contains('(') && !is_statement {
-            let before = trimmed[..at].trim_end();
-            let type_like = before.is_empty() || before.split_whitespace().all(|w| w.chars().all(|c| {
-                c.is_alphanumeric() || matches!(c, '\\' | '_' | '?' | '|' | '<' | '>' | ',')
-            }));
+        if !is_statement {
+            let head = word_before(trimmed, at);
+            let type_like = head.is_some_and(|w| {
+                let w = w.trim_start_matches('?');
+                w.chars().all(|c| c.is_alphanumeric() || matches!(c, '\\' | '_' | '|' | '<' | '>' | ','))
+            });
             if type_like { return true; }
         }
     }
     false
 }
 
+fn word_before(text: &str, at: usize) -> Option<&str> {
+    let before = text.get(..at)?.trim_end();
+    let start = before.rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '\\' | '_' | '?' | '|' | '<' | '>' | ',')))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    before.get(start..).filter(|w| !w.is_empty())
+}
 /// 清理一行 docblock：去掉 `/**`、`*/` 与行首 `*`。
 fn clean_doc_line(line: &str) -> String {
     let mut s = line.trim();
@@ -204,12 +226,14 @@ fn is_generic_definition(line: &str, name: &str) -> bool {
     for prefix in ["async def ", "def ", "class ", "struct ", "enum ", "trait ", "interface "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let rest = rest.trim_start();
-            return word_starts_with(rest, name)
+            if word_starts_with(rest, name)
                 && (rest[name.len()..].trim_start().starts_with('(')
                     || rest[name.len()..].trim_start().starts_with(':')
                     || rest[name.len()..].trim_start().is_empty()
                     || prefix != "class " && prefix != "struct " && prefix != "enum "
-                        && prefix != "trait " && prefix != "interface ");
+                        && prefix != "trait " && prefix != "interface ") {
+                return true;
+            }
         }
     }
     if let Some(rest) = trimmed.strip_prefix("fn ") {
@@ -218,7 +242,7 @@ fn is_generic_definition(line: &str, name: &str) -> bool {
     }
     if let Some(at) = find_word(trimmed, "fn", trimmed.len()) {
         let rest = trimmed[at + 2..].trim_start();
-        return word_starts_with(rest, name) && rest[name.len()..].trim_start().starts_with('(');
+        if word_starts_with(rest, name) && rest[name.len()..].trim_start().starts_with('(') { return true; }
     }
     if trimmed.starts_with("func ") {
         let after = trimmed[5..].trim_start();
@@ -226,16 +250,28 @@ fn is_generic_definition(line: &str, name: &str) -> bool {
             Some(paren) if after.starts_with('(') => after[paren + 1..].trim_start(),
             _ => after,
         };
-        return word_starts_with(after, name) && after[name.len()..].trim_start().starts_with('(');
+        if word_starts_with(after, name) && after[name.len()..].trim_start().starts_with('(') { return true; }
     }
     // 通用兜底：name 后跟 (，且行内含声明关键字或 => / = 赋值，排除 if/while 调用。
     let Some(at) = find_word(trimmed, name, trimmed.len()) else { return false; };
     let after_name = trimmed[at + name.len()..].trim_start();
     // 常量/变量声明：const|let|var name = / :（无括号）。
-    if !trimmed.contains('(') && (after_name.starts_with('=') || after_name.starts_with(':') || after_name.is_empty()) {
-        let before = &trimmed[..at];
-        if ["const", "let", "var", "static", "final", "public", "private", "protected", "readonly"]
-            .iter().any(|keyword| find_word(before, keyword, before.len()).is_some()) {
+    if !trimmed.contains('(') {
+        // 赋值定义：name = …（排除 == 与 =>）。
+        if after_name.starts_with('=') && !after_name.starts_with("==") && !after_name.starts_with("=>") {
+            return true;
+        }
+        if after_name.starts_with(':') || after_name.is_empty() {
+            let before = &trimmed[..at];
+            if ["const", "let", "var", "static", "final", "public", "private", "protected", "readonly"]
+                .iter().any(|keyword| find_word(before, keyword, before.len()).is_some()) {
+                return true;
+            }
+        }
+    } else if after_name.starts_with(':') {
+        // 签名参数：name: Type（TS/Python），排除对象字面量 name: 1。
+        let kind = after_name[1..].trim_start();
+        if kind.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '?' || c == '\\' || c == '{') {
             return true;
         }
     }
@@ -426,6 +462,27 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn extracts_define_assignments_and_params() {
+        let source = "<?php\n/** 调试开关 */\ndefine('APP_DEBUG', true);\nfunction f(Request $user) {\n    $result = compute();\n}\n";
+        let debug = extract_definition(source, "APP_DEBUG").unwrap();
+        assert_eq!(debug.signature, "define('APP_DEBUG', true);");
+        assert!(debug.doc.unwrap().summary.contains("调试开关"));
+        let user = extract_definition(source, "user").unwrap();
+        assert!(user.signature.contains("function f(Request $user)"), "签名参数也应识别: {}", user.signature);
+        let result = extract_definition(source, "result").unwrap();
+        assert_eq!(result.signature, "$result = compute();");
+    }
+
+    #[test]
+    fn extracts_plain_assignments_in_other_languages() {
+        let source = "# 最大重试次数\nMAX_RETRIES = 3\ndef f(x: Request):\n    pass\n";
+        let max = extract_definition_for(source, "MAX_RETRIES", "python").unwrap();
+        assert!(max.doc.unwrap().summary.starts_with("最大重试次数"));
+        let x = extract_definition_for(source, "x", "python").unwrap();
+        assert_eq!(x.signature, "def f(x: Request):");
+    }
     #[test]
     fn extracts_constants_and_properties() {
         let source = "<?php\nclass CodeModel {\n    /** 成功码 */\n    public const SUCCESS = 200;\n    protected string $token = '';\n}\nconst GLOBAL_FLAG = 1;\n";

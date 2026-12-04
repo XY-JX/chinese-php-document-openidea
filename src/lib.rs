@@ -131,8 +131,8 @@ fn source_hover(doc_path: &str, name: &str, preferred: Option<&str>, language: &
         let marker = format!("{relative}:{}", symbol.location.range.start.line);
         if seen.contains(&marker) { continue; }
         seen.push(marker);
-        let source = project.read_file(relative).ok()?;
-        let definition = source_docs::extract_definition_for(&source, name, language)?;
+        let Ok(source) = project.read_file(relative) else { continue; };
+        let Some(definition) = source_docs::extract_definition_for(&source, name, language) else { continue; };
         blocks.push(render_source_block(&symbol.container, &definition, relative, &symbol.location.path, language));
     }
     if blocks.is_empty() { return None; }
@@ -283,6 +283,46 @@ impl ChinesePhpDocument {
     }
 }
 
+impl ChinesePhpDocument {
+    /// 源码卡片三级回退：项目符号卡 → 变量类型定义卡 → 文件内定义卡（常量/属性/参数/赋值/define）。
+    fn source_card(&self, doc: &Document, word: &call::Call, language: &str) -> Option<String> {
+        // a) 项目符号索引卡片（含 $x-> / Foo:: 接收者消歧）。
+        let preferred = receiver::receiver_before(&doc.text, word.start)
+            .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
+        if let Some(card) = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), language) {
+            return Some(card);
+        }
+        // b) 变量 → 解析出类型的定义卡片（类/接口等）。
+        let byte_before = word.start.checked_sub(1).and_then(|i| doc.text.as_bytes().get(i)).copied();
+        let is_variable = language != "php" || byte_before == Some(b'$');
+        if is_variable {
+            if let Some(class) = receiver::resolve_class(&doc.text, word.start, &receiver::Receiver::Variable(word.name.clone())) {
+                if !class.eq_ignore_ascii_case(&word.name) {
+                    if let Some(card) = self.source_hover_cached(&doc.path, &class, Some(class.as_str()), language) {
+                        return Some(card);
+                    }
+                }
+            }
+        }
+        // c) 文件内定义卡片。
+        let definition = source_docs::extract_definition_for(&doc.text, &word.name, language)?;
+        let root = host::projects().ok()
+            .and_then(|projects| projects.first().and_then(|p| p.root().ok()))
+            .unwrap_or_default();
+        let relative = doc.path.strip_prefix(&root).unwrap_or(&doc.path).trim_start_matches(['/', '\\']);
+        Some(render_source_block(&None, &definition, relative, &doc.path, language))
+    }
+
+    fn hover_to(&self, doc: &Document, word: &call::Call, language: &str) -> Option<Hover> {
+        let markdown = self.source_card(doc, word, language)?;
+        if markdown.len() > MAX_MARKDOWN { return None; }
+        Some(Hover::new(markdown).range(Range {
+            start: text::position(&doc.text, word.start),
+            end: text::position(&doc.text, word.end),
+        }))
+    }
+}
+
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
         if doc.language != "php" && !SUPPORTED_LANGUAGES.contains(&doc.language.as_str()) { return None; }
@@ -318,30 +358,14 @@ impl HoverProvider for ChinesePhpDocument {
             if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
                 return None;
             }
-            // 接收者消歧：$x-> / Foo:: / $this-> 解析出类名后只展示对应实现。
-            let preferred = receiver::receiver_before(&doc.text, word.start)
-                .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
-            let markdown = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), "php")?;
-            if markdown.len() > MAX_MARKDOWN { return None; }
-            return Some(Hover::new(markdown).range(Range {
-                start: text::position(&doc.text, word.start),
-                end: text::position(&doc.text, word.end),
-            }));
+            return self.hover_to(doc, word, "php");
         }
         // 其他语言：原样源码卡片（注释不翻译），开关开启时展示。
         if !hide_lsp { return None; }
         let word = call::plain_word_at(&doc.text, at.line, at.character)?;
-        let preferred = receiver::receiver_before(&doc.text, word.start)
-            .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
-        let markdown = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), &doc.language)?;
-        if markdown.len() > MAX_MARKDOWN { return None; }
-        Some(Hover::new(markdown).range(Range {
-            start: text::position(&doc.text, word.start),
-            end: text::position(&doc.text, word.end),
-        }))
+        self.hover_to(doc, &word, &doc.language)
     }
 }
-
 register_plugin!(ChinesePhpDocument, hover);
 
 #[cfg(test)]
