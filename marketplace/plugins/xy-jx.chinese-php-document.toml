@@ -1,8 +1,7 @@
 repository = "https://github.com/XY-JX/chinese-php-document-openidea"
 
-# sha256 必须与 Release 资产（CI 签名构建）的 SHA256SUMS 一致；
-# 提交 PR 前用 Release 里的实际值替换。见 marketplace/README.md。
+# sha256 取自 v0.4.0 Release 的 SHA256SUMS（CI 签名构建产物）。
 [[versions]]
 version = "0.4.0"
 package = "https://github.com/XY-JX/chinese-php-document-openidea/releases/download/v0.4.0/xy-jx.chinese-php-document-0.4.0.oiplugin"
-sha256 = "250836809e17e901c11366638185217d87b9345f1f714a8de15743d3a9c64ead"
+sha256 = "f946782cdba09cab7bf1739d84e68ce78a08379f811863900c8bf17433782879"
