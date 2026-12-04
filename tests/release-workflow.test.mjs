@@ -58,3 +58,11 @@ test('文档构建走官方中文译本管线并随包保存覆盖率报告', ()
 test('发行目录包含清单引用的设置 schema 文件', () => {
   assert.match(workflow, /cp plugin\.toml LICENSE NOTICE\.md README\.md settings\.schema\.json staging\//);
 });
+
+test('发布后自动向登记仓库提审 PR（registry-pr）', () => {
+  assert.match(workflow, /registry-pr:/);
+  assert.match(workflow, /secrets\.PLUGIN_PR_TOKEN/);
+  assert.match(workflow, /l0ng-ai\/openidea-plugins/);
+  assert.match(workflow, /gh pr create --repo l0ng-ai\/openidea-plugins/);
+  assert.match(workflow, /needs: \[build, release\]/);
+});

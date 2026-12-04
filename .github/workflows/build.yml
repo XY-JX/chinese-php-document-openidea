@@ -165,3 +165,67 @@ jobs:
             SHA256SUMS coverage.json toolchain.txt Cargo.lock build-tool.sha256 \
             --verify-tag --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+
+  registry-pr:
+    needs: [build, release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 获取本仓库源码
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6 / Node 24
+        with:
+          persist-credentials: false
+
+      - name: 下载本次构建的已校验安装包
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8 / Node 24
+        with:
+          name: chinese-php-document-openidea-${{ needs.build.outputs.version }}
+          path: release-files
+
+      - name: 自动向插件市场登记仓库提审 PR
+        env:
+          GH_TOKEN: ${{ secrets.PLUGIN_PR_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -eu
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::warning::未设置 PLUGIN_PR_TOKEN，跳过市场登记 PR；请手动按 marketplace/README.md 提交"
+            exit 0
+          fi
+          BR="release-v${VERSION}"
+          if gh pr list --repo l0ng-ai/openidea-plugins --head "XY-JX:${BR}" --state open | grep -q .; then
+            echo "版本 ${VERSION} 的登记 PR 已存在，跳过"
+            exit 0
+          fi
+          cd release-files
+          SHA=$(grep 'oiplugin' SHA256SUMS | awk '{print $1}' | head -1)
+          PKG="xy-jx.chinese-php-document-${VERSION}.oiplugin"
+          # 取登记仓库现有条目（保留已有 [[versions]]）；不存在则为首次登记。
+          if curl -fsSL "https://raw.githubusercontent.com/l0ng-ai/openidea-plugins/main/plugins/xy-jx.chinese-php-document.toml" -o registry.toml; then
+            if grep -q "version = \"${VERSION}\"" registry.toml; then
+              echo "版本 ${VERSION} 已登记，跳过"
+              exit 0
+            fi
+          else
+            printf 'repository = "https://github.com/XY-JX/chinese-php-document-openidea"\nsuggest = ["composer.json"]\n' > registry.toml
+          fi
+          {
+            printf '\n[[versions]]\nversion = "%s"\n' "${VERSION}"
+            printf 'package = "https://github.com/XY-JX/chinese-php-document-openidea/releases/download/v%s/%s"\n' "${VERSION}" "${PKG}"
+            printf 'sha256 = "%s"\n' "${SHA}"
+          } >> registry.toml
+          # 同步 fork → 建分支 → 写文件 → 提 PR（publishers 首次缺失时一并带上）
+          gh api -X POST "repos/XY-JX/openidea-plugins/merge-upstream" -f branch="main" >/dev/null 2>&1 || true
+          FORK_SHA=$(gh api "repos/XY-JX/openidea-plugins/branches/main" --jq .commit.sha)
+          gh api -X POST "repos/XY-JX/openidea-plugins/git/refs" -f ref="refs/heads/${BR}" -f sha="${FORK_SHA}" >/dev/null
+          gh api -X PUT "repos/XY-JX/openidea-plugins/contents/plugins/xy-jx.chinese-php-document.toml" \
+            -f message="Add version ${VERSION}" -f content="$(base64 -w0 registry.toml)" -f branch="${BR}" >/dev/null
+          if ! curl -fsSL "https://raw.githubusercontent.com/l0ng-ai/openidea-plugins/main/publishers/xy-jx.toml" >/dev/null 2>&1; then
+            gh api -X PUT "repos/XY-JX/openidea-plugins/contents/publishers/xy-jx.toml" \
+              -f message="Add publisher xy-jx" -f content="$(base64 -w0 ../marketplace/publishers/xy-jx.toml)" -f branch="${BR}" >/dev/null
+          fi
+          gh pr create --repo l0ng-ai/openidea-plugins --head "XY-JX:${BR}" \
+            --title "Add version ${VERSION} of xy-jx.chinese-php-document" \
+            --body "Automated registry update for ${VERSION}: signed package (${PKG}) with sha256 from the release SHA256SUMS. Source and capability justifications: https://github.com/XY-JX/chinese-php-document-openidea#readme" \
+            || echo "::warning::PR 创建失败或已存在，请查看登记仓库的 pull requests"

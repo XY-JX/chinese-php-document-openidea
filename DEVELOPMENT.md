@@ -140,6 +140,11 @@ CI 流程：版本四源校验 → npm 测试 → 数据构建（doc-zh + doc-en
 
 **标签不覆盖**：Release 不重建；只有构建失败且未产出 Release 时才可删除远端标签重打（`git tag -d` + `git push origin :refs/tags/X.Y.Z` 后重新打）。
 
+**发布即自动提审**：Release 创建成功后，`registry-pr` 任务会自动向登记仓库提市场 PR——
+同步 fork → 取 Release 的 `SHA256SUMS` 哈希 → 追加 `[[versions]]`（保留已有版本条目）→
+建分支 `release-vX.Y.Z` → 开 PR。需要一次性配置 secret **`PLUGIN_PR_TOKEN`**
+（GitHub PAT，`public_repo` 权限即可；缺失时任务跳过并告警，可按 §5.4 手动补交）。
+
 ### 5.4 插件市场登记（l0ng-ai/openidea-plugins）
 
 一次性准备（已完成，登记条目随版本更新于 `marketplace/plugins/`）：
@@ -149,15 +154,23 @@ CI 流程：版本四源校验 → npm 测试 → 数据构建（doc-zh + doc-en
 | 发布者 id | `xy-jx`（插件 id：`xy-jx.chinese-php-document`） |
 | 私钥 | 项目根 `xy-jx.key`（`.gitignore` 的 `*.key` 排除，**绝不提交**；异地备份） |
 | 公钥 | `marketplace/publishers/xy-jx.toml`（已登记） |
-| CI 密钥 | GitHub secret `PLUGIN_SIGNING_KEY` = 私钥全文 |
+| CI 密钥 | GitHub secret `PLUGIN_SIGNING_KEY` = 私钥全文（签名打包） |
+| CI 密钥 | GitHub secret `PLUGIN_PR_TOKEN` = PAT（自动提审 PR，`public_repo` 权限） |
 
-每发一版（模板在 `marketplace/`）：
+每发一版**全自动**（打 tag 即可）：`registry-pr` 任务取 Release 哈希 → 追加 `[[versions]]` →
+向登记仓库开 PR。人工只剩：打 tag、跟进 PR 审核意见、合并后确认收录（检查方法见 §5.4 末）。
+手动兜底（自动化不可用时，模板在 `marketplace/`）：
 
 1. 从 Release 的 `SHA256SUMS` 取新包哈希；
 2. 在 `marketplace/plugins/xy-jx.chinese-php-document.toml` 追加一段
    `[[versions]]`（version / package URL / sha256），旧版本保留；
 3. 向登记仓库提 PR（`publishers/` 首次才需要）；其 CI 校验哈希、签名与 `check`，
    合并后约一小时进市场索引，用户在 设置 › 插件 › 插件市场 安装。
+
+**收录检查**（三层）：① PR 是否 Merged（`l0ng-ai/openidea-plugins/pulls`）；
+② `curl -sI https://raw.githubusercontent.com/l0ng-ai/openidea-plugins/main/plugins/xy-jx.chinese-php-document.toml` 200 = 已登记；
+③ `curl -s https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json | grep -c "xy-jx.chinese-php-document"` 有输出 = 已进市场索引；
+最终以 设置 › 插件 › 插件市场 可搜到为准（齿轮菜单 › 重新扫描插件可跳过每日轮询）。
 
 ### 5.5 本地签名演练与 CLI
 
