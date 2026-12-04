@@ -16,11 +16,10 @@
 
 1. **CI 签名密钥（一次性）**：GitHub 仓库 Settings → Secrets and variables → Actions → New secret，
    名称 `PLUGIN_SIGNING_KEY`，值为 `xy-jx.key` 文件的完整文本内容。工作流打包时自动签名。
-2. **打 tag**：版本三/四源同步（含 `Cargo.lock`）并推送 main 后执行
-   `git tag -a v0.4.0 -m "…" && git push origin v0.4.0`；CI 构建签名包并创建 GitHub Release。
-3. **核对 sha256**：下载 Release 的 `SHA256SUMS`，把 `xy-jx.chinese-php-document-0.4.0.oiplugin`
-   的哈希值替换进 [`plugins/xy-jx.chinese-php-document.toml`](plugins/xy-jx.chinese-php-document.toml)
-   （本文件当前占位的是本地演练构建的值，**必须以 CI 产物为准**）。
+2. **打 tag**：版本四源同步（含 `Cargo.lock`）并推送 main 后执行
+   `git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z`；CI 构建签名包并创建 GitHub Release。
+3. **核对 sha256**：下载 Release 的 `SHA256SUMS`，把 `xy-jx.chinese-php-document-<version>.oiplugin`
+   的哈希值替换进 [`plugins/xy-jx.chinese-php-document.toml`](plugins/xy-jx.chinese-php-document.toml)。
 4. **提交登记 PR** 到 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins)：
    - `publishers/xy-jx.toml` → 仓库 `publishers/` 目录（首次注册发布者，以后只改插件文件）
    - `plugins/xy-jx.chinese-php-document.toml` → 仓库 `plugins/` 目录

@@ -142,7 +142,7 @@ CI 流程：版本四源校验 → npm 测试 → 数据构建（doc-zh + doc-en
 
 ### 5.4 插件市场登记（l0ng-ai/openidea-plugins）
 
-一次性准备（已完成 v0.4.0）：
+一次性准备（已完成，登记条目随版本更新于 `marketplace/plugins/`）：
 
 | 项 | 位置 |
 |---|---|

@@ -1,7 +1,7 @@
 repository = "https://github.com/XY-JX/chinese-php-document-openidea"
 
-# sha256 取自 v0.4.0 Release 的 SHA256SUMS（CI 签名构建产物）。
+# sha256 取自 Release 的 SHA256SUMS（CI 签名构建产物，已验签 publisher=xy-jx）。
 [[versions]]
-version = "0.4.0"
-package = "https://github.com/XY-JX/chinese-php-document-openidea/releases/download/v0.4.0/xy-jx.chinese-php-document-0.4.0.oiplugin"
-sha256 = "f946782cdba09cab7bf1739d84e68ce78a08379f811863900c8bf17433782879"
+version = "0.4.1"
+package = "https://github.com/XY-JX/chinese-php-document-openidea/releases/download/v0.4.1/xy-jx.chinese-php-document-0.4.1.oiplugin"
+sha256 = "ac14e12b641da445c5c5f5af7c56b9cb5b087b223c7d88ac1f166192d0543a97"
