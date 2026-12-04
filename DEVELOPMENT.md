@@ -99,23 +99,78 @@ function name(params): Type {}
 - 变化时写项目 `.openidea/settings.toml`：给 5 个 PHP 语言服务器（intelephense/phpantom/phpactor/phoxite/devsense-php-ls，不含 laravel-lsp）的 `features` 去掉 `hover`；行内带 `# local.chinese-php-document:hide-lsp-hover` 标记。
 - 关闭时**只撤自己的行**：有备份注释则还原用户原配置；本插件新建的整节（节头也带标记）一并移除。写前比对、无变化不落盘。
 
-## 5. 开发工作流与发布纪律
+## 5. 开发与发布流程（速查）
+
+### 5.1 日常开发循环
 
 ```sh
 npm ci --ignore-scripts && npm test      # 纯函数与管线测试
-node scripts/fetch-manual.mjs            # 下载校验双归档（打印 source/en_source/en_entities）
+node scripts/fetch-manual.mjs            # 数据源下载校验（打印三个目录）
 node scripts/build-docs.mjs --source <zh> --en-source <en> --en-entities <ents> --out data
-cargo test                               # 需先生成 data/
+cargo test                               # 需先生成 data/（include! 依赖）
 cargo build --locked --release --target wasm32-wasip2   # 本地验证 wasm 构建
 ```
 
-发布（与 CI 完全一致的校验链）：
+- 改悬浮/卡片逻辑后**用真实 IDE 验证**（`examples/demo.php` + 业务项目场景），卡片规范见 §3。
+- 数据构建产物不入库（`data/`）；升级数据源要重核 NOTICE.md 署名与许可。
 
-1. **改版本必须四源同步**：`plugin.toml`、`Cargo.toml`、`package.json`，并 `cargo generate-lockfile` 后提交 `Cargo.lock`（根包版本不一致时云端 `--locked` 直接失败——`release-version.mjs` 会在第一步拦住）。
-2. 提交信息：`feat:/fix:/docs:/chore:` + 中文标题 + 正文写清“为什么”。功能与版本分开提交。
-3. `git push origin main && git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z` → CI：版本四源校验 → 测试 → 数据构建 → WASM → 官方 `check`/`pack`/`check` → SHA256SUMS → GitHub Release。
-4. 标签发布后**不覆盖**（Release 不重建）；构建失败且无 Release 时才可删除远端标签重打。
-5. 上插件市场（未来）：改 id 为 `<publisher>.<name>` → `openidea-plugin keygen` → 签名打包 → 挂 Release → 给 `l0ng-ai/openidea-plugins` 提登记 PR。
+### 5.2 版本与提交纪律
+
+- **版本四源同步**：`plugin.toml`、`Cargo.toml`、`package.json`，并 `cargo generate-lockfile` 后提交
+  `Cargo.lock`（根包版本不一致时云端 `--locked` 直接失败；`release-version.mjs` 会在 CI 第一步拦住）。
+- 提交信息：`feat:/fix:/docs:/chore:` + 中文标题 + 正文写清“为什么”；功能与版本分开提交。
+- push / tag / Release / 市场 PR 属于外发动作，先征得用户确认。
+
+### 5.3 发布（GitHub Release，CI 自动签名）
+
+```sh
+git push origin main
+git tag -a vX.Y.Z -m "vX.Y.Z: 一句话主题" && git push origin vX.Y.Z
+```
+
+CI 流程：版本四源校验 → npm 测试 → 数据构建（doc-zh + doc-en 双归档校验）→ WASM → 官方
+`check` → **签名 `pack`**（secret `PLUGIN_SIGNING_KEY` 存在时用发布者私钥签名；缺失则未签名+告警）→
+`check` 包 → SHA256SUMS → 创建 GitHub Release（`.oiplugin`、`SHA256SUMS`、`coverage.json`、`toolchain.txt`…）。
+
+发布后验证：
+
+1. 下载 `.oiplugin`（zip）解包，确认 `SIGNATURE.json` 的 publisher 与公钥；
+2. `openidea-plugin check <包>` 通过；
+3. 真机安装走一遍 §7 的 IDE 验证清单。
+
+**标签不覆盖**：Release 不重建；只有构建失败且未产出 Release 时才可删除远端标签重打（`git tag -d` + `git push origin :refs/tags/X.Y.Z` 后重新打）。
+
+### 5.4 插件市场登记（l0ng-ai/openidea-plugins）
+
+一次性准备（已完成 v0.4.0）：
+
+| 项 | 位置 |
+|---|---|
+| 发布者 id | `xy-jx`（插件 id：`xy-jx.chinese-php-document`） |
+| 私钥 | 项目根 `xy-jx.key`（`.gitignore` 的 `*.key` 排除，**绝不提交**；异地备份） |
+| 公钥 | `marketplace/publishers/xy-jx.toml`（已登记） |
+| CI 密钥 | GitHub secret `PLUGIN_SIGNING_KEY` = 私钥全文 |
+
+每发一版（模板在 `marketplace/`）：
+
+1. 从 Release 的 `SHA256SUMS` 取新包哈希；
+2. 在 `marketplace/plugins/xy-jx.chinese-php-document.toml` 追加一段
+   `[[versions]]`（version / package URL / sha256），旧版本保留；
+3. 向登记仓库提 PR（`publishers/` 首次才需要）；其 CI 校验哈希、签名与 `check`，
+   合并后约一小时进市场索引，用户在 设置 › 插件 › 插件市场 安装。
+
+### 5.5 本地签名演练与 CLI
+
+```sh
+openidea-plugin keygen xy-jx.key          # 一次性（已有则跳过）
+openidea-plugin build                     # cargo wasm + 清单 check
+openidea-plugin pack . --key xy-jx.key --publisher xy-jx
+openidea-plugin check <id>-<version>.oiplugin
+```
+
+CLI 本机构建（官方只发 Linux 预编译版）：
+`cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.55 ide-host --bin openidea-plugin`；
+需要较新 stable（≥1.96），过旧先 `rustup update stable`。
 
 ## 6. 踩坑录（Gotchas）
 
