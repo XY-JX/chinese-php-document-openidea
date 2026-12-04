@@ -14,6 +14,9 @@ use openidea_plugin::{host, Context, Error, Event, EventKind, Invocation, Notifi
 include!("../data/functions.rs");
 // 未收录中文翻译的内置函数，保留 php/doc-en 官方英文原文。
 include!("../data/functions_en.rs");
+// 内置常量文档（大小写敏感），同为中英双表。
+include!("../data/constants.rs");
+include!("../data/constants_en.rs");
 // PHP 内置函数名单（php/doc-en 函数页文件名），用于兜底判断。
 include!("../data/builtins.rs");
 
@@ -56,6 +59,25 @@ fn document_for(name: &str) -> Option<&'static str> {
 fn original_for(name: &str) -> Option<&'static str> {
     let at = DOCUMENTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
     Some(DOCUMENTS_EN[at].1)
+}
+
+fn constant_for(name: &str) -> Option<&'static str> {
+    let at = CONSTANTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
+    Some(CONSTANTS[at].1)
+}
+
+fn constant_original_for(name: &str) -> Option<&'static str> {
+    let at = CONSTANTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
+    Some(CONSTANTS_EN[at].1)
+}
+
+/// 内置常量卡片：优先中文，开关开启时未翻译的显示英文原文。
+fn constant_content(name: &str, hide_lsp: bool) -> Option<String> {
+    if let Some(translated) = constant_for(name) {
+        return Some(format!("{translated}{ATTRIBUTION_ZH}"));
+    }
+    if !hide_lsp { return None; }
+    constant_original_for(name).map(|original| format!("{original}{ATTRIBUTION_EN}"))
 }
 
 fn is_builtin(name: &str) -> bool {
@@ -283,8 +305,16 @@ impl HoverProvider for ChinesePhpDocument {
                     }));
                 }
             }
-            if !hide_lsp { return None; }
             let word = analysis.word.as_ref()?;
+            // 内置常量（大小写敏感）在函数表未命中时兜底。
+            if let Some(markdown) = constant_content(&word.name, hide_lsp) {
+                if markdown.len() > MAX_MARKDOWN { return None; }
+                return Some(Hover::new(markdown).range(Range {
+                    start: text::position(&doc.text, word.start),
+                    end: text::position(&doc.text, word.end),
+                }));
+            }
+            if !hide_lsp { return None; }
             if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
                 return None;
             }
@@ -392,6 +422,14 @@ mod tests {
         assert!(!content.contains("English body"));
     }
 
+
+    #[test]
+    fn constant_cards_prefer_chinese_and_handle_misses() {
+        let zh = constant_content("SORT_ASC", false).expect("中文常量缺失");
+        assert!(zh.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
+        assert!(constant_for("SORT_ASC").is_some());
+        assert!(constant_content("NOT_A_REAL_CONST_XYZ", true).is_none());
+    }
     #[test]
     fn source_card_includes_full_doc_comments() {
         let definition = source_docs::Definition {

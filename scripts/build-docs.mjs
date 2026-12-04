@@ -4,7 +4,7 @@ import { readFileSync as readSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { collectEntities, expandEntities } from './entities.mjs';
-import { collectIds, parseXml, renderEntry, resolveIncludes, rustTable } from './refentry.mjs';
+import { collectIds, parseXml, renderConstant, renderEntry, resolveIncludes, rustTable } from './refentry.mjs';
 
 const { values } = parseArgs({ options: {
   source: { type: 'string' },
@@ -53,7 +53,10 @@ function makeOnMissing(root, name) {
   return { includeFiles, onMissing: (entityName) => {
     const count = () => missingUsage.set(entityName, (missingUsage.get(entityName) ?? 0) + 1);
     if (registeredMissing.has(entityName)) { count(); return registeredMissing.get(entityName); }
-    const filename = includeFiles.get(entityName);
+    // 文件包含实体：连字符/下划线在历史上互为变体，两种拼法都试。
+    const filename = includeFiles.get(entityName)
+      ?? includeFiles.get(entityName.replaceAll('-', '_'))
+      ?? includeFiles.get(entityName.replaceAll('_', '-'));
     if (filename) {
       count();
       return readSync(filename, 'utf8')
@@ -140,6 +143,7 @@ for (const { relative, doc } of entries) {
 }
 
 // 英文原文兜底：doc-en 函数页中未收录中文翻译的条目，原样渲染（章节标题为英文）。
+let entitiesEn = new Map();
 const indexEn = Object.create(null);
 const enPageNames = new Set();
 let enMissing = null;
@@ -150,7 +154,7 @@ if (values['en-source']) {
     filename => filename.endsWith(`${path.sep}entities.ent`) || filename.endsWith('/entities.ent'))) {
     enEntityTexts.push(await readFile(filename, 'utf8'));
   }
-  const entitiesEn = collectEntities(enEntityTexts, []);
+  entitiesEn = collectEntities(enEntityTexts, []);
   enMissing = makeOnMissing(enRoot, 'en');
   for (const filename of await collectFiles(path.join(enRoot, 'reference'), name => name.endsWith('.xml'))) {
     const dotted = path.relative(enRoot, filename).split(path.sep).join('/').replace(/\.xml$/, '').replaceAll('/', '.');
@@ -216,6 +220,43 @@ for (const name of ['strlen', 'strpos', 'array_map', 'json_encode', 'mb_strlen']
   if (!Object.hasOwn(index, name)) throw new Error(`缺失必要中文文档：${name}`);
 }
 
+// 常量条目：constants.xml 的 varlistentry，保留原始大小写。
+async function collectConstants(rootPath, entityMap, onMissingFn, language) {
+  const files = await collectFiles(path.join(rootPath, 'reference'), filename => filename.endsWith('constants.xml'));
+  const docs = [];
+  const idIndex = new Map();
+  for (const filename of files) {
+    const doc = parseXml(
+      expandEntities(await readFile(filename, 'utf8'), entityMap, { onMissing: onMissingFn }), filename);
+    collectIds(doc, idIndex);
+    docs.push({ filename, doc });
+  }
+  for (const { doc } of docs) resolveIncludes(doc, idIndex);
+  const out = new Map();
+  for (const { doc } of docs) {
+    const pageId = doc.documentElement?.getAttribute?.('xml:id') ?? '';
+    const entries = [];
+    const scan = node => {
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType !== 1) continue;
+        if (child.localName === 'varlistentry') entries.push(child);
+        else scan(child);
+      }
+    };
+    scan(doc.documentElement ?? doc);
+    for (const entry of entries) {
+      const rendered = renderConstant(entry, { language, pageId });
+      if (rendered && !out.has(rendered.name)) out.set(rendered.name, rendered.markdown);
+    }
+  }
+  return out;
+}
+const constantsZh = await collectConstants(root, entities, onMissing, 'zh');
+const constantsEn = values['en-source']
+  ? await collectConstants(path.resolve(values['en-source']), entitiesEn, enMissing.onMissing, 'en')
+  : new Map();
+for (const name of constantsZh.keys()) constantsEn.delete(name);
+
 let abbreviated = 0;
 for (const entry of [...Object.values(index), ...Object.values(indexEn)]) {
   if (Buffer.byteLength(entry.markdown, 'utf8') >= ABBREVIATE_BYTES) {
@@ -226,6 +267,8 @@ for (const entry of [...Object.values(index), ...Object.values(indexEn)]) {
 
 const sorted = Object.keys(index).sort();
 const sortedEn = Object.keys(indexEn).sort();
+const sortedConst = [...constantsZh.keys()].sort();
+const sortedConstEn = [...constantsEn.keys()].sort();
 // 内置函数名单：doc-en 函数页文件名 ∪ 已收录函数名，供兜底判断。
 const builtins = [...new Set([...sorted, ...enPageNames])].sort();
 if (builtins.length < 1000) throw new Error(`内置函数名单数量异常：${builtins.length}`);
@@ -237,6 +280,10 @@ await writeFile(path.join(out, 'functions.rs'),
   rustTable(sorted.map(name => [name, index[name].markdown])), 'utf8');
 await writeFile(path.join(out, 'functions_en.rs'),
   rustTable(sortedEn.map(name => [name, indexEn[name].markdown]), 'DOCUMENTS_EN'), 'utf8');
+await writeFile(path.join(out, 'constants.rs'),
+  rustTable(sortedConst.map(name => [name, constantsZh.get(name)]), 'CONSTANTS'), 'utf8');
+await writeFile(path.join(out, 'constants_en.rs'),
+  rustTable(sortedConstEn.map(name => [name, constantsEn.get(name)]), 'CONSTANTS_EN'), 'utf8');
 await writeFile(path.join(out, 'builtins.rs'),
   '// 自动生成，请勿手工编辑。PHP 内置函数名单，来自 php/doc-en 函数页。\n'
   + 'pub(crate) static BUILTIN_NAMES: &[&str] = &[\n'
@@ -246,6 +293,8 @@ const report = {
   files: functionFiles.length,
   functions: sorted.length,
   englishEntries: sortedEn.length,
+  constants: sortedConst.length,
+  constantsEnglish: sortedConstEn.length,
   builtinNames: builtins.length,
   skippedUntranslated,
   skippedMethods,

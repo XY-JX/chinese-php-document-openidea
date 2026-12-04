@@ -247,6 +247,8 @@ function blocks(node, ctx = {}) {
   return out;
 }
 
+export { blocks };
+
 function block(node, ctx = {}) {
   const name = node.localName ?? node.nodeName;
   if (name === 'title') {
@@ -473,6 +475,24 @@ function findFirst(node, localName) {
     }
   }
   return null;
+}
+
+/// 渲染 constants.xml 里的单个常量条目（varlistentry）。
+export function renderConstant(entry, { language = 'zh', pageId } = {}) {
+  const manual = language === 'en' ? MANUAL_EN : MANUAL_ZH;
+  const term = findFirst(entry, 'term');
+  const name = term ? (findFirst(term, 'constant')?.textContent ?? '').trim() : '';
+  if (!name) return null;
+  const type = term ? (findFirst(term, 'type')?.textContent ?? '').trim() : '';
+  const listitem = findFirst(entry, 'listitem');
+  const body = listitem ? blocks(listitem, { manual }).join('\n\n') : '';
+  const parts = [codeFence('php', `<?php\nconst ${name};`), '---'];
+  parts.push(`**${code(name)}**${type ? ` · ${code(type)}` : ''}`);
+  if (body) parts.push(body);
+  const anchor = entry.getAttribute('xml:id');
+  const link = anchor ? `${manualUrl(pageId, manual)}#${anchor}` : manualUrl(pageId, manual);
+  parts.push(`[${MANUAL_LABELS[language]}](${link})`);
+  return { name, markdown: parts.join('\n\n') };
 }
 
 // 生成 Rust 静态表；动态围栏避免文档内容提前闭合原始字符串。

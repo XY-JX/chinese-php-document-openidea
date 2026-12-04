@@ -59,11 +59,33 @@ fn is_definition_line(line: &str, name: &str) -> bool {
             return word_starts_with(callee, name) && callee[name.len()..].trim_start().starts_with('(');
         }
     }
+    // 常量：const NAME = …（类常量可带修饰符）。
+    if let Some(after) = rest.strip_prefix("const") {
+        if after.starts_with(|c: char| c.is_whitespace()) {
+            let target = after.trim_start();
+            return word_starts_with(target, name) && target[name.len()..].trim_start().starts_with(['=', ';']);
+        }
+    }
     for kind in CLASS_KINDS {
         if let Some(after) = rest.strip_prefix(*kind) {
             if after.starts_with(|c: char| c.is_whitespace()) {
                 return word_starts_with(after.trim_start(), name);
             }
+        }
+    }
+    // 属性：[修饰符][类型] $name；排除语句行与函数调用行。
+    let dollar = format!("${name}");
+    let trimmed = line.trim();
+    if let Some(at) = find_word(trimmed, &dollar, trimmed.len()) {
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        let is_statement = matches!(first, "return" | "echo" | "throw" | "print" | "case" | "new" | "yield"
+            | "global" | "if" | "while" | "switch" | "foreach" | "for" | "do" | "unset" | "isset" | "empty");
+        if !trimmed.contains('(') && !is_statement {
+            let before = trimmed[..at].trim_end();
+            let type_like = before.is_empty() || before.split_whitespace().all(|w| w.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, '\\' | '_' | '?' | '|' | '<' | '>' | ',')
+            }));
+            if type_like { return true; }
         }
     }
     false
@@ -154,7 +176,7 @@ pub fn extract_definition(source: &str, name: &str) -> Option<Definition> {
     let lines: Vec<&str> = source.lines().collect();
     for (index, line) in lines.iter().enumerate() {
         if !is_definition_line(line, name) { continue; }
-        let signature = line.trim().trim_end_matches(['{', ';']).trim_end().to_string();
+        let signature = line.trim().trim_end_matches('{').trim_end().to_string();
         let doc = docblock_lines(&lines, index).map(|raw| parse_docblock(&raw));
         return Some(Definition { signature, doc });
     }
@@ -168,7 +190,7 @@ pub fn extract_definition_for(source: &str, name: &str, language: &str) -> Optio
     let lines: Vec<&str> = source.lines().collect();
     for (index, line) in lines.iter().enumerate() {
         if !is_generic_definition(line, name) { continue; }
-        let signature = line.trim().trim_end_matches(['{', ';']).trim_end().to_string();
+        let signature = line.trim().trim_end_matches('{').trim_end().to_string();
         let doc = generic_doc(&lines, index, language).map(|text| raw_doc(&text));
         return Some(Definition { signature, doc });
     }
@@ -208,7 +230,16 @@ fn is_generic_definition(line: &str, name: &str) -> bool {
     }
     // 通用兜底：name 后跟 (，且行内含声明关键字或 => / = 赋值，排除 if/while 调用。
     let Some(at) = find_word(trimmed, name, trimmed.len()) else { return false; };
-    if !trimmed[at + name.len()..].trim_start().starts_with('(') { return false; }
+    let after_name = trimmed[at + name.len()..].trim_start();
+    // 常量/变量声明：const|let|var name = / :（无括号）。
+    if !trimmed.contains('(') && (after_name.starts_with('=') || after_name.starts_with(':') || after_name.is_empty()) {
+        let before = &trimmed[..at];
+        if ["const", "let", "var", "static", "final", "public", "private", "protected", "readonly"]
+            .iter().any(|keyword| find_word(before, keyword, before.len()).is_some()) {
+            return true;
+        }
+    }
+    if !after_name.starts_with('(') { return false; }
     if trimmed.split(['(', ';']).next().unwrap_or("").split_whitespace().next().is_some_and(|w| {
         matches!(w, "if" | "while" | "for" | "switch" | "return" | "echo" | "print" | "match")
     }) {
@@ -394,6 +425,26 @@ mod tests {
         assert!(doc.summary.contains("@param {string} to 目标邮箱"));
     }
 
+
+    #[test]
+    fn extracts_constants_and_properties() {
+        let source = "<?php\nclass CodeModel {\n    /** 成功码 */\n    public const SUCCESS = 200;\n    protected string $token = '';\n}\nconst GLOBAL_FLAG = 1;\n";
+        let success = extract_definition(source, "SUCCESS").unwrap();
+        assert_eq!(success.signature, "public const SUCCESS = 200;");
+        assert!(success.doc.unwrap().summary.contains("成功码"));
+        let token = extract_definition(source, "token").unwrap();
+        assert_eq!(token.signature, "protected string $token = '';");
+        let global = extract_definition(source, "GLOBAL_FLAG").unwrap();
+        assert_eq!(global.signature, "const GLOBAL_FLAG = 1;");
+    }
+
+    #[test]
+    fn extracts_javascript_const() {
+        let source = "// 最大重试\nexport const MAX_RETRIES = 3;\n";
+        let def = extract_definition_for(source, "MAX_RETRIES", "javascript").unwrap();
+        assert_eq!(def.signature, "export const MAX_RETRIES = 3;");
+        assert!(def.doc.unwrap().summary.starts_with("最大重试"));
+    }
     #[test]
     fn extracts_go_and_rust_comments() {
         let go = "// SendCode 发送验证码。\n// 第二行说明。\nfunc SendCode(to string) error {\n\treturn nil\n}\n";
