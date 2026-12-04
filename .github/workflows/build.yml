@@ -101,11 +101,19 @@ jobs:
       - name: 官方检查、打包并再次检查最终安装包
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
         run: |
           set -eu
-          PACKAGE="artifacts/local.chinese-php-document-${VERSION}.oiplugin"
+          PACKAGE="artifacts/xy-jx.chinese-php-document-${VERSION}.oiplugin"
           "$PLUGIN_CLI" check staging
-          "$PLUGIN_CLI" pack staging --out "$PACKAGE"
+          if [ -n "${PLUGIN_SIGNING_KEY:-}" ]; then
+            printf '%s' "$PLUGIN_SIGNING_KEY" > "$RUNNER_TEMP/signing.key"
+            "$PLUGIN_CLI" pack staging --key "$RUNNER_TEMP/signing.key" --publisher xy-jx --out "$PACKAGE"
+            rm -f "$RUNNER_TEMP/signing.key"
+          else
+            echo "::warning::未设置 PLUGIN_SIGNING_KEY 密钥，本次打包为未签名（不能用于插件市场登记）"
+            "$PLUGIN_CLI" pack staging --out "$PACKAGE"
+          fi
           "$PLUGIN_CLI" check "$PACKAGE"
           (cd artifacts && sha256sum ./*.oiplugin > SHA256SUMS)
 

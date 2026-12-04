@@ -47,7 +47,7 @@
 
 ### 3. 下载并安装
 
-1. 从 Release（或手动构建 artifact）中选择 `local.chinese-php-document-<version>.oiplugin`，**不是外层 artifact ZIP**。
+1. 从 Release（或手动构建 artifact）中选择 `xy-jx.chinese-php-document-<version>.oiplugin`，**不是外层 artifact ZIP**。
 2. 在 OpenIDEA 的插件设置中选择 **Install Plugin from Disk / 从磁盘安装插件**，按提示启用或重启。
 3. 这是未签名的个人适配包，不是官方市场发布；如 IDE 提示来源确认，核对仓库、构建运行及 `SHA256SUMS` 后再决定是否信任。
 4. `.oiplugin` 内含架构无关的 WebAssembly，Linux 云端编译产物可供 Windows 上的匹配 OpenIDEA 使用；实际兼容以该版本官方检查及 IDE 验证为准。

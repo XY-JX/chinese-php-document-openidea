@@ -8,7 +8,7 @@
 | | |
 |---|---|
 | 定位 | PHP 内置函数离线中文文档悬浮；开关打开后隐藏语言服务器的英文悬浮，框架/自定义符号改从项目源码生成卡片 |
-| 形态 | OpenIDEA 原生 WebAssembly 插件（Rust SDK → `wasm32-wasip2`），包名 `local.chinese-php-document` |
+| 形态 | OpenIDEA 原生 WebAssembly 插件（Rust SDK → `wasm32-wasip2`），包名 `xy-jx.chinese-php-document`（市场发布者前缀） |
 | 数据 | 中文：`php/doc-zh`（官方译本）；英文原文兜底：`php/doc-en`；均固定提交 + SHA-256 校验 |
 | 构建 | Node.js 20+（数据管线）+ Rust stable（WASM）；CI 全托管，产物 `.oiplugin` |
 | 版本 | `plugin.toml` / `Cargo.toml` / `package.json` / `Cargo.lock` **四源必须一致**（见 §5） |
