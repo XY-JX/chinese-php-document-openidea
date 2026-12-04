@@ -1,4 +1,5 @@
 repository = "https://github.com/XY-JX/chinese-php-document-openidea"
+suggest = ["composer.json"]
 
 # sha256 取自 Release 的 SHA256SUMS（CI 签名构建产物，已验签 publisher=xy-jx）。
 [[versions]]
