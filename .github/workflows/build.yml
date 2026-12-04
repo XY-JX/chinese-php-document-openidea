@@ -201,14 +201,15 @@ jobs:
           cd release-files
           SHA=$(grep 'oiplugin' SHA256SUMS | awk '{print $1}' | head -1)
           PKG="xy-jx.chinese-php-document-${VERSION}.oiplugin"
-          # 取登记仓库现有条目（保留已有 [[versions]]）；不存在则为首次登记。
+          # 取登记仓库现有条目（保留已有 [[versions]]）；尚未合并时以仓库内 marketplace/ 为基线。
           if curl -fsSL "https://raw.githubusercontent.com/l0ng-ai/openidea-plugins/main/plugins/xy-jx.chinese-php-document.toml" -o registry.toml; then
             if grep -q "version = \"${VERSION}\"" registry.toml; then
               echo "版本 ${VERSION} 已登记，跳过"
               exit 0
             fi
           else
-            printf 'repository = "https://github.com/XY-JX/chinese-php-document-openidea"\nsuggest = ["composer.json"]\n' > registry.toml
+            echo "登记仓库尚无条目，以 marketplace/ 基线生成"
+            cp ../marketplace/plugins/xy-jx.chinese-php-document.toml registry.toml
           fi
           {
             printf '\n[[versions]]\nversion = "%s"\n' "${VERSION}"
