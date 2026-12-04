@@ -234,16 +234,41 @@ fn sync_project(project: &Project, hide: bool) {
         Ok((next, changed)) => {
             if !changed { return; }
             match project.write_file(SETTINGS_PATH, &next) {
-                Ok(()) => host::notify(NotificationLevel::Info, "PHP 中文文档", if hide {
-                    "已隐藏 PHP 语言服务器悬浮，只显示中文文档；重新打开项目后生效。"
-                } else {
-                    "已恢复 PHP 语言服务器悬浮；重新打开项目后生效。"
-                }),
+                Ok(()) => prompt_reload(project, hide),
                 Err(error) => host::notify(NotificationLevel::Warning, "PHP 中文文档",
                     &format!("写入项目设置失败（{error:?}）。可在 设置 › 插件 中为本插件授予项目写入权限后重试。")),
             }
         }
         Err(message) => host::notify(NotificationLevel::Warning, "PHP 中文文档", &message),
+    }
+}
+
+/// 重启引导文案：写入设置后必须重开项目/重启 IDE 才生效。
+fn reload_prompt(hide: bool) -> String {
+    let action = if hide {
+        "已隐藏 PHP 语言服务器的悬浮，只显示中文文档与源码卡片"
+    } else {
+        "已恢复 PHP 语言服务器的原生悬浮"
+    };
+    format!("{action}。重新打开项目或重启 OpenIDEA 后生效。")
+}
+
+/// 弹确认框引导用户重新打开项目（等效重启当前项目窗口）。
+fn prompt_reload(project: &Project, hide: bool) {
+    let body = format!("{}是否立即重新打开项目？", reload_prompt(hide));
+    match host::confirm("需要重新打开项目", &body) {
+        Ok(true) => {
+            let reopened = project.root().ok()
+                .map(|root| host::open_project(&root, false).is_ok())
+                .unwrap_or(false);
+            if !reopened {
+                host::notify(NotificationLevel::Warning, "PHP 中文文档",
+                    "未能自动重新打开项目，请手动重开项目或重启 OpenIDEA 使设置生效。");
+            }
+        }
+        Ok(false) => host::notify(NotificationLevel::Info, "PHP 中文文档",
+            &format!("{}可在稍后自行重开项目生效。", reload_prompt(hide))),
+        Err(_) => host::notify(NotificationLevel::Info, "PHP 中文文档", &reload_prompt(hide)),
     }
 }
 
@@ -505,6 +530,13 @@ mod tests {
         assert!(card.contains("类型：`array`"));
         assert!(card.contains("reserved.variables.php"));
         assert!(superglobal_card("_NOT_A_SUPERGLOBAL").is_none());
+    }
+
+    #[test]
+    fn reload_prompt_mentions_restart_for_both_states() {
+        assert!(reload_prompt(true).contains("隐藏"));
+        assert!(reload_prompt(true).contains("重新打开项目或重启"));
+        assert!(reload_prompt(false).contains("恢复"));
     }
     #[test]
     fn source_card_includes_full_doc_comments() {
