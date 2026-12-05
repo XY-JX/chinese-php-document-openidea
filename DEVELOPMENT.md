@@ -205,6 +205,7 @@ CLI 本机构建（官方只发 Linux 预编译版）：
 | 签名/代码没语法高亮 | 代码围栏内容必须以 `<?php` 开头，否则渲染器按纯文本；声明式签名 + `{}` 才可解析 |
 | `--locked` 构建失败 | 版本号变更后忘记同步 `Cargo.lock` 根包版本；`release-version.mjs` 已四源校验 |
 | 打包被 `check` 拒绝 | manifest 引用的文件（如 `settings.schema.json`）没拷进 staging；引用即必须入包 |
+| 市场审核要 README 理由 | 规则要求 README 说明「做什么 + 为何需要每项高风险能力」；能力表单独成节（「能力声明」），不要只埋在功能描述里。README 里不得写与能力矛盾的承诺（如「不读取项目文件」） |
 | Rust UTF-8 切片 panic | `text[..n]` 按字节切中文会崩，用 `text.get(..n)`；比较用 `eq_ignore_ascii_case` |
 | `?->` 后缀识别 | `strip_suffix("->")` 会截断 `?->`，先匹配 `?->` |
 | 实体解析漏定义 | doc-zh 用 DTD `<!ENTITY>`，doc-en 用 `<entity name>` XML 风格，扩展级 `reference/*/entities.ent` 也要收；两种都要解析 |

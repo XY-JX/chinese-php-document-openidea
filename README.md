@@ -2,7 +2,7 @@
 
 为 **OpenIDEA 0.1.55** 准备的离线 PHP 内置函数中文悬浮文档插件。原版 JetBrains Chinese PHP Document 的 `.jar` 依赖 IntelliJ / PHP 插件接口，不能直接在 OpenIDEA 中安装；本项目使用 OpenIDEA 原生 WebAssembly 插件接口重新实现文档展示。
 
-**当前状态：文档来源已换基为 PHP 手册官方中文译本（php/doc-zh），本地全量构建通过：1,554 个函数页归并为 1,552 个函数（跳过 2 个方法页），33 处共享引用已解析；npm 20 项与 Rust 11 项测试全绿。尚未在真实 IDE 中验证 Hover 效果；发布 tag 前应先在 OpenIDEA 中安装验证。**
+**当前状态：文档来源已换基为 PHP 手册官方中文译本（php/doc-zh），本地全量构建通过：1,554 个函数页归并为 1,552 个函数（跳过 2 个方法页），33 处共享引用已解析；npm 23 项与 Rust 53 项测试全绿。建议在真实 OpenIDEA 中安装后按 §4 验证 Hover 效果。**
 
 ## 功能范围
 
@@ -15,7 +15,7 @@
 - **原生能力保留**：开关只从语言服务器的 `features` 移除 `hover` 一项——**补全、跳转定义、查找引用、诊断与快速修复、签名提示、重命名、格式化等 OpenIDEA 原生能力全部保留**；悬浮卡片内的手册与 `file://` 来源链接可点击跳转。关闭开关即完全恢复语言服务器的原生悬浮。
 - 悬浮内容的拼接顺序由 OpenIDEA 宿主决定：语言服务器（如 Intelephense）的悬浮在上，插件内容以分隔线追加在下，插件 API 无法调换两者顺序；上述开关是从语言服务器一侧移除 hover 能力来实现「只显示中文」的。
 - 随 WASM 编译嵌入静态有序文档表，运行时不联网、不调用在线翻译，也不在首次 Hover 解析大型 JSON。
-- 不读取任意项目文件、不修改编辑器内容、不执行外部程序。
+- 不修改编辑器内容、不执行外部程序、不访问网络。源码卡片仅在开关打开时读取项目中的符号定义与注释（见下文「能力声明」）。
 - 只收录官方译本中含中文内容的顶层函数页，中文未覆盖的内置函数收录官方英文原文；不收录类方法；跳过更新日志、错误章节等非悬浮必需内容。对超长文档显示官方手册入口。
 
 ## 文档来源与许可
@@ -23,6 +23,16 @@
 - 内容：**PHP 手册官方中文译本**（`php/doc-zh`，固定提交 + 归档 SHA-256 校验），署名 PHP Documentation Group 与中文翻译小组，CC BY 3.0+。
 - 实体回退：`php/doc-en` 的 entities 文件（逐文件哈希校验），仅补中性实体；中文定义一律优先。
 - 许可与译者署名见 [NOTICE.md](NOTICE.md)；每条悬浮均附官方中文手册入口。
+
+## 能力声明
+
+安装时只会请求下列能力；插件不声明 `net:`、`process:`、`fs.`、`ide.commands` 等其他高风险能力。
+
+| 能力 | 风险 | 为什么需要 |
+|---|---|---|
+| `project.read`（必需，低） | 低 | 读取项目内符号定义与注释，生成框架/自定义符号的源码悬浮卡片；只读取符号命中的源文件，不遍历无关文件。 |
+| `events`（必需，低） | 低 | 订阅 `settings-changed`，在用户切换「隐藏系统悬浮」后同步项目设置并提示重开项目。 |
+| `project.write`（可选，高） | 高 | **仅**用于把开关写入项目 `.openidea/settings.toml`（移除/恢复语言服务器的 `hover` 功能项，带标记、可回滚）。拒绝或撤销后开关降级为提示，其余功能不受影响。 |
 
 ## 无须在本机安装编译工具
 
@@ -36,7 +46,7 @@
 
 ### 2. 发布版本
 
-1. 同步 `plugin.toml`、`Cargo.toml` 的 `[package]` 及 `package.json` 的 version（三处必须一致，只接受无前导零的 `MAJOR.MINOR.PATCH`）。
+1. 同步 `plugin.toml`、`Cargo.toml` 的 `[package]`、`package.json` 及 `Cargo.lock` 根包的 version（**四处必须一致**，只接受无前导零的 `MAJOR.MINOR.PATCH`；版本变更后执行 `cargo generate-lockfile`）。CI 第一步 `release-version.mjs` 会拦截不一致。
 2. 在包含版本修改的提交上打 tag 并推送（例如 `git tag v0.2.0 && git push origin v0.2.0`）。普通分支 push 不触发构建；`v*` tag push 或手动运行工作流才会构建。
 3. 工作流依次校验版本、运行 Node 测试、下载并校验官方译本数据、生成文档表、运行 Rust 测试、构建 WASM、执行官方 check → pack → check，再生成 SHA256SUMS。
 4. 只有构建全部成功，独立发布任务才会创建该 tag 对应的公开 **GitHub Release**（附 `.oiplugin`、`SHA256SUMS`、`coverage.json`、`Cargo.lock` 等）。同名 Release 已存在时明确失败，不覆盖旧版本。
@@ -49,7 +59,7 @@
 
 1. 从 Release（或手动构建 artifact）中选择 `xy-jx.chinese-php-document-<version>.oiplugin`，**不是外层 artifact ZIP**。
 2. 在 OpenIDEA 的插件设置中选择 **Install Plugin from Disk / 从磁盘安装插件**，按提示启用或重启。
-3. 这是未签名的个人适配包，不是官方市场发布；如 IDE 提示来源确认，核对仓库、构建运行及 `SHA256SUMS` 后再决定是否信任。
+3. CI 签名构建的包可通过发布者公钥验证；本地手动打包可为未签名。如 IDE 提示来源确认，核对仓库、构建运行及 `SHA256SUMS` 后再决定是否信任。
 4. `.oiplugin` 内含架构无关的 WebAssembly，Linux 云端编译产物可供 Windows 上的匹配 OpenIDEA 使用；实际兼容以该版本官方检查及 IDE 验证为准。
 
 ### 4. 实际验证
