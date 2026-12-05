@@ -169,7 +169,8 @@ fn section_bounds(lines: &[&str], name: &str) -> Option<(usize, usize)> {
 }
 
 /// `key = value` 语句的完整值跨行范围，返回结束行下标（数组/行内表整块计一个值）。
-fn value_span_end(lines: &[String], start: usize) -> usize {
+/// 值为空或未闭合（畸形输入）时返回 None，调用方必须放弃改写而不是吞掉后文。
+fn value_span_end(lines: &[String], start: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut in_str: Option<(char, bool)> = None;
     let mut begun = false;
@@ -210,9 +211,11 @@ fn value_span_end(lines: &[String], start: usize) -> usize {
                 _ => { begun = true; j += 1; }
             }
         }
-        if begun && depth <= 0 && in_str.is_none() { return i; }
+        if begun && depth <= 0 && in_str.is_none() { return Some(i); }
+        // 值必须在同一行开始（TOML 规则）；空值视为畸形，不得吞掉后文。
+        if i == start && !begun { return None; }
     }
-    lines.len().saturating_sub(1)
+    None
 }
 
 /// 写入前用真正的 TOML 解析器校验完整输出：重复键/表（含引号与空白等价形）、
@@ -231,7 +234,8 @@ fn upsert(lines: &mut Vec<String>, name: &str) -> Result<bool, String> {
                 if flags[i] { continue; }
                 let trimmed = lines[i].trim();
                 if !is_features_key(&lines[i]) { continue; }
-                let value_end = value_span_end(lines, i);
+                let value_end = value_span_end(lines, i).ok_or_else(||
+                    format!("{name} 的 features 值为空或未闭合，已保持原文件不变"))?;
                 if trimmed.contains(MARKER) {
                     if value_end != i || lines[i] != features_line() {
                         lines.splice(i..=value_end, [features_line()]);
@@ -303,7 +307,7 @@ fn remove(lines: &mut Vec<String>, name: &str) -> bool {
                     }
                 }
                 // 备份行移除后重新计算值跨度，用备份原文整块还原（无备份则整块删除）。
-                let value_end = value_span_end(lines, i);
+                let value_end = value_span_end(lines, i).unwrap_or(i);
                 lines.splice(i..=value_end, backup);
                 changed = true;
                 break;
@@ -512,5 +516,46 @@ mod tests {
         let (disabled, changed) = apply_hide_lsp(&enabled, false).unwrap();
         assert!(changed);
         assert_eq!(disabled.trim_end(), input.trim_end());
+    }
+
+    #[test]
+    fn equivalent_toml_spellings_round_trip() {
+        let headers = [
+            "[languageServers.intelephense]",
+            "[languageServers.\"intelephense\"]",
+            "[languageServers.'intelephense']",
+            "[languageServers . intelephense]",
+            "[\"languageServers\".intelephense]",
+            "[ languageServers . \"intelephense\" ]",
+        ];
+        let keys = [
+            "features = [\"hover\"]",
+            "\"features\" = [\"hover\"]",
+            "'features' = [\"hover\"]",
+            "features=[\"hover\"]",
+        ];
+        for header in headers {
+            for key in keys {
+                let input = format!("{header}\n{key}\n");
+                let (enabled, changed) = apply_hide_lsp(&input, true)
+                    .unwrap_or_else(|e| panic!("enable 失败：{input} => {e}"));
+                assert!(changed, "未生效：{input}");
+                validate_toml(&enabled).unwrap_or_else(|e| panic!("输出非法：{input} => {e}"));
+                let (disabled, changed) = apply_hide_lsp(&enabled, false)
+                    .unwrap_or_else(|e| panic!("disable 失败：{input} => {e}"));
+                assert!(changed);
+                assert_eq!(disabled.trim(), input.trim(), "往返不一致：{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_features_values_do_not_eat_the_file() {
+        for input in [
+            "[languageServers.intelephense]\nfeatures = \nfontSize = 17\n",
+            "[languageServers.intelephense]\nfeatures = [\n  \"hover\",\nfontSize = 17\n",
+        ] {
+            assert!(apply_hide_lsp(input, true).is_err(), "畸形值必须拒绝改写：{input}");
+        }
     }
 }

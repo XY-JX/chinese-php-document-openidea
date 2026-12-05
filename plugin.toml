@@ -1,6 +1,6 @@
 id = "xy-jx.chinese-php-document"
 name = "PHP 中文文档"
-version = "0.4.4"
+version = "0.4.5"
 description = "在 PHP 内置函数悬浮提示中显示离线中文文档，内容取自 PHP 手册官方中文译本（php/doc-zh）。可选开关隐藏语言服务器的英文悬浮。"
 authors = ["Chinese PHP Document adaptation contributors"]
 license = "MIT AND CC-BY-3.0"
