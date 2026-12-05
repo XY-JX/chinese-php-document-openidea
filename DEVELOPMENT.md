@@ -40,7 +40,8 @@ data/                  生成物：functions.rs、functions_en.rs、builtins.rs�
 5. **能力模型**：hover/补全等 provider 无需能力；`project.read`（低）、`project.write`（高）、`events`（低）用于源码卡片与开关；`lsp:<server>`、`ide.commands`、`fs.write:` 均为高风险。缺能力返回 `Error::Denied`，应降级而非崩溃。
 6. **设置**：`[contributes.settings] schema = "settings.schema.json"` 自动生成设置页；`host::setting_bool("key")` 读取（项目覆盖全局）；`settings-changed` 事件（`Event::Other { kind: "settings-changed", … }`）在开关变化时唤醒插件。
 7. **测试**：`MockHost::install()` 后才能在 `cargo test` 里调用 `host::*`（否则 panic "no mock host"）；`mock.set_setting(key, "true")` 注入设置值。纯逻辑尽量抽成无宿主依赖的函数直接测。
-8. **清单即合同**：`plugin.toml` 引用的每个文件（schema、语言定义、图标）都必须进打包暂存目录，`openidea-plugin check` 缺一个就拒绝整个包。
+8. **清单即合同**：`plugin.toml` 引用的每个文件（schema、语言定义、图标）都必须进打包暂存目录，`openidea-plugin check` 缺一个就拒绝整个包。未知顶层字段直接报错——字段名必须与官方 manifest 文档一致（`change-notes` 不是 `change_notes`）。
+   **专业清单字段**（对照 `plugins/official/*` 与 `docs/zh/plugins/manifest.mdx`）：`homepage`（插件详情页链接；缺省时市场回退到登记条目的 `repository`）、`change-notes`（详情页「新功能」，格式 `0.4.5 — 要点。0.4.1 — 要点。…`，多版本压成一条字符串）、`icon`/`icon-dark`（SVG ≤16 KiB，禁脚本/外链/`foreignObject`，净化失败整包拒绝；`icon` 要求 `engines.openidea ≥ ^1.2`）。官方示例插件大多不带 icon，有 icon 更醒目但非必须。
 9. **API 版本**：本项目 `engines.openidea = "^1.18"`，SDK 固定 rev `ba880dac…`（v0.1.55）。签名包需发布者密钥（上市场时用）。
 10. **能力 id 速查**（`crates/ide-lsp/src/caps.rs` 的 `features` 权威列表，共 24 项）：
     `completion`、`inline-completion`、`hover`、`signature-help`、`definition`、`declaration`、`type-definition`、`implementation`、`references`、`document-highlight`、`document-symbol`、`workspace-symbol`、`code-action`、`code-lens`、`rename`、`formatting`、`inlay-hint`、`semantic-tokens`、`document-link`、`call-hierarchy`、`type-hierarchy`、`folding-range`、`selection-range`、`diagnostics`
