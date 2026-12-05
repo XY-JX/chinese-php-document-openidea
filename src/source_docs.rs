@@ -53,35 +53,29 @@ fn find_word(text: &str, word: &str, from: usize) -> Option<usize> {
 
 fn is_definition_line(line: &str, name: &str) -> bool {
     let rest = strip_modifiers(line);
-    if let Some(after) = rest.strip_prefix("function") {
-        if after.starts_with(|c: char| c.is_whitespace()) {
+    if let Some(after) = rest.strip_prefix("function")
+        && after.starts_with(|c: char| c.is_whitespace()) {
             let callee = after.trim_start().trim_start_matches('&').trim_start();
             if word_starts_with(callee, name) && callee[name.len()..].trim_start().starts_with('(') { return true; }
         }
-    }
     // 常量：const NAME = …（类常量可带修饰符）。
-    if let Some(after) = rest.strip_prefix("const") {
-        if after.starts_with(|c: char| c.is_whitespace()) {
+    if let Some(after) = rest.strip_prefix("const")
+        && after.starts_with(|c: char| c.is_whitespace()) {
             let target = after.trim_start();
             return word_starts_with(target, name) && target[name.len()..].trim_start().starts_with(['=', ';']);
         }
-    }
     let trimmed = line.trim();
     // define('NAME', …) 形式的常量定义（大小写不敏感）。
     if let Some(at) = trimmed.find("define(") {
         let arg = trimmed[at + 7..].trim_start();
-        if let Some(quote) = arg.chars().next().filter(|c| *c == '\'' || *c == '"') {
-            if let Some(end) = arg[1..].find(quote) {
-                if arg[1..1 + end].eq_ignore_ascii_case(name) { return true; }
-            }
-        }
+        if let Some(quote) = arg.chars().next().filter(|c| *c == '\'' || *c == '"')
+            && let Some(end) = arg[1..].find(quote)
+                && arg[1..1 + end].eq_ignore_ascii_case(name) { return true; }
     }
     for kind in CLASS_KINDS {
-        if let Some(after) = rest.strip_prefix(*kind) {
-            if after.starts_with(|c: char| c.is_whitespace()) {
-                if word_starts_with(after.trim_start(), name) { return true; }
-            }
-        }
+        if let Some(after) = rest.strip_prefix(*kind)
+            && after.starts_with(|c: char| c.is_whitespace())
+                && word_starts_with(after.trim_start(), name) { return true; }
     }
     let dollar = format!("${name}");
     if let Some(at) = find_word(trimmed, &dollar, trimmed.len()) {
@@ -238,14 +232,14 @@ fn is_generic_definition(line: &str, name: &str) -> bool {
     }
     if let Some(rest) = trimmed.strip_prefix("fn ") {
         let rest = rest.trim_start();
-        return word_starts_with(rest, name) && rest[name.len()..].trim_start().starts_with('(');
+        if word_starts_with(rest, name) && rest[name.len()..].trim_start().starts_with('(') { return true; }
     }
     if let Some(at) = find_word(trimmed, "fn", trimmed.len()) {
         let rest = trimmed[at + 2..].trim_start();
         if word_starts_with(rest, name) && rest[name.len()..].trim_start().starts_with('(') { return true; }
     }
-    if trimmed.starts_with("func ") {
-        let after = trimmed[5..].trim_start();
+    if let Some(after) = trimmed.strip_prefix("func ") {
+        let after = after.trim_start();
         let after = match after.find(')') {
             Some(paren) if after.starts_with('(') => after[paren + 1..].trim_start(),
             _ => after,
@@ -270,7 +264,7 @@ fn is_generic_definition(line: &str, name: &str) -> bool {
         }
     } else if after_name.starts_with(':') {
         // 签名参数：name: Type（TS/Python），排除对象字面量 name: 1。
-        let kind = after_name[1..].trim_start();
+        let kind = after_name.strip_prefix(':').unwrap_or(after_name).trim_start();
         if kind.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '?' || c == '\\' || c == '{') {
             return true;
         }
@@ -288,9 +282,8 @@ fn is_generic_definition(line: &str, name: &str) -> bool {
 
 /// 定义行附近的注释：上方块/行注释，Python 额外取函数体内的 docstring。原样返回行。
 fn generic_doc(lines: &[&str], index: usize, language: &str) -> Option<Vec<String>> {
-    if language == "python" {
-        if let Some(text) = python_docstring(lines, index) { return Some(text); }
-    }
+    if language == "python"
+        && let Some(text) = python_docstring(lines, index) { return Some(text); }
     let mut collected: Vec<String> = Vec::new();
     let mut i = index;
     while i > 0 {

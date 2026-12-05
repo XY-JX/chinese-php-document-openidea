@@ -114,15 +114,6 @@ fn tokens(source: &str) -> Vec<Token> {
     out
 }
 
-pub fn function_at(source: &str, line: u32, character: u32) -> Option<Call> {
-    analyze(source, line, character).call
-}
-
-/// 任意标识符（含 `->method`、`::method`、类名等）的单词定位，不限于全局函数调用。
-pub fn word_at(source: &str, line: u32, character: u32) -> Option<Call> {
-    analyze(source, line, character).word
-}
-
 /// 不依赖 PHP 分词器的单词定位：用于 Python/JS/Go 等其他语言的源码卡片。
 pub fn plain_word_at(source: &str, line: u32, character: u32) -> Option<Call> {
     let offset = byte_offset(source, line, character)?;
@@ -227,7 +218,7 @@ mod tests {
         let prefix = &source[..offset];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
         let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
-        function_at(source, line, column)
+        analyze(source, line, column).call
     }
 
     fn at_word(source: &str, needle: &str) -> Option<Call> {
@@ -235,7 +226,7 @@ mod tests {
         let prefix = &source[..offset];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
         let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
-        word_at(source, line, column)
+        analyze(source, line, column).word
     }
 
     #[test]
@@ -262,8 +253,8 @@ mod tests {
         assert_eq!(byte_offset("😀x", 0, 1), None);
         assert_eq!(byte_offset("😀x", 0, 2), Some(4));
         assert_eq!(byte_offset("a\r\nb", 0, 2), None);
-        assert!(function_at(source, 100, 0).is_none());
-        assert!(function_at(source, 0, 100).is_none());
+        assert!(analyze(source, 100, 0).call.is_none());
+        assert!(analyze(source, 0, 100).call.is_none());
     }
 
     #[test]

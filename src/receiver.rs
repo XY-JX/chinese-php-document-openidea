@@ -48,7 +48,7 @@ fn preceding_word(text: &str, at: usize) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut start = at.min(bytes.len());
     while start > 0 && bytes[start - 1] == b' ' { start -= 1; }
-    let mut end = start;
+    let end = start;
     while start > 0 && word_char(bytes[start - 1]) { start -= 1; }
     text.get(start..end).filter(|w| !w.is_empty())
 }

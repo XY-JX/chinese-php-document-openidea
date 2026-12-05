@@ -65,7 +65,7 @@ fn detect_unsupported(lines: &[String]) -> Option<String> {
                 }
                 section = key;
             } else if !bare.is_empty() && !bare.starts_with('[') {
-                let eq = bare.find('=').map(|i| i).unwrap_or(bare.len());
+                let eq = bare.find('=').unwrap_or(bare.len());
                 let key = normalize_key(bare[..eq].trim());
                 if key == "languageServers" || key.starts_with("languageServers.")
                     || (section == "languageServers"
@@ -159,10 +159,13 @@ fn section_bounds(lines: &[&str], name: &str) -> Option<(usize, usize)> {
     for (i, line) in lines.iter().enumerate() {
         if flags[i] { continue; }
         let trimmed = line.trim();
-        if start.is_none() {
-            if header_key(trimmed).as_deref() == Some(want.as_str()) { start = Some(i); }
-        } else if is_header(trimmed) {
-            return Some((start.unwrap(), i));
+        match start {
+            None => {
+                if header_key(trimmed).as_deref() == Some(want.as_str()) { start = Some(i); }
+            }
+            Some(begin) => {
+                if is_header(trimmed) { return Some((begin, i)); }
+            }
         }
     }
     start.map(|s| (s, lines.len()))
@@ -177,9 +180,8 @@ fn value_span_end(lines: &[String], start: usize) -> Option<usize> {
     for (i, line) in lines.iter().enumerate().skip(start) {
         let chars: Vec<char> = line.chars().collect();
         let mut j = 0;
-        if i == start {
-            if let Some(eq) = line.find('=') { j = line[..eq].chars().count() + 1; }
-        }
+        if i == start
+            && let Some(eq) = line.find('=') { j = line[..eq].chars().count() + 1; }
         while j < chars.len() {
             let c = chars[j];
             if let Some((quote, triple)) = in_str {
@@ -318,14 +320,13 @@ fn remove(lines: &mut Vec<String>, name: &str) -> bool {
     // 本插件整节追加的空壳（节头带标记且节内只剩空行）一并撤掉，还原用户原文件。
     if changed {
         let snapshot: Vec<&str> = lines.iter().map(String::as_str).collect();
-        if let Some((start, end)) = section_bounds(&snapshot, name) {
-            if lines[start].contains(MARKER)
+        if let Some((start, end)) = section_bounds(&snapshot, name)
+            && lines[start].contains(MARKER)
                 && lines[start + 1..end].iter().all(|line| line.trim().is_empty()) {
                 let mut from = start;
                 if from > 0 && lines[from - 1].trim().is_empty() { from -= 1; }
                 lines.drain(from..end);
             }
-        }
     }
     changed
 }

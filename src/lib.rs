@@ -191,38 +191,35 @@ fn render_source_block(
     };
     parts.push(format!("```{language}\n{body}\n```"));
     parts.push("---".to_string());
-    match &definition.doc {
-        Some(doc) => {
-            let mut paragraphs = doc.summary.split("\n\n").map(str::trim).filter(|p| !p.is_empty());
-            if let Some(title) = paragraphs.next() {
-                parts.push(format!("**{title}**"));
-            }
-            for rest in paragraphs {
-                parts.push(rest.to_string());
-            }
-            if !doc.params.is_empty() {
-                let chips: Vec<String> = doc.params.iter().map(|(head, _)| format!("`{head}`")).collect();
-                parts.push(format!("参数：{}", chips.join(" · ")));
-                // 有描述时补全参数说明；速览 chips 保留一行。
-                if doc.params.iter().any(|(_, desc)| !desc.is_empty()) {
-                    let rows: Vec<String> = doc.params.iter()
-                        .map(|(head, desc)| {
-                            if desc.is_empty() { format!("- `{head}`") } else { format!("- `{head}`：{desc}") }
-                        })
-                        .collect();
-                    parts.push(format!("### 参数\n\n{}", rows.join("\n")));
-                }
-            }
-            if let Some((kind, desc)) = &doc.returns {
-                let line = if desc.is_empty() { format!("返回 `{kind}`。") } else { format!("返回 `{kind}`：{desc}") };
-                parts.push(format!("### 返回值\n\n{line}"));
-            }
-            if !doc.extra.is_empty() {
-                let rows: Vec<String> = doc.extra.iter().map(|extra| format!("- {extra}")).collect();
-                parts.push(rows.join("\n"));
+    if let Some(doc) = &definition.doc {
+        let mut paragraphs = doc.summary.split("\n\n").map(str::trim).filter(|p| !p.is_empty());
+        if let Some(title) = paragraphs.next() {
+            parts.push(format!("**{title}**"));
+        }
+        for rest in paragraphs {
+            parts.push(rest.to_string());
+        }
+        if !doc.params.is_empty() {
+            let chips: Vec<String> = doc.params.iter().map(|(head, _)| format!("`{head}`")).collect();
+            parts.push(format!("参数：{}", chips.join(" · ")));
+            // 有描述时补全参数说明；速览 chips 保留一行。
+            if doc.params.iter().any(|(_, desc)| !desc.is_empty()) {
+                let rows: Vec<String> = doc.params.iter()
+                    .map(|(head, desc)| {
+                        if desc.is_empty() { format!("- `{head}`") } else { format!("- `{head}`：{desc}") }
+                    })
+                    .collect();
+                parts.push(format!("### 参数\n\n{}", rows.join("\n")));
             }
         }
-        None => {}
+        if let Some((kind, desc)) = &doc.returns {
+            let line = if desc.is_empty() { format!("返回 `{kind}`。") } else { format!("返回 `{kind}`：{desc}") };
+            parts.push(format!("### 返回值\n\n{line}"));
+        }
+        if !doc.extra.is_empty() {
+            let rows: Vec<String> = doc.extra.iter().map(|extra| format!("- {extra}")).collect();
+            parts.push(rows.join("\n"));
+        }
     }
     parts.push(format!("来源：[`{relative}`]({})", file_uri(absolute)));
     parts.join("\n\n")
@@ -298,13 +295,12 @@ impl Plugin for ChinesePhpDocument {
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
-            if let Event::Other { kind, .. } = event {
-                if kind == "settings-changed" {
+            if let Event::Other { kind, .. } = event
+                && kind == "settings-changed" {
                     self.hide_lsp.set(None);
                     self.source_cache.borrow_mut().clear();
                     sync_all(Some(ctx));
                 }
-            }
         }
     }
 
@@ -353,13 +349,11 @@ impl ChinesePhpDocument {
         } else {
             None
         };
-        if let Some(class) = resolved.clone() {
-            if !class.eq_ignore_ascii_case(&word.name) {
-                if let Some(card) = self.source_hover_cached(&doc.path, &class, Some(class.as_str()), language) {
+        if let Some(class) = resolved.clone()
+            && !class.eq_ignore_ascii_case(&word.name)
+                && let Some(card) = self.source_hover_cached(&doc.path, &class, Some(class.as_str()), language) {
                     return Some(card);
                 }
-            }
-        }
         // c) 文件内定义卡片（解析出的类型降级为卡片头部标注）。
         let definition = source_docs::extract_definition_for(&doc.text, &word.name, language)?;
         if resolved.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&word.name)) {
@@ -389,8 +383,8 @@ impl HoverProvider for ChinesePhpDocument {
         let hide_lsp = self.hide_lsp();
         if doc.language == "php" {
             let analysis = call::analyze(&doc.text, at.line, at.character);
-            if let Some(call) = &analysis.call {
-                if let Some(markdown) = pick_content(
+            if let Some(call) = &analysis.call
+                && let Some(markdown) = pick_content(
                     &call.name,
                     document_for(&call.name),
                     original_for(&call.name),
@@ -403,7 +397,6 @@ impl HoverProvider for ChinesePhpDocument {
                         end: text::position(&doc.text, call.end),
                     }));
                 }
-            }
             let word = analysis.word.as_ref()?;
             // 内置常量（大小写敏感）在函数表未命中时兜底。
             if let Some(markdown) = constant_content(&word.name, hide_lsp) {
@@ -414,14 +407,13 @@ impl HoverProvider for ChinesePhpDocument {
                 }));
             }
             // 超全局变量（$_SERVER 等）：类型维度简卡，不受开关限制。
-            if analysis.call.is_none() && byte_before_dollar(&doc.text, word.start) {
-                if let Some(markdown) = superglobal_card(&word.name) {
+            if analysis.call.is_none() && byte_before_dollar(&doc.text, word.start)
+                && let Some(markdown) = superglobal_card(&word.name) {
                     return Some(Hover::new(markdown).range(Range {
                         start: text::position(&doc.text, word.start),
                         end: text::position(&doc.text, word.end),
                     }));
                 }
-            }
             if !hide_lsp { return None; }
             if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
                 return None;

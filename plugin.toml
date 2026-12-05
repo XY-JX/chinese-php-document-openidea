@@ -1,12 +1,15 @@
 id = "xy-jx.chinese-php-document"
 name = "PHP 中文文档"
 version = "0.4.5"
-description = "在 PHP 内置函数悬浮提示中显示离线中文文档，内容取自 PHP 手册官方中文译本（php/doc-zh）。可选开关隐藏语言服务器的英文悬浮。"
+description = "在 PHP 内置函数悬浮提示中显示离线中文文档（php/doc-zh 官方译本），并支持项目源码符号的悬浮卡片；可选开关隐藏语言服务器的英文悬浮。"
 authors = ["Chinese PHP Document adaptation contributors"]
+homepage = "https://github.com/XY-JX/chinese-php-document-openidea"
 license = "MIT AND CC-BY-3.0"
+change-notes = "0.4.5 — 设置改写更稳：覆盖引号键与等价表头，并用真 TOML 解析器校验；畸形 features 值不再吞掉后续设置。0.4.1 — 设置变更后弹窗引导重新打开项目。0.4.0 — 切换市场发布者前缀，CI 签名打包并在发布后自动提审。0.3.9 — 悬浮补齐类型维度，与原生能力对齐。0.3.2 — 悬浮改为速览布局（签名置顶、参数速览）。0.2.0 — 以 php/doc-zh 官方中文译本重建文档管线。"
+categories = ["languages", "tools"]
+icon = "icon.svg"
 engines.openidea = "^1.18"
 wasm = "dist/plugin.wasm"
-categories = ["languages", "tools"]
 activation = ["on-event:settings-changed", "on-language:php"]
 
 [capabilities]
