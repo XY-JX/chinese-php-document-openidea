@@ -55,8 +55,10 @@ test('文档构建走官方中文译本管线并随包保存覆盖率报告', ()
   assert.match(workflow, /php\/doc-zh/);
 });
 
-test('发行目录包含清单引用的设置 schema 文件', () => {
-  assert.match(workflow, /cp plugin\.toml LICENSE NOTICE\.md README\.md settings\.schema\.json staging\//);
+test('发行目录包含清单引用的设置 schema 与图标文件', () => {
+  assert.match(workflow, /cp plugin\.toml LICENSE NOTICE\.md README\.md settings\.schema\.json/);
+  assert.match(workflow, /settings\.schema\.json[^\n]* staging\//);
+  assert.match(workflow, /icon\.svg[^\n]* staging\//);
 });
 
 test('发布后自动向登记仓库提审 PR（registry-pr）', () => {
