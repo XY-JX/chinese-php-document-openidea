@@ -1,6 +1,6 @@
 [package]
 name = "chinese-php-document"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", rev = "ba880dac06a921162ae71c0f402c3655096bb1c2" }
+toml = "0.8"
 
 [profile.release]
 opt-level = "s"

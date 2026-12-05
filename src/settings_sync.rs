@@ -28,17 +28,136 @@ fn is_header(line: &str) -> bool {
 }
 
 /// 表头的规范化键：`[languageServers."intelephense"]` → `languageServers.intelephense`。
+/// 表头/键的规范化名：剥引号与空白后 `[languageServers . "intelephense"]`
+/// 与 `[languageServers.intelephense]` 等价。
+fn normalize_key(inner: &str) -> String {
+    inner.chars().filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'').collect()
+}
+
 fn header_key(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if !trimmed.starts_with('[') { return None; }
     let close = trimmed.find(']')?;
-    Some(trimmed[1..close].replace(['"', '\''], ""))
+    Some(normalize_key(&trimmed[1..close]))
+}
+
+/// 行是否为 `features` 键（含 `"features"` / `'features'` 等价引号键）。
+fn is_features_key(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') { return false; }
+    let Some(eq) = trimmed.find('=') else { return false; };
+    normalize_key(trimmed[..eq].trim()) == "features"
+}
+
+/// 检测无法安全改写的 languageServers 布局（点号键、行内表、表数组）。
+/// 命中时返回说明；调用方应保持原文件不变。
+fn detect_unsupported(lines: &[String]) -> Option<String> {
+    let mut depth = 0i32;
+    let mut in_str: Option<(char, bool)> = None;
+    let mut section = String::new();
+    for line in lines {
+        let trimmed = line.trim();
+        let bare = trimmed.split('#').next().unwrap_or("").trim();
+        if depth == 0 && in_str.is_none() {
+            if let Some(key) = header_key(line) {
+                if trimmed.starts_with("[[") && key.contains("languageServers") {
+                    return Some("languageServers 使用了表数组（[[…]]）布局".into());
+                }
+                section = key;
+            } else if !bare.is_empty() && !bare.starts_with('[') {
+                let eq = bare.find('=').map(|i| i).unwrap_or(bare.len());
+                let key = normalize_key(bare[..eq].trim());
+                if key == "languageServers" || key.starts_with("languageServers.")
+                    || (section == "languageServers"
+                        && PHP_SERVERS.iter().any(|s| key == *s || key.starts_with(&format!("{s}.")))) {
+                    return Some(format!("languageServers 使用了点号键或行内表布局（{bare}）"));
+                }
+            }
+        }
+        // 更新字符串/括号状态（支持三引号多行字符串）。
+        let chars: Vec<char> = line.chars().collect();
+        let mut j = 0;
+        while j < chars.len() {
+            let c = chars[j];
+            if let Some((quote, triple)) = in_str {
+                if triple {
+                    if c == quote && chars.get(j + 1) == Some(&quote) && chars.get(j + 2) == Some(&quote) {
+                        in_str = None;
+                        j += 3;
+                        continue;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if c == '\\' && quote == '"' { j += 2; continue; }
+                if c == quote { in_str = None; }
+                j += 1;
+                continue;
+            }
+            match c {
+                '#' => break,
+                '"' | '\'' => {
+                    let triple = chars.get(j + 1) == Some(&c) && chars.get(j + 2) == Some(&c);
+                    in_str = Some((c, triple));
+                    j += if triple { 3 } else { 1 };
+                }
+                '[' | '{' => { depth += 1; j += 1; }
+                ']' | '}' => { depth -= 1; j += 1; }
+                _ => j += 1,
+            }
+        }
+    }
+    None
+}
+
+/// 每行行首是否处于多行值（数组续行、多行字符串）内部：这类行不是表头/键，禁止改写。
+fn continuation_flags<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> Vec<bool> {
+    let mut flags = Vec::new();
+    let mut in_str: Option<(char, bool)> = None;
+    let mut depth = 0i32;
+    for line in lines {
+        flags.push(in_str.is_some() || depth > 0);
+        let chars: Vec<char> = line.chars().collect();
+        let mut j = 0;
+        while j < chars.len() {
+            let c = chars[j];
+            if let Some((quote, triple)) = in_str {
+                if triple {
+                    if c == quote && chars.get(j + 1) == Some(&quote) && chars.get(j + 2) == Some(&quote) {
+                        in_str = None;
+                        j += 3;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if c == '\\' && quote == '"' { j += 2; continue; }
+                if c == quote { in_str = None; }
+                j += 1;
+                continue;
+            }
+            match c {
+                '#' => break,
+                '"' | '\'' => {
+                    let triple = chars.get(j + 1) == Some(&c) && chars.get(j + 2) == Some(&c);
+                    in_str = Some((c, triple));
+                    j += if triple { 3 } else { 1 };
+                }
+                '[' | '{' => { depth += 1; j += 1; }
+                ']' | '}' => { depth -= 1; j += 1; }
+                _ => j += 1,
+            }
+        }
+    }
+    flags
 }
 
 fn section_bounds(lines: &[&str], name: &str) -> Option<(usize, usize)> {
     let want = format!("languageServers.{name}");
+    let flags = continuation_flags(lines.iter().copied());
     let mut start = None;
     for (i, line) in lines.iter().enumerate() {
+        if flags[i] { continue; }
         let trimmed = line.trim();
         if start.is_none() {
             if header_key(trimmed).as_deref() == Some(want.as_str()) { start = Some(i); }
@@ -52,7 +171,7 @@ fn section_bounds(lines: &[&str], name: &str) -> Option<(usize, usize)> {
 /// `key = value` 语句的完整值跨行范围，返回结束行下标（数组/行内表整块计一个值）。
 fn value_span_end(lines: &[String], start: usize) -> usize {
     let mut depth = 0i32;
-    let mut in_str: Option<char> = None;
+    let mut in_str: Option<(char, bool)> = None;
     let mut begun = false;
     for (i, line) in lines.iter().enumerate().skip(start) {
         let chars: Vec<char> = line.chars().collect();
@@ -62,7 +181,16 @@ fn value_span_end(lines: &[String], start: usize) -> usize {
         }
         while j < chars.len() {
             let c = chars[j];
-            if let Some(quote) = in_str {
+            if let Some((quote, triple)) = in_str {
+                if triple {
+                    if c == quote && chars.get(j + 1) == Some(&quote) && chars.get(j + 2) == Some(&quote) {
+                        in_str = None;
+                        j += 3;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
                 if c == '\\' && quote == '"' { j += 2; continue; }
                 if c == quote { in_str = None; }
                 j += 1;
@@ -70,75 +198,39 @@ fn value_span_end(lines: &[String], start: usize) -> usize {
             }
             match c {
                 '#' => break,
-                '"' | '\'' => { in_str = Some(c); begun = true; }
-                '[' | '{' => { depth += 1; begun = true; }
-                ']' | '}' => { depth -= 1; begun = true; }
-                c if c.is_whitespace() => {}
-                _ => begun = true,
+                '"' | '\'' => {
+                    let triple = chars.get(j + 1) == Some(&c) && chars.get(j + 2) == Some(&c);
+                    in_str = Some((c, triple));
+                    begun = true;
+                    j += if triple { 3 } else { 1 };
+                }
+                '[' | '{' => { depth += 1; begun = true; j += 1; }
+                ']' | '}' => { depth -= 1; begun = true; j += 1; }
+                c if c.is_whitespace() => j += 1,
+                _ => { begun = true; j += 1; }
             }
-            j += 1;
         }
         if begun && depth <= 0 && in_str.is_none() { return i; }
     }
     lines.len().saturating_sub(1)
 }
 
-/// 写入前的最小 TOML 校验：重复表头、悬挂续行、括号/引号未闭合。返回错误描述。
+/// 写入前用真正的 TOML 解析器校验完整输出：重复键/表（含引号与空白等价形）、
+/// 语法错误（悬挂续行等）都会被拒绝，调用方不得写入非法结果。
 pub fn validate_toml(text: &str) -> Result<(), String> {
-    let mut tables = std::collections::HashSet::new();
-    let mut depth = 0i32;
-    let mut in_str: Option<char> = None;
-    for (number, line) in text.lines().enumerate() {
-        let at = number + 1;
-        let trimmed = line.trim();
-        if depth == 0 && in_str.is_none() {
-            if trimmed.starts_with("[[") {
-                // 表数组可重复出现，不做重复检查。
-            } else if trimmed.starts_with('[') {
-                let Some(key) = header_key(line) else {
-                    return Err(format!("第 {at} 行表头缺少 ]"));
-                };
-                if !tables.insert(key) {
-                    return Err(format!("第 {at} 行重复定义表 {trimmed}"));
-                }
-            } else if !trimmed.is_empty() && !trimmed.starts_with('#') && !line.contains('=') {
-                return Err(format!("第 {at} 行不是完整的 TOML 语句（疑似被截断的值）"));
-            }
-        }
-        let chars: Vec<char> = line.chars().collect();
-        let mut j = 0;
-        while j < chars.len() {
-            let c = chars[j];
-            if let Some(quote) = in_str {
-                if c == '\\' && quote == '"' { j += 2; continue; }
-                if c == quote { in_str = None; }
-                j += 1;
-                continue;
-            }
-            match c {
-                '#' => break,
-                '"' | '\'' => in_str = Some(c),
-                '[' | '{' => depth += 1,
-                ']' | '}' => depth -= 1,
-                _ => {}
-            }
-            j += 1;
-        }
-    }
-    if in_str.is_some() { return Err("字符串未闭合".to_string()); }
-    if depth != 0 { return Err(format!("括号未闭合（深度 {depth}）")); }
-    Ok(())
+    toml::from_str::<toml::Value>(text).map(|_| ()).map_err(|error| error.to_string())
 }
-
 fn upsert(lines: &mut Vec<String>, name: &str) -> Result<bool, String> {
     let snapshot: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let flags = continuation_flags(snapshot.iter().copied());
     let mut changed = false;
     match section_bounds(&snapshot, name) {
         Some((start, end)) => {
             let mut handled = false;
             for i in (start + 1)..end {
+                if flags[i] { continue; }
                 let trimmed = lines[i].trim();
-                if !(trimmed.starts_with("features") && trimmed.contains('=')) { continue; }
+                if !is_features_key(&lines[i]) { continue; }
                 let value_end = value_span_end(lines, i);
                 if trimmed.contains(MARKER) {
                     if value_end != i || lines[i] != features_line() {
@@ -188,11 +280,12 @@ fn remove(lines: &mut Vec<String>, name: &str) -> bool {
     let mut changed = false;
     {
         let snapshot: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let flags = continuation_flags(snapshot.iter().copied());
         let Some((start, end)) = section_bounds(&snapshot, name) else { return false; };
         let mut i = start + 1;
         while i < end.min(lines.len()) {
             let trimmed = lines[i].trim();
-            if trimmed.starts_with("features") && trimmed.contains(MARKER) {
+            if !flags[i] && is_features_key(&lines[i]) && trimmed.contains(MARKER) {
                 // 先收集并移除上方的备份注释（新格式逐行 | 前缀；兼容旧的单行格式）。
                 let mut backup: Vec<String> = Vec::new();
                 while i > start + 1 {
@@ -236,12 +329,17 @@ fn remove(lines: &mut Vec<String>, name: &str) -> bool {
 /// 按开关更新 settings.toml 文本；返回 (新文本, 是否变化)。写前校验，绝不产出非法 TOML。
 pub fn apply_hide_lsp(toml: &str, hide: bool) -> Result<(String, bool), String> {
     let mut lines: Vec<String> = toml.lines().map(str::to_string).collect();
+    if let Some(problem) = detect_unsupported(&lines) {
+        return Err(format!("检测到不支持的设置布局（{problem}），已保持原文件不变；请在 设置 › 语言和框架 › 语言服务器 中手动调整 hover。"));
+    }
     let mut changed = false;
     for server in PHP_SERVERS {
         changed |= if hide { upsert(&mut lines, server)? } else { remove(&mut lines, server) };
     }
-    let mut out = lines.join("\n");
-    if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+    // 保留原文件的换行风格（CRLF/LF）。
+    let eol = if toml.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = lines.join(eol);
+    if !out.is_empty() && !out.ends_with(eol) { out.push_str(eol); }
     if changed {
         validate_toml(&out).map_err(|problem| format!("改写后的设置不合法，已放弃写入：{problem}"))?;
     }
@@ -353,5 +451,66 @@ mod tests {
         assert!(changed);
         assert!(disabled.contains("features = [\"a\", \"hover\"]"), "旧单行备份也应可还原");
         assert!(!disabled.contains(MARKER));
+    }
+
+    #[test]
+    fn enable_replaces_quoted_features_key_in_place() {
+        let input = "[languageServers.intelephense]\n\"features\" = [\"completion\", \"hover\"]\n";
+        let (enabled, changed) = apply_hide_lsp(input, true).unwrap();
+        assert!(changed);
+        validate_toml(&enabled).expect("引号键整值替换后必须合法");
+        assert!(!enabled.lines().any(|l| l.trim().starts_with("\"features\"")), "引号键应被整行替换，不得追加同名键");
+        let (disabled, changed) = apply_hide_lsp(&enabled, false).unwrap();
+        assert!(changed);
+        assert_eq!(disabled.trim(), input.trim(), "关闭后还原原始引号键写法");
+    }
+
+    #[test]
+    fn enable_updates_spaced_dotted_header_in_place() {
+        let input = "[languageServers . intelephense]\nfeatures = [\"hover\"]\n";
+        let (enabled, _) = apply_hide_lsp(input, true).unwrap();
+        validate_toml(&enabled).expect("空格点号表头就地更新，不得追加重复表");
+        assert_eq!(enabled.matches("[languageServers").count(), PHP_SERVERS.len(), "只应有五个服务器表");
+        let (disabled, changed) = apply_hide_lsp(&enabled, false).unwrap();
+        assert!(changed);
+        assert_eq!(disabled.trim(), input.trim());
+    }
+
+    #[test]
+    fn unsupported_layouts_are_left_unchanged() {
+        for input in [
+            "languageServers.intelephense.features = [\"hover\"]\n[editor]\nfontSize = 17\n",
+            "[[languageServers]]\nname = \"x\"\n",
+            "[languageServers]\n\"intelephense\" = { enabled = true }\n",
+        ] {
+            assert!(apply_hide_lsp(input, true).is_err(), "应拒绝并保持原文件不变：{input}");
+        }
+    }
+
+    #[test]
+    fn validator_requires_real_parse_consistency() {
+        assert!(validate_toml("[a]\nfeatures = [1]\n\"features\" = [2]\n").is_err(), "语义重复键");
+        assert!(validate_toml("[a . b]\nx = 1\n[a.b]\ny = 2\n").is_err(), "空白点号等价重复表");
+    }
+
+    #[test]
+    fn multiline_string_contents_are_not_treated_as_tables() {
+        let input = "[editor]\nnote = \"\"\"\n[languageServers.intelephense]\n\"\"\"\nfontSize = 17\n";
+        let (enabled, changed) = apply_hide_lsp(input, true).unwrap();
+        assert!(changed, "真实表应正常追加");
+        validate_toml(&enabled).unwrap();
+        assert!(enabled.contains("[languageServers.intelephense]\n\"\"\""), "字符串内容不得被改写");
+        assert!(enabled.contains("fontSize = 17"));
+        assert!(enabled.trim_end().ends_with(&features_line()), "新表应追加在文件末尾");
+    }
+
+    #[test]
+    fn crlf_files_keep_their_line_endings() {
+        let input = "[languageServers.intelephense]\r\nfeatures = [\"hover\"]\r\n";
+        let (enabled, _) = apply_hide_lsp(input, true).unwrap();
+        assert!(enabled.contains("\r\n"), "CRLF 风格应保留");
+        let (disabled, changed) = apply_hide_lsp(&enabled, false).unwrap();
+        assert!(changed);
+        assert_eq!(disabled.trim_end(), input.trim_end());
     }
 }
