@@ -1,0 +1,750 @@
+﻿//! PHP 源码的轻量词法扫描（只服务本插件的注解支持）。
+//!
+//! 自研单遍状态机：跳过字符串 / heredoc / 注释（docblock 除外），抽出
+//! 命名空间、`use` 导入、类声明与 docblock 里的 `@Name` 引用。不是完整
+//! PHP 解析器，只覆盖插件需要的最小面。
+
+/// PHPDoc 与静态分析工具的标准标签：`@` 后跟它们时不是注解类引用。
+/// 只保留插件判定「是否为注解」真正会用到的常见项。
+pub const STANDARD_DOC_TAGS: &[&str] = &[
+    "api", "author", "category", "copyright", "covers", "deprecated",
+    "example", "filesource", "global", "ignore", "inheritdoc", "internal",
+    "license", "link", "method", "package", "param", "property",
+    "property-read", "property-write", "return", "see", "since", "source",
+    "subpackage", "throws", "todo", "uses", "var", "version",
+    // 静态分析工具常用前缀标签
+    "phpstan", "psalm", "phpcs",
+];
+
+/// 一条 `use` 导入：`use A\B as C;` → fqn="A\B", alias="C"。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    pub fqn: String,
+    pub alias: String,
+}
+
+/// 一个类声明（class / interface / trait / enum）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassDecl {
+    pub name: String,
+    /// 类名首字节偏移。
+    pub name_at: usize,
+    /// 紧邻 docblock 的首段摘要。
+    pub doc: String,
+    /// 带 `#[Attribute]`，或 docblock 里有 `@Annotation`。
+    pub is_annotation: bool,
+}
+
+/// docblock 里一个 `@Name` 引用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocTag {
+    /// 原样名（可含前导 `\`）。
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// docblock 里的一个参数项（`@Route("/x", name="a")` 中的 `"/x"` 或 `name="a"`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocArg {
+    pub key: Option<String>,
+    pub value: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// 扫描结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhpScan {
+    /// 命名空间（不含 `namespace` 关键字与结尾 `;`）。
+    pub namespace: Option<String>,
+    /// 导入表：alias（小写）→ 完整名。
+    pub imports: Vec<Import>,
+    /// 最后一条 `use` 之后的字节偏移，供插入新导入。
+    pub import_at: usize,
+    pub classes: Vec<ClassDecl>,
+    /// 所有 docblock 的字节区间 `[start, end)`。
+    pub docblocks: Vec<(usize, usize)>,
+    /// 最近一个父类名（`extends X`）。
+    pub extends: Option<String>,
+}
+
+/// 扫描 PHP 源码。
+pub fn scan(text: &str) -> PhpScan {
+    let b = text.as_bytes();
+    let mut out = PhpScan { import_at: 0, ..PhpScan::default() };
+    let mut i = 0usize;
+    let mut doc_start = 0usize;
+    let mut pending_doc = String::new();
+
+    while i < b.len() {
+        // 跳过空白
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // 行注释
+        if b[i] == b'#' || (b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // docblock 或块注释
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let is_doc = i < b.len() && b[i] == b'*';
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            let end = (i + 2).min(b.len());
+            if is_doc {
+                out.docblocks.push((start, end));
+                doc_start = start;
+                pending_doc = text[start..end].to_string();
+            }
+            i = end;
+            continue;
+        }
+        // 单/双引号字符串
+        if b[i] == b'\'' || b[i] == b'"' {
+            i = skip_string(b, i);
+            continue;
+        }
+        // heredoc / nowdoc
+        if b[i] == b'<' && text[i..].starts_with("<<<") {
+            i = skip_heredoc(text, i);
+            continue;
+        }
+
+        // 关键词识别
+        let word_start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+            i += 1;
+        }
+        if i == word_start {
+            i += 1;
+            continue;
+        }
+        let word = &text[word_start..i];
+
+        // namespace X; 或 namespace X\Y {
+        if word == "namespace" {
+            i = skip_ws(b, i);
+            let ns_start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+                i += 1;
+            }
+            if i > ns_start {
+                out.namespace = Some(text[ns_start..i].trim_end_matches('\\').to_string());
+            }
+            continue;
+        }
+
+        // use A\B [as C]; 或 use A\{B, C};
+        if word == "use" {
+            i = parse_use(text, b, i, &mut out);
+            continue;
+        }
+
+        // class / interface / trait / enum 名 [extends X] ...
+        if matches!(word, "class" | "interface" | "trait" | "enum") {
+            i = skip_ws(b, i);
+            let name_start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if i > name_start {
+                let name = text[name_start..i].to_string();
+                // 检查是否是注解类：附近有 #[Attribute]，或 docblock 含 @Annotation
+                let is_annotation = pending_doc.contains("@Annotation")
+                    || text[..word_start].trim_end().ends_with(']')
+                        && text[..word_start].contains("#[Attribute");
+                // extends
+                let after = skip_ws(b, i);
+                let mut extends = None;
+                if text[after..].starts_with("extends") {
+                    let mut j = after + 7;
+                    j = skip_ws(b, j);
+                    let ext_start = j;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'\\') {
+                        j += 1;
+                    }
+                    if j > ext_start {
+                        extends = Some(text[ext_start..j].to_string());
+                    }
+                }
+                out.classes.push(ClassDecl {
+                    name,
+                    name_at: name_start,
+                    doc: summary(&pending_doc),
+                    is_annotation,
+                });
+                if extends.is_some() {
+                    out.extends = extends;
+                }
+            }
+            pending_doc.clear();
+            continue;
+        }
+
+        // 其他词：清掉 pending doc（非类声明，docblock 不属于类）
+        if !word.is_empty() {
+            // 保留 docblock 直到遇到 class 关键字；中间的属性/函数声明会清掉
+            if !matches!(word, "public" | "private" | "protected" | "static" | "final" | "abstract" | "readonly" | "function" | "const") {
+                // 保留 pending_doc，直到类或丢弃
+            }
+        }
+    }
+    // 丢弃未配对的 docblock
+    let _ = doc_start;
+    out
+}
+
+/// 解析 `use` 子句，返回新位置。
+fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
+    i = skip_ws(b, i);
+    // 分组 use：use A\{B, C as D};
+    let ns_start = i;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+        i += 1;
+    }
+    let prefix = text[ns_start..i].trim_end_matches('\\').to_string();
+    i = skip_ws(b, i);
+    if i < b.len() && b[i] == b'{' {
+        i += 1;
+        loop {
+            i = skip_ws(b, i);
+            let item_start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+                i += 1;
+            }
+            if i == item_start {
+                break;
+            }
+            let mut fqn = text[item_start..i].to_string();
+            if !prefix.is_empty() {
+                fqn = format!("{prefix}\\{fqn}");
+            }
+            i = skip_ws(b, i);
+            let mut alias = fqn.rsplit('\\').next().unwrap_or(&fqn).to_string();
+            if text[i..].starts_with("as") {
+                i += 2;
+                i = skip_ws(b, i);
+                let alias_start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if i > alias_start {
+                    alias = text[alias_start..i].to_string();
+                }
+            }
+            out.imports.push(Import { fqn, alias });
+            i = skip_ws(b, i);
+            if i < b.len() && b[i] == b',' {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        // 跳到 `}` 后
+        while i < b.len() && b[i] != b'}' {
+            i += 1;
+        }
+        i = (i + 1).min(b.len());
+        i = skip_to_semicolon(b, i);
+        out.import_at = i;
+        return i;
+    }
+    // 单条 use：use A\B as C;
+    let fqn = prefix;
+    let mut alias = fqn.rsplit('\\').next().unwrap_or(&fqn).to_string();
+    if text[i..].starts_with("as") {
+        i += 2;
+        i = skip_ws(b, i);
+        let alias_start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        if i > alias_start {
+            alias = text[alias_start..i].to_string();
+        }
+    }
+    if !fqn.is_empty() {
+        out.imports.push(Import { fqn, alias });
+    }
+    i = skip_to_semicolon(b, i);
+    out.import_at = i;
+    i
+}
+
+fn skip_to_semicolon(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i] != b';' {
+        i += 1;
+    }
+    (i + 1).min(b.len())
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_string(b: &[u8], mut i: usize) -> usize {
+    let quote = b[i];
+    i += 1;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_heredoc(text: &str, i: usize) -> usize {
+    // <<<LABEL 或 <<<'LABEL' 或 <<<"LABEL"
+    let after = &text[i + 3..];
+    let trimmed = after.trim_start();
+    let label_start = i + 3 + (after.len() - trimmed.len());
+    let b = text.as_bytes();
+    let mut j = label_start;
+    if j < b.len() && (b[j] == b'\'' || b[j] == b'"') {
+        j += 1;
+        while j < b.len() && b[j] != b'\'' && b[j] != b'"' {
+            j += 1;
+        }
+    }
+    let label = text[label_start..j].trim_matches(['\'', '"']).to_string();
+    // 找行首 LABEL;
+    let mut k = j;
+    while k < b.len() {
+        if b[k] == b'\n' {
+            let line_start = k + 1;
+            let mut m = line_start;
+            while m < b.len() && (b[m] == b' ' || b[m] == b'\t') {
+                m += 1;
+            }
+            if text[m..].starts_with(&label) {
+                let after_label = m + label.len();
+                if after_label >= b.len()
+                    || b[after_label] == b';'
+                    || b[after_label] == b'\n'
+                    || b[after_label] == b'\r'
+                {
+                    return (after_label + 1).min(b.len());
+                }
+            }
+            k = line_start;
+            continue;
+        }
+        k += 1;
+    }
+    b.len()
+}
+
+/// docblock 首段摘要（去掉 `*` 前导与标签行）。
+pub fn summary(doc: &str) -> String {
+    let mut out = String::new();
+    for line in doc.lines() {
+        let line = line.trim();
+        let line = line.trim_start_matches('/').trim_start_matches('*').trim();
+        let line = line.trim_end_matches('*').trim_end_matches('/').trim();
+        if line.is_empty() || line.starts_with('@') {
+            if !out.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+
+/// docblock 区间内所有 `@Name` 引用。
+pub fn doc_tags(text: &str, start: usize, end: usize) -> Vec<DocTag> {
+    let slice = &text[start..end.min(text.len())];
+    let mut out = Vec::new();
+    let b = slice.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i] == b'@' && (i == 0 || b[i - 1].is_ascii_whitespace() || b[i - 1] == b'*') {
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-' || b[j] == b'\\') {
+                j += 1;
+            }
+            if j > name_start {
+                let name = slice[name_start..j].to_string();
+                if !is_standard_tag(&name) {
+                    out.push(DocTag {
+                        name,
+                        start: start + name_start,
+                        end: start + j,
+                    });
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 全文 docblock 里的所有注解引用。
+pub fn all_doc_tags(scanned: &PhpScan, text: &str) -> Vec<DocTag> {
+    let mut out = Vec::new();
+    for (s, e) in &scanned.docblocks {
+        out.extend(doc_tags(text, *s, *e));
+    }
+    out
+}
+
+fn is_standard_tag(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("phpstan-") || lower.starts_with("psalm-") {
+        return true;
+    }
+    STANDARD_DOC_TAGS.contains(&lower.as_str())
+}
+
+/// 光标处的注解名引用（含参数则返回参数）。
+pub fn tag_and_arg_at(scanned: &PhpScan, text: &str, cursor: usize) -> Option<(DocTag, Option<DocArg>)> {
+    for (s, e) in &scanned.docblocks {
+        if cursor < *s || cursor >= *e {
+            continue;
+        }
+        let tags = doc_tags(text, *s, *e);
+        for tag in &tags {
+            if cursor >= tag.start && cursor <= tag.end {
+                return Some((tag.clone(), None));
+            }
+        }
+        for tag in &tags {
+            if let Some(arg) = arg_at(text, tag, cursor) {
+                return Some((tag.clone(), Some(arg)));
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// 注解名后的参数列表里，`cursor` 落在哪个参数。
+pub fn arg_at(text: &str, tag: &DocTag, cursor: usize) -> Option<DocArg> {
+    // 找 `(` … `)`
+    let after = &text[tag.end..];
+    let open_rel = after.find('(')?;
+    let open = tag.end + open_rel + 1;
+    let close = text[open..].find(')').map(|r| open + r)?;
+    if cursor < open || cursor > close {
+        return None;
+    }
+    // 按逗号切分顶层参数
+    let inner = &text[open..close];
+    let base = open;
+    let mut depth = 0usize;
+    let mut in_str: Option<u8> = None;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        let bch = ch as u8;
+        if let Some(q) = in_str {
+            if bch == b'\\' {
+                continue;
+            }
+            if bch == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match bch {
+            b'\'' | b'"' => in_str = Some(bch),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if let Some(arg) = parse_arg(text, base + start, base + idx, cursor) {
+                    return Some(arg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parse_arg(text, base + start, base + inner.len(), cursor)
+}
+
+fn parse_arg(text: &str, start: usize, end: usize, cursor: usize) -> Option<DocArg> {
+    if cursor < start || cursor > end {
+        return None;
+    }
+    let seg = text[start..end].trim();
+    if seg.is_empty() {
+        return None;
+    }
+    let eq = seg.find('=').filter(|_| !seg.starts_with('"') && !seg.starts_with('\''));
+    let (key, value) = match eq {
+        Some(pos) => (Some(seg[..pos].trim().to_string()), seg[pos + 1..].trim().to_string()),
+        None => (None, seg.to_string()),
+    };
+    Some(DocArg { key, value, start, end })
+}
+
+/// 补全用：`@` 之后已输入的前缀（返回插入点与前缀）。
+pub fn tag_prefix(scanned: &PhpScan, text: &str, cursor: usize) -> Option<(usize, String)> {
+    for (s, e) in &scanned.docblocks {
+        if cursor < *s || cursor > *e {
+            continue;
+        }
+        // 向前找 `@`
+        let before = &text[*s..cursor];
+        let at_rel = before.rfind('@')?;
+        let name_start = *s + at_rel + 1;
+        let typed = &text[name_start..cursor];
+        // 前缀里不能有空白/括号
+        if typed.chars().any(|c| c.is_whitespace() || c == '(' || c == ')') {
+            return None;
+        }
+        return Some((name_start, typed.to_string()));
+    }
+    None
+}
+
+/// 注解名字符串的解析：短名 + 导入表 → 全限定名。
+pub fn resolve(name: &str, scan: &PhpScan) -> Option<String> {
+    let name = name.trim_start_matches('\\');
+    if name.contains('\\') {
+        // 已是限定名；无前导 `\` 时按命名空间补全
+        if scan.imports.iter().any(|im| im.fqn.eq_ignore_ascii_case(name)) {
+            return Some(name.to_string());
+        }
+        return match scan.namespace.as_deref() {
+            Some(ns) if !ns.is_empty() && !name.contains('\\') => Some(format!("{ns}\\{name}")),
+            _ => Some(name.to_string()),
+        };
+    }
+    // 短名：先查导入表
+    for im in &scan.imports {
+        if im.alias.eq_ignore_ascii_case(name) {
+            return Some(im.fqn.clone());
+        }
+    }
+    // 再按命名空间
+    match scan.namespace.as_deref() {
+        Some(ns) if !ns.is_empty() => Some(format!("{ns}\\{name}")),
+        _ => Some(name.to_string()),
+    }
+}
+
+/// 该全限定名是否已被导入。
+pub fn is_imported(scan: &PhpScan, fqn: &str) -> bool {
+    scan.imports.iter().any(|im| im.fqn.eq_ignore_ascii_case(fqn))
+}
+
+/// 导入计划：插入名与可选 `use` 语句。
+pub struct ImportPlan {
+    pub insert_text: String,
+    pub statement: Option<String>,
+}
+
+/// 为 `fqn` 计算导入：短名无冲突则直接用短名，否则起别名。
+pub fn plan_import(scan: &PhpScan, fqn: &str) -> ImportPlan {
+    let short = short_name(fqn).to_string();
+    // 已以某别名导入则复用
+    for im in &scan.imports {
+        if im.fqn.eq_ignore_ascii_case(fqn) {
+            return ImportPlan { insert_text: im.alias.clone(), statement: None };
+        }
+    }
+    // 短名未被占用则用短名
+    let taken = scan.imports.iter().any(|im| im.alias.eq_ignore_ascii_case(&short));
+    if !taken {
+        return ImportPlan {
+            insert_text: short,
+            statement: Some(format!("use {fqn};")),
+        };
+    }
+    // 起别名：短名后缀数字
+    let mut n = 2;
+    loop {
+        let alias = format!("{short}{n}");
+        if !scan.imports.iter().any(|im| im.alias.eq_ignore_ascii_case(&alias)) {
+            return ImportPlan {
+                insert_text: alias.clone(),
+                statement: Some(format!("use {fqn} as {alias};")),
+            };
+        }
+        n += 1;
+    }
+}
+
+/// 全限定名的短名部分。
+pub fn short_name(fqn: &str) -> &str {
+    fqn.rsplit('\\').next().unwrap_or(fqn)
+}
+
+/// 补全候选项与已输入前缀是否匹配（短名或全名，忽略大小写）。
+pub fn name_matches(short: &str, fqn: &str, typed: &str, scan: &PhpScan) -> bool {
+    if typed.is_empty() {
+        return true;
+    }
+    if short.to_ascii_lowercase().starts_with(&typed.to_ascii_lowercase()) {
+        return true;
+    }
+    if fqn.to_ascii_lowercase().starts_with(&typed.trim_start_matches('\\').to_ascii_lowercase()) {
+        return true;
+    }
+    // 已导入的别名也匹配
+    for im in &scan.imports {
+        if im.fqn.eq_ignore_ascii_case(fqn)
+            && im.alias.to_ascii_lowercase().starts_with(&typed.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 函数定义位置：`function name`。
+pub fn function_at(text: &str, name: &str) -> Option<usize> {
+    let pattern = format!("function {name}");
+    text.find(&pattern).map(|at| at + "function ".len())
+}
+
+/// 类声明位置：`class Name` / `interface Name` / `trait Name` / `enum Name`。
+pub fn class_at(text: &str, name: &str) -> Option<usize> {
+    for kw in ["class", "interface", "trait", "enum"] {
+        let pattern = format!("{kw} {name}");
+        if let Some(at) = text.find(&pattern) {
+            return Some(at + kw.len() + 1);
+        }
+    }
+    None
+}
+
+/// 去掉字符串两侧引号。
+pub fn unquote(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.len() >= 2 {
+        let b = s.as_bytes();
+        if (b[0] == b'\'' && b[s.len() - 1] == b'\'') || (b[0] == b'"' && b[s.len() - 1] == b'"') {
+            return Some(s[1..s.len() - 1].to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_namespace_and_imports() {
+        let text = "<?php\nnamespace App\\Console;\n\nuse App\\Log\\Logger;\nuse App\\Route as R;\nuse App\\{A, B as C};\n\nclass Foo {}\n";
+        let s = scan(text);
+        assert_eq!(s.namespace.as_deref(), Some("App\\Console"));
+        assert_eq!(s.imports.len(), 4);
+        assert!(s.imports.iter().any(|im| im.fqn == "App\\Log\\Logger" && im.alias == "Logger"));
+        assert!(s.imports.iter().any(|im| im.fqn == "App\\Route" && im.alias == "R"));
+        assert!(s.imports.iter().any(|im| im.fqn == "App\\A" && im.alias == "A"));
+        assert!(s.imports.iter().any(|im| im.fqn == "App\\B" && im.alias == "C"));
+    }
+
+    #[test]
+    fn finds_annotation_classes() {
+        let text = "<?php\n/**\n * @Annotation\n */\nclass Route {}\n\n#[Attribute]\nclass Get {}\n\nclass Plain {}\n";
+        let s = scan(text);
+        assert_eq!(s.classes.len(), 3);
+        let route = s.classes.iter().find(|c| c.name == "Route").unwrap();
+        assert!(route.is_annotation, "docblock @Annotation 应识别为注解");
+        let get = s.classes.iter().find(|c| c.name == "Get").unwrap();
+        assert!(get.is_annotation, "#[Attribute] 应识别为注解");
+        let plain = s.classes.iter().find(|c| c.name == "Plain").unwrap();
+        assert!(!plain.is_annotation);
+    }
+
+    #[test]
+    fn skips_strings_and_line_comments() {
+        let text = "<?php\n// class Fake {}\n$a = \"class AlsoFake {}\";\nclass Real {}\n";
+        let s = scan(text);
+        assert_eq!(s.classes.len(), 1);
+        assert_eq!(s.classes[0].name, "Real");
+    }
+
+    #[test]
+    fn extracts_doc_tags_skipping_standard() {
+        let text = "<?php\n/**\n * @Route(\"/x\")\n * @param string $a\n * @return void\n */\nfunction f() {}\n";
+        let s = scan(text);
+        assert_eq!(s.docblocks.len(), 1);
+        let (start, end) = s.docblocks[0];
+        let tags = doc_tags(text, start, end);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "Route");
+    }
+
+    #[test]
+    fn resolves_short_name_via_import() {
+        let text = "<?php\nnamespace App;\nuse Vendor\\Pkg\\Route;\nclass F {}\n";
+        let s = scan(text);
+        assert_eq!(resolve("Route", &s).as_deref(), Some("Vendor\\Pkg\\Route"));
+        assert_eq!(resolve("Other", &s).as_deref(), Some("App\\Other"));
+        assert_eq!(resolve("\\Vendor\\Pkg\\Route", &s).as_deref(), Some("Vendor\\Pkg\\Route"));
+    }
+
+    #[test]
+    fn plans_import_with_alias_on_collision() {
+        let text = "<?php\nnamespace App;\nuse Other\\Route;\nclass F {}\n";
+        let s = scan(text);
+        let plan = plan_import(&s, "Vendor\\Pkg\\Route");
+        assert_eq!(plan.insert_text, "Route2");
+        assert_eq!(plan.statement.as_deref(), Some("use Vendor\\Pkg\\Route as Route2;"));
+    }
+
+    #[test]
+    fn tag_prefix_finds_typed_text() {
+        let text = "<?php\n/**\n * @Rou\n */\nfunction f() {}\n";
+        let cursor = text.find("Rou").unwrap() + 3;
+        let scanned = scan(text);
+        let (at, typed) = tag_prefix(&scanned, text, cursor).unwrap();
+        assert_eq!(typed, "Rou");
+        assert_eq!(at, cursor - 3);
+    }
+
+    #[test]
+    fn parses_doc_args() {
+        let text = "<?php\n/**\n * @Route(\"/x\", name=\"a\")\n */\nfunction f() {}\n";
+        let s = scan(text);
+        let (start, end) = s.docblocks[0];
+        let tag = doc_tags(text, start, end).remove(0);
+        let args = {
+            let mut out = Vec::new();
+            for i in 0..text.len() {
+                if let Some(arg) = arg_at(text, &tag, i)
+                    && !out.iter().any(|a: &DocArg| a.start == arg.start)
+                {
+                    out.push(arg);
+                }
+            }
+            out
+        };
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].value, "\"/x\"");
+        assert_eq!(args[1].key.as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn summary_takes_first_paragraph() {
+        assert_eq!(summary("/**\n * 第一段\n * 第二行\n *\n * @param x\n */"), "第一段 第二行");
+    }
+}

@@ -1,4 +1,4 @@
-//! 方法调用接收者的轻量解析：`$var->`、`Name::`、`$this->`、`self::`。
+﻿//! 方法调用接收者的轻量解析：`$var->`、`Name::`、`$this->`、`self::`。
 //! 不做完整类型推导，只取参数类型提示、new 赋值与所在类声明，用于悬浮卡片消歧。
 
 pub enum Receiver {
@@ -101,8 +101,8 @@ fn variable_type(source: &str, offset: usize, var: &str) -> Option<String> {
     for needle in [format!("${var}"), var.to_string()] {
         let mut at = before.len();
         while let Some(found) = find_word(before, &needle, at) {
-            let line_start = before[..found].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let line_end = before[found..].find('\n').map(|i| found + i).unwrap_or(before.len());
+            let line_start = before[..found].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = before[found..].find('\n').map_or(before.len(), |i| found + i);
             let line = &before[line_start..line_end];
             let local = found - line_start;
             if let Some(kind) = typed_on_line(line, local, &needle) {

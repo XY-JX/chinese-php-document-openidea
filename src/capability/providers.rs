@@ -1,0 +1,267 @@
+//! 注解相关 provider：补全、跳转定义、代码动作、诊断。
+
+use openidea_plugin::diagnostics::DiagnosticsProvider;
+use openidea_plugin::providers::{CodeAction, CompletionItem, CompletionKind, Document, Providers};
+use openidea_plugin::{Diagnostic, Location, Severity, host, text};
+
+use crate::support::annotation::{self};
+use crate::app::ChinesePhpDocument;
+use crate::parse::php_scan;
+use crate::support::text::{byte_range, touches};
+
+impl ChinesePhpDocument {
+    /// 注解索引过期或换了项目就重建。新鲜且同项目时跳过宿主调用。
+    pub(crate) fn ensure_annotation_index(&self, path: &str) {
+        {
+            let idx = self.annotations.borrow();
+            let fresh = idx.built.is_some_and(|at| at.elapsed() <= annotation::INDEX_TTL);
+            if fresh && (idx.root.is_empty() || path.starts_with(&idx.root)) {
+                return;
+            }
+        }
+        let Some(project) = host::project_of(path) else { return };
+        let root = project.root().unwrap_or_default();
+        let mut idx = self.annotations.borrow_mut();
+        let stale = idx.built.is_none_or(|at| at.elapsed() > annotation::INDEX_TTL);
+        if stale || idx.root != root {
+            *idx = annotation::build(&project);
+        }
+    }
+
+    /// 注解类定义位置：先查索引，再按 PSR-4 / vendor 布局兜底。
+    pub(crate) fn annotation_class_location(&self, project: Option<&openidea_plugin::host::Project>, fqn: &str) -> Option<Location> {
+        if let Some(class) = self.annotations.borrow().find(fqn) {
+            return Some(Location { path: class.path.clone(), range: class.range });
+        }
+        let (path, text) = self.read_class_file(project, fqn)?;
+        let short = php_scan::short_name(fqn).to_string();
+        let at = php_scan::class_at(&text, &short)?;
+        Some(Location { path, range: byte_range(&text, at, at + short.len()) })
+    }
+
+    /// 读出类所在文件：索引命中路径 → `app/` `src/` 根 → vendor 布局。
+    pub(crate) fn read_class_file(&self, project: Option<&openidea_plugin::host::Project>, fqn: &str) -> Option<(String, String)> {
+        
+        let project = project?;
+        if let Some(class) = self.annotations.borrow().find(fqn) {
+            let path = class.path.clone();
+            if let Ok(text) = project.read_file(&path) {
+                return Some((path, text));
+            }
+        }
+        let root = project.root().unwrap_or_default();
+        let rel = fqn.trim_start_matches('\\').replace('\\', "/");
+        for prefix in ["app/", "src/", ""] {
+            let path = format!("{root}/{prefix}{rel}.php");
+            if let Ok(text) = project.read_file(&path) {
+                return Some((path, text));
+            }
+        }
+        let mut segs = rel.split('/');
+        if let (Some(vendor), Some(pkg)) = (segs.next(), segs.next()) {
+            let rest = segs.collect::<Vec<_>>().join("/");
+            if !rest.is_empty() {
+                let base = format!("{root}/vendor/{}/{}", vendor.to_ascii_lowercase(), pkg.to_ascii_lowercase());
+                for path in [format!("{base}/src/{rest}.php"), format!("{base}/{rest}.php")] {
+                    if let Ok(text) = project.read_file(&path) {
+                        return Some((path, text));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 注解参数值指向的定义：`callback="exec"` → 方法，`Foo::class` → 类。
+    pub(crate) fn annotation_arg_target(&self, doc: &Document, file: &php_scan::PhpScan, arg: &php_scan::DocArg) -> Option<Location> {
+        let value = arg.value.trim();
+        if value.is_empty() { return None; }
+        let project = host::project_of(&doc.path);
+        if value.starts_with('{') {
+            let inner = value.trim_start_matches('{').trim_end_matches('}');
+            let mut target_class: Option<String> = None;
+            let mut method: Option<String> = None;
+            for part in inner.split(',') {
+                let part = part.trim();
+                if part.is_empty() { continue; }
+                if let Some(head) = part.strip_suffix("::class") {
+                    target_class = Some(head.trim().to_string());
+                } else if let Some(name) = php_scan::unquote(part) {
+                    method = Some(name);
+                } else if !part.contains("::") {
+                    method = Some(part.to_string());
+                }
+            }
+            if let Some(class_name) = target_class {
+                let fqn = php_scan::resolve(&class_name, file)?;
+                if let Some(name) = method.as_deref()
+                    && let Some(loc) = self.method_location(project.as_ref(), &fqn, name) {
+                        return Some(loc);
+                    }
+                return self.annotation_class_location(project.as_ref(), &fqn);
+            }
+            return self.method_in_document(doc, file, method.as_deref()?);
+        }
+        if let Some(head) = value.strip_suffix("::class") {
+            let fqn = php_scan::resolve(head.trim(), file)?;
+            return self.annotation_class_location(project.as_ref(), &fqn);
+        }
+        if value.contains('\\') {
+            let fqn = php_scan::resolve(value, file)?;
+            if let Some(loc) = self.annotation_class_location(project.as_ref(), &fqn) {
+                return Some(loc);
+            }
+        }
+        let name = php_scan::unquote(value).unwrap_or_else(|| value.to_string());
+        if let Some(loc) = self.method_in_document(doc, file, &name) {
+            return Some(loc);
+        }
+        let fqn = php_scan::resolve(&name, file)?;
+        self.annotation_class_location(project.as_ref(), &fqn)
+    }
+
+    /// 当前文件里的方法定义；找不到再试父类。复用已扫描结果。
+    pub(crate) fn method_in_document(&self, doc: &Document, file: &php_scan::PhpScan, name: &str) -> Option<Location> {
+        if let Some(at) = php_scan::function_at(&doc.text, name) {
+            return Some(Location { path: doc.path.clone(), range: byte_range(&doc.text, at, at + name.len()) });
+        }
+        let parent = file.extends.as_deref()?;
+        let fqn = php_scan::resolve(parent, file)?;
+        let project = host::project_of(&doc.path)?;
+        self.method_location(Some(&project), &fqn, name)
+    }
+
+    /// 指定类里的方法定义。
+    pub(crate) fn method_location(&self, project: Option<&openidea_plugin::host::Project>, fqn: &str, name: &str) -> Option<Location> {
+        let (path, text) = self.read_class_file(project, fqn)?;
+        let at = php_scan::function_at(&text, name)?;
+        Some(Location { path, range: byte_range(&text, at, at + name.len()) })
+    }
+}
+
+impl Providers for ChinesePhpDocument {
+    fn completion(&mut self, doc: &Document, at: openidea_plugin::Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        if doc.language != "php" { return Vec::new(); }
+        let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
+        let file = php_scan::scan(&doc.text);
+        let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else { return Vec::new() };
+        self.ensure_annotation_index(&doc.path);
+        let idx = self.annotations.borrow();
+        if idx.is_empty() { return Vec::new(); }
+        let mut items = Vec::new();
+        for class in &idx.items {
+            if !php_scan::name_matches(&class.short, &class.fqn, &typed, &file) {
+                continue;
+            }
+            let mut item = CompletionItem::new(&class.short, CompletionKind::Class);
+            item.detail = Some(class.fqn.clone());
+            item.insert_text = class.short.clone();
+            item.filter_text = Some(class.short.clone());
+            item.sort_text = Some(format!("{}{}", if typed.eq_ignore_ascii_case(&class.short) { 0 } else { 1 }, class.short));
+            if !class.doc.is_empty() {
+                item.documentation = Some(class.doc.clone());
+            }
+            if typed.starts_with('\\') {
+                item.insert_text = format!("\\{}", class.fqn);
+            } else {
+                let plan = php_scan::plan_import(&file, &class.fqn);
+                item.insert_text = plan.insert_text;
+                if annotation::needs_import(&file, &typed, &class.fqn)
+                    && let Some(statement) = plan.statement {
+                        item.additional_edits.push(annotation::import_edit(&doc.text, &file, &statement));
+                    }
+            }
+            items.push(item);
+            if items.len() >= 200 {
+                break;
+            }
+        }
+        items
+    }
+
+    fn definition(&mut self, doc: &Document, at: openidea_plugin::Position) -> Vec<Location> {
+        if doc.language != "php" { return Vec::new(); }
+        let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
+        let file = php_scan::scan(&doc.text);
+        let Some((annotation_tag, arg)) = php_scan::tag_and_arg_at(&file, &doc.text, cursor) else { return Vec::new() };
+        self.ensure_annotation_index(&doc.path);
+        if let Some(arg) = arg {
+            return match self.annotation_arg_target(doc, &file, &arg) {
+                Some(location) => vec![location],
+                None => Vec::new(),
+            };
+        }
+        let Some(fqn) = php_scan::resolve(&annotation_tag.name, &file) else { return Vec::new() };
+        let project = host::project_of(&doc.path);
+        match self.annotation_class_location(project.as_ref(), &fqn) {
+            Some(location) => vec![location],
+            None => Vec::new(),
+        }
+    }
+
+    fn code_actions(&mut self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
+        if doc.language != "php" { return Vec::new(); }
+        let file = php_scan::scan(&doc.text);
+        self.ensure_annotation_index(&doc.path);
+        let idx = self.annotations.borrow();
+        if idx.is_empty() { return Vec::new(); }
+        let mut actions = Vec::new();
+        for tag in php_scan::all_doc_tags(&file, &doc.text) {
+            let inner = byte_range(&doc.text, tag.start, tag.end);
+            if !touches(selection, inner) {
+                continue;
+            }
+            let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
+            let Some(class) = idx.find(&fqn) else { continue };
+            if fqn.eq_ignore_ascii_case(&class.fqn) {
+                continue;
+            }
+            let class_fqn = class.fqn.clone();
+            let edits = annotation::quickfix_edits(&doc.text, &file, &tag, &class_fqn);
+            if edits.is_empty() {
+                continue;
+            }
+            actions.push(CodeAction {
+                title: format!("Import annotation '{class_fqn}'"),
+                kind: Some("quickfix".to_string()),
+                preferred: true,
+                edits: vec![(doc.path.clone(), edits)],
+                data: None,
+            });
+        }
+        actions
+    }
+}
+
+impl DiagnosticsProvider for ChinesePhpDocument {
+    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        if doc.language != "php" { return Vec::new(); }
+        let file = php_scan::scan(&doc.text);
+        self.ensure_annotation_index(&doc.path);
+        // 项目里一个注解类都没有，说明不用注解，别刷警告。
+        if self.annotations.borrow().is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for tag in php_scan::all_doc_tags(&file, &doc.text) {
+            let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
+            if self.annotations.borrow().find(&fqn).is_some() {
+                continue;
+            }
+            let project = host::project_of(&doc.path);
+            if self.annotation_class_location(project.as_ref(), &fqn).is_some() {
+                continue;
+            }
+            out.push(
+                Diagnostic::new(
+                    byte_range(&doc.text, tag.start, tag.end),
+                    Severity::Warning,
+                    format!("无法解析注解 `{}`", tag.name),
+                )
+                .code("unknown-annotation"),
+            );
+        }
+        out
+    }
+}
+

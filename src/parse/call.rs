@@ -1,4 +1,4 @@
-//! 仅做保守的调用位置识别，不替代 PHP 语言服务的符号解析。
+﻿//! 仅做保守的调用位置识别，不替代 PHP 语言服务的符号解析。
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
@@ -17,7 +17,7 @@ fn byte_offset(source: &str, line: u32, character: u32) -> Option<usize> {
     let mut column = 0;
     for (offset, ch) in text.char_indices() {
         if column == character { return Some(start + offset); }
-        column += ch.len_utf16() as u32;
+        column = column.saturating_add(u32::try_from(ch.len_utf16()).unwrap_or(u32::MAX));
         if column > character { return None; }
     }
     (column == character).then_some(start + text.len())

@@ -19,6 +19,12 @@ optional = ["project.write"]
 [contributes.settings]
 schema = "settings.schema.json"
 
+[[contributes.commands]]
+id = "reindex"
+title = "PHP 中文文档: 重建注解索引"
+category = "PHP 中文文档"
+when = "editorFocus"
+
 [[contributes.providers]]
-kinds = ["hover"]
+kinds = ["hover", "completion", "definition", "code-actions", "diagnostics"]
 languages = ["*"]

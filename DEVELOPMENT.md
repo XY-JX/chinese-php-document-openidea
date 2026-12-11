@@ -7,27 +7,44 @@
 
 | | |
 |---|---|
-| 定位 | PHP 内置函数离线中文文档悬浮；开关打开后隐藏语言服务器的英文悬浮，框架/自定义符号改从项目源码生成卡片 |
+| 定位 | PHP 内置函数离线中文文档悬浮 + 注解支持（补全/跳转/悬停/快速修复/诊断）；开关打开后隐藏语言服务器的英文悬浮，框架/自定义符号改从项目源码生成卡片 |
 | 形态 | OpenIDEA 原生 WebAssembly 插件（Rust SDK → `wasm32-wasip2`），包名 `xy-jx.chinese-php-document`（市场发布者前缀） |
 | 数据 | 中文：`php/doc-zh`（官方译本）；英文原文兜底：`php/doc-en`；均固定提交 + SHA-256 校验 |
 | 构建 | Node.js 20+（数据管线）+ Rust stable（WASM）；CI 全托管，产物 `.oiplugin` |
 | 版本 | `plugin.toml` / `Cargo.toml` / `package.json` / `Cargo.lock` **四源必须一致**（见 §5） |
 
 ```
-plugin.toml            清单：能力、providers、settings schema、激活事件
-settings.schema.json   设置项 hideLspHover（默认 false）
-src/lib.rs             悬浮编排：三类卡片选择、缓存、事件同步
-src/call.rs            PHP 调用点识别（一次分词同时给出函数调用与任意标识符）
-src/receiver.rs        接收者消歧：$x->/Foo::/$this-> → 类短名
-src/source_docs.rs     定义行 + docblock 结构化解析（摘要/参数/返回/标注）
-src/settings_sync.rs   项目 .openidea/settings.toml 的 features 增删（纯函数 + 单测）
-scripts/fetch-manual.mjs   下载并校验 doc-zh / doc-en 归档
-scripts/build-docs.mjs     DocBook → Markdown 双表（中文 + 英文原文）
-scripts/refentry.mjs       refentry 渲染器（签名/章节/参见/xi:include）
-scripts/entities.mjs       实体展开（DTD 与 XML 两种定义风格）
-scripts/release-version.mjs 四源版本校验（CI 第一步）
-data/                  生成物：functions.rs、functions_en.rs、builtins.rs（gitignore）
+plugin.toml                     清单：能力、providers（5 种）、reindex 命令、settings schema
+settings.schema.json            设置项 hideLspHover（默认 false）
+icon.svg                        插件图标（≤16 KiB，官方净化）
+src/lib.rs                      入口：mod 声明 + register_plugin!（14 行）
+src/app.rs                      核心状态、Plugin 生命周期、设置同步
+src/capability/                 能力层（SDK trait 实现）
+  hover.rs                      悬浮编排：注解 → 内置文档 → 常量/超全局 → 源码卡
+  providers.rs                  补全 / 跳转定义 / 代码动作 / 诊断 + 注解定位
+src/content/                    内容生成层
+  docs.rs                       文档表封装（include!）+ 内容选择
+  card.rs                       卡片渲染（签名→摘要→参数→来源）
+  source.rs                     源码卡片查询（项目符号索引）
+src/parse/                      解析层
+  php_scan.rs                   PHP 词法扫描（命名空间/use/类/docblock 注解）
+  call.rs                       PHP 调用点识别（一次分词给出函数调用与任意标识符）
+  receiver.rs                   接收者消歧：$x->/Foo::/$this-> → 类短名
+  source_docs.rs                定义行 + docblock 结构化解析（摘要/参数/返回/标注）
+src/support/                    支撑层
+  annotation.rs                 项目注解类索引 + 导入辅助
+  settings_sync.rs              项目 .openidea/settings.toml 的 features 增删
+  text.rs                       Range/位置工具（各层复用）
+scripts/fetch-manual.mjs        下载并校验 doc-zh / doc-en 归档
+scripts/build-docs.mjs          DocBook → Markdown 双表（中文 + 英文原文）
+scripts/refentry.mjs            refentry 渲染器（签名/章节/参见/xi:include）
+scripts/entities.mjs            实体展开（DTD 与 XML 两种定义风格）
+scripts/release-version.mjs     四源版本校验（CI 第一步）
+data/                           生成物：functions.rs、functions_en.rs、builtins.rs（gitignore）
 ```
+
+**分层依赖（无环）**：`capability` → `app` → `content`/`support` → `parse`/`support::text`。
+能力层通过 trait impl 依赖 app 状态类型，app 不反向依赖能力层。
 
 ## 2. OpenIDEA 插件模型——必须知道的事实
 
@@ -99,6 +116,22 @@ function name(params): Type {}
 - 设置 schema 声明 → `host::setting_bool` 读取（有缓存）。
 - 变化时写项目 `.openidea/settings.toml`：给 5 个 PHP 语言服务器（intelephense/phpantom/phpactor/phoxite/devsense-php-ls，不含 laravel-lsp）的 `features` 去掉 `hover`；行内带 `# local.chinese-php-document:hide-lsp-hover` 标记。
 - 关闭时**只撤自己的行**：有备份注释则还原用户原配置；本插件新建的整节（节头也带标记）一并移除。写前比对、无变化不落盘。
+
+### 4.5 注解支持（自研，5 provider + reindex）
+
+- **扫描器** `parse/php_scan.rs`：单遍词法状态机，跳过字符串/heredoc/注释，抓命名空间、`use`（含分组/别名）、类声明、docblock 里的 `@Name` 引用。非完整 PHP 解析器，只覆盖插件所需最小面。
+- **索引** `support/annotation.rs`：项目里「docblock 带 `@Annotation`，或类上标 `#[Attribute]`」的类。窄 glob（`**/Annotation/*.php` 等 4 个）+ 文件上限 3000；按项目根缓存 60s；新鲜且同项目时跳过宿主调用。
+- **能力**：
+  | provider | 行为 |
+  |---|---|
+  | `completion` | `@` 后补全注解类，自动补 `use`（撞名起别名） |
+  | `definition` | 注解名/参数值跳转（`Foo::class`、`callback="exec"`） |
+  | `hover` | 注解 FQN + 文件 + docblock 摘要（**优先于**函数/符号卡片） |
+  | `code-actions` | 未导入注解的 `Import annotation` 快速修复 |
+  | `diagnostics` | 无法解析的注解报 `unknown-annotation` 警告 |
+- **命令** `reindex`：重建索引并清缓存（设置于 `app.rs::run_command`）。
+- **性能**：每个 provider 恰好 1 次 `scan()`，跨层传 `&PhpScan` 复用，不重复全文扫描。
+- 标准 PHPDoc 标签（`@param`/`@return`/`@see`/`@phpstan-*` 等）不视为注解引用。
 
 ## 5. 开发与发布流程（速查）
 
@@ -219,9 +252,11 @@ CLI 本机构建（官方只发 Linux 预编译版）：
 
 ## 7. 测试与验证约定
 
-- **纯逻辑必测**：`settings_sync`（TOML 增删/备份还原/幂等）、`receiver`（三种解析）、`source_docs`（docblock 结构）、`refentry`（布局与 xi:include）、`release-version`（四源一致性）。
+- **纯逻辑必测**：`support/settings_sync`（18 项：TOML 增删/备份还原/幂等/等价写法/畸形输入拒写）、`parse/php_scan`（9 项：扫描/导入/注解/参数）、`parse/call`（8 项）、`parse/source_docs`（13 项 docblock 结构）、`parse/receiver`（三种解析）、`refentry`（布局与 xi:include）、`release-version`（四源一致性）。
+- **能力层集成测**：`capability/hover`（含 MockHost 的悬浮路径）、`content/card`（卡片渲染）、`content/docs`（表完整性/内容选择/常量/超全局）、`support/annotation`（导入判定）。
 - **真实数据断言**：`cargo test` 校验双表有序、代表函数含中文且签名置顶、内置名单规模、署名存在。
-- **IDE 手工清单**（发版前）：内置函数中文卡片（`strlen`/`json_encode`）；未翻译内置显示英文原文（如较新的 PHP 8.x 函数）；自定义函数卡片含参数描述与返回值；同名方法按接收者消歧；开关切换后重开项目生效；来源链接可点击。
+- **当前规模**：63 项（`cargo test`）+ 23 项（`npm test`），分层就近放置。
+- **IDE 手工清单**（发版前）：内置函数中文卡片（`strlen`/`json_encode`）；未翻译内置显示英文原文；自定义函数卡片含参数描述与返回值；同名方法按接收者消歧；注解补全/跳转/悬停/快速修复/未知警告；reindex 命令；开关切换后重开项目生效；来源链接可点击。
 
 ## 8. AI 协作约定
 

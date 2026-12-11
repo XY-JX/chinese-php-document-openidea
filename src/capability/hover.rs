@@ -1,0 +1,168 @@
+//! 悬浮编排：注解卡片优先，其次内置函数/常量、超全局，最后源码卡片。
+
+use openidea_plugin::hover::{Document, Hover, HoverProvider};
+use openidea_plugin::{Position, Range, text};
+
+use crate::app::{ChinesePhpDocument, MAX_DOCUMENT, MAX_MARKDOWN, PHP_KEYWORDS, SUPPORTED_LANGUAGES};
+use crate::parse::call;
+use crate::content::docs;
+use crate::parse::php_scan;
+use crate::parse::receiver;
+use crate::support::text::byte_before_dollar;
+
+impl ChinesePhpDocument {
+    /// 注解悬停卡片：FQN、所在文件与 docblock 摘要。
+    pub(crate) fn annotation_hover(&self, doc: &Document, at: Position) -> Option<Hover> {
+        let cursor = text::offset(&doc.text, at)?;
+        let file = php_scan::scan(&doc.text);
+        let (annotation, arg) = php_scan::tag_and_arg_at(&file, &doc.text, cursor)?;
+        self.ensure_annotation_index(&doc.path);
+        if let Some(arg) = arg {
+            let key = arg.key.clone().unwrap_or_else(|| "argument".to_string());
+            let mut md = format!("**PHP 注解** `@{}` — 参数 `{}` = `{}`", annotation.name, key, arg.value);
+            match self.annotation_arg_target(doc, &file, &arg) {
+                Some(loc) => {
+                    md.push_str("\n\n→ `");
+                    md.push_str(&loc.path);
+                    md.push('\u{60}');
+                }
+                None => md.push_str("\n\n未找到该值的定义。"),
+            }
+            return Some(Hover::new(md));
+        }
+        let fqn = php_scan::resolve(&annotation.name, &file)?;
+        let found = self.annotations.borrow().find(&fqn).map(|c| (c.fqn.clone(), c.path.clone(), c.doc.clone()));
+        match found {
+            Some((fqn, path, doc_text)) => {
+                let mut md = format!("**PHP 注解** `{fqn}`\n\n{path}");
+                if !doc_text.is_empty() {
+                    md.push_str("\n\n---\n\n");
+                    md.push_str(&doc_text);
+                }
+                Some(Hover::new(md))
+            }
+            None => Some(Hover::new(format!("`@{fqn}`\n\nPHP 注解 — 项目中没有索引到同名注解类。"))),
+        }
+    }
+
+    /// 源码卡片三级回退：项目符号卡 → 变量类型定义卡 → 文件内定义卡。
+    pub(crate) fn source_card(&self, doc: &Document, word: &call::Call, language: &str) -> Option<String> {
+        // a) 项目符号索引卡片（含 $x-> / Foo:: 接收者消歧）。
+        let preferred = receiver::receiver_before(&doc.text, word.start)
+            .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
+        if let Some(card) = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), language) {
+            return Some(card);
+        }
+        // b) 变量 → 类型定义卡片：$this/self 所在类，或类型提示/赋值解析出的类。
+        let is_variable = language != "php" || byte_before_dollar(&doc.text, word.start);
+        let lowered = word.name.to_ascii_lowercase();
+        let this_like = matches!(lowered.as_str(), "this" | "self" | "static");
+        let resolved = if this_like {
+            receiver::resolve_class(&doc.text, word.start, &receiver::Receiver::This)
+        } else if is_variable {
+            receiver::resolve_class(&doc.text, word.start, &receiver::Receiver::Variable(word.name.clone()))
+        } else {
+            None
+        };
+        let container = resolved.clone().filter(|c| !c.eq_ignore_ascii_case(&word.name));
+        if let Some(class) = &resolved
+            && !class.eq_ignore_ascii_case(&word.name)
+                && let Some(card) = self.source_hover_cached(&doc.path, class, Some(class.as_str()), language) {
+                    return Some(card);
+                }
+        // c) 文件内定义卡片（解析出的类型降级为卡片头部标注）。
+        let definition = crate::parse::source_docs::extract_definition_for(&doc.text, &word.name, language)?;
+        Some(crate::content::card::render_source_block(&container, &definition, &doc.path, &doc.path, language))
+    }
+}
+
+impl HoverProvider for ChinesePhpDocument {
+    fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        if doc.language != "php" && !SUPPORTED_LANGUAGES.contains(&doc.language.as_str()) { return None; }
+        if doc.text.len() > MAX_DOCUMENT { return None; }
+        // 光标落在注解上时优先给注解卡片（比函数/符号卡片更具体）。
+        if doc.language == "php"
+            && let Some(hover) = self.annotation_hover(doc, at) {
+                return Some(hover);
+            }
+        let hide_lsp = self.hide_lsp();
+        if doc.language == "php" {
+            let analysis = call::analyze(&doc.text, at.line, at.character);
+            if let Some(call) = &analysis.call
+                && let Some(markdown) = docs::pick_content(
+                    &call.name,
+                    docs::document_for(&call.name),
+                    docs::original_for(&call.name),
+                    hide_lsp,
+                    docs::is_builtin(&call.name),
+                ) {
+                    if markdown.len() > MAX_MARKDOWN { return None; }
+                    return Some(Hover::new(markdown).range(Range {
+                        start: text::position(&doc.text, call.start),
+                        end: text::position(&doc.text, call.end),
+                    }));
+                }
+            let word = analysis.word.as_ref()?;
+            // 内置常量（大小写敏感）在函数表未命中时兜底。
+            if let Some(markdown) = docs::constant_content(&word.name, hide_lsp) {
+                if markdown.len() > MAX_MARKDOWN { return None; }
+                return Some(Hover::new(markdown).range(Range {
+                    start: text::position(&doc.text, word.start),
+                    end: text::position(&doc.text, word.end),
+                }));
+            }
+            // 超全局变量（$_SERVER 等）：类型维度简卡，不受开关限制。
+            if analysis.call.is_none() && byte_before_dollar(&doc.text, word.start)
+                && let Some(markdown) = docs::superglobal_card(&word.name) {
+                    return Some(Hover::new(markdown).range(Range {
+                        start: text::position(&doc.text, word.start),
+                        end: text::position(&doc.text, word.end),
+                    }));
+                }
+            if !hide_lsp { return None; }
+            if PHP_KEYWORDS.iter().any(|keyword| word.name.eq_ignore_ascii_case(keyword)) {
+                return None;
+            }
+            return self.hover_to(doc, word, "php");
+        }
+        // 其他语言：原样源码卡片（注释不翻译），开关开启时展示。
+        if !hide_lsp { return None; }
+        let word = call::plain_word_at(&doc.text, at.line, at.character)?;
+        self.hover_to(doc, &word, &doc.language)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::Range;
+
+    fn document(language: &str, source: &str) -> Document {
+        Document { language: language.into(), text: source.into(), ..Document::default() }
+    }
+
+    #[test]
+    fn hover_returns_name_range_and_attribution() {
+        let _mock = MockHost::install();
+        let mut plugin = ChinesePhpDocument::default();
+        let doc = document("php", "<?php STRLEN('x');");
+        let hover = plugin.hover(&doc, Position { line: 0, character: 8 }).unwrap();
+        assert!(hover.markdown.contains("CC BY 3.0"));
+        assert!(hover.markdown.contains("PHP 手册中文译本"));
+        assert_eq!(hover.range, Some(Range {
+            start: Position { line: 0, character: 6 },
+            end: Position { line: 0, character: 12 },
+        }));
+    }
+
+    #[test]
+    fn hover_ignores_other_languages_unknown_functions_and_strings() {
+        let _mock = MockHost::install();
+        let mut plugin = ChinesePhpDocument::default();
+        let at = Position { line: 0, character: 8 };
+        assert!(plugin.hover(&document("javascript", "<?php strlen('x');"), at).is_none());
+        assert!(plugin.hover(&document("php", "<?php unknown_987();"), at).is_none());
+        assert!(plugin.hover(&document("php", "<?php 'strlen(x)';"), at).is_none());
+    }
+}

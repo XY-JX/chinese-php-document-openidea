@@ -1,0 +1,168 @@
+//! 内置文档表封装：生成表的查询接口与卡片内容选择。
+//!
+//! 表由 Node 构建器从 php/doc-zh / php/doc-en 生成（`data/*.rs`），编译期嵌入。
+
+// 中文函数文档（有序二分表）。
+include!("../../data/functions.rs");
+// 未收录中文翻译的内置函数，保留 php/doc-en 官方英文原文。
+include!("../../data/functions_en.rs");
+// 内置常量文档（中英双表）。
+include!("../../data/constants.rs");
+include!("../../data/constants_en.rs");
+// PHP 内置函数名单，用于兜底判断。
+include!("../../data/builtins.rs");
+
+/// 中文卡片署名（CC BY 3.0+）。
+const ATTRIBUTION_ZH: &str = "\n\n---\nPHP 手册中文译本 · PHP Documentation Group 与中文翻译小组（CC BY 3.0+）\n\n内容取自官方仓库 php/doc-zh 的对应函数页；签名与行为以当前官方手册为准。";
+/// 英文原文卡片署名。
+const ATTRIBUTION_EN: &str = "\n\n---\nPHP Manual · PHP Documentation Group（CC BY 3.0+）\n\n未收录中文翻译，以上为 php/doc-en 官方英文原文；签名与行为以当前官方手册为准。";
+
+/// 内置函数中文文档。
+pub fn document_for(name: &str) -> Option<&'static str> {
+    let at = DOCUMENTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
+    Some(DOCUMENTS[at].1)
+}
+
+/// 内置函数英文原文。
+pub fn original_for(name: &str) -> Option<&'static str> {
+    let at = DOCUMENTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
+    Some(DOCUMENTS_EN[at].1)
+}
+
+/// 内置常量中文文档。
+pub fn constant_for(name: &str) -> Option<&'static str> {
+    let at = CONSTANTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
+    Some(CONSTANTS[at].1)
+}
+
+/// 内置常量英文原文。
+fn constant_original_for(name: &str) -> Option<&'static str> {
+    let at = CONSTANTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
+    Some(CONSTANTS_EN[at].1)
+}
+
+/// 是否为 PHP 内置函数名。
+pub fn is_builtin(name: &str) -> bool {
+    BUILTIN_NAMES.binary_search(&name).is_ok()
+}
+
+/// 内置函数/常量的正文选择：优先中文，开关开启时未翻译的显示英文原文。
+///
+/// `hide_lsp` 为 true 时未译条目也出卡（英文原文/手册入口）；`builtin` 为内置函数时给出手册兜底。
+pub fn pick_content(
+    name: &str,
+    zh: Option<&str>,
+    en: Option<&str>,
+    hide_lsp: bool,
+    builtin: bool,
+) -> Option<String> {
+    if let Some(translated) = zh {
+        return Some(format!("{translated}{ATTRIBUTION_ZH}"));
+    }
+    if !hide_lsp { return None; }
+    if let Some(original) = en {
+        return Some(format!("{original}{ATTRIBUTION_EN}"));
+    }
+    if builtin { return Some(fallback_markdown(name)); }
+    None
+}
+
+/// 内置常量卡片：优先中文，开关开启时未翻译的显示英文原文。
+pub fn constant_content(name: &str, hide_lsp: bool) -> Option<String> {
+    if let Some(translated) = constant_for(name) {
+        return Some(format!("{translated}{ATTRIBUTION_ZH}"));
+    }
+    if !hide_lsp { return None; }
+    constant_original_for(name).map(|original| format!("{original}{ATTRIBUTION_EN}"))
+}
+
+/// 兜底：内置函数既无译文也无原文时，给出官方中文手册入口。
+pub fn fallback_markdown(name: &str) -> String {
+    let manual = format!("https://www.php.net/manual/zh/function.{}.php", name.replace('_', "-"));
+    format!("**`{name}`**（暂未收录文档）\n\n[PHP 官方中文手册]({manual})")
+}
+
+/// PHP 超全局变量简卡：类型维度与官方手册入口。
+pub fn superglobal_card(name: &str) -> Option<String> {
+    let (summary, kind) = match name {
+        "_GET" => ("HTTP GET 参数", "array"),
+        "_POST" => ("HTTP POST 参数", "array"),
+        "_COOKIE" => ("HTTP Cookie", "array"),
+        "_FILES" => ("上传文件", "array"),
+        "_ENV" => ("环境变量", "array"),
+        "_REQUEST" => ("请求参数（GET/POST/Cookie 合并）", "array"),
+        "_SERVER" => ("执行环境与请求信息", "array"),
+        "_SESSION" => ("会话数据", "array"),
+        "GLOBALS" => ("全局变量表", "array"),
+        _ => return None,
+    };
+    let manual = "https://www.php.net/manual/zh/reserved.variables.php";
+    Some(format!("**`{name}`**\n\n类型：`{kind}` · {summary}\n\n[PHP 官方中文手册]({manual})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    #[test]
+    fn generated_table_is_nonempty_sorted_and_bounded() {
+        assert!(DOCUMENTS.len() >= 5);
+        assert!(DOCUMENTS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(DOCUMENTS_EN.len() >= 100, "英文原文兜底表应有内容");
+        assert!(DOCUMENTS_EN.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(BUILTIN_NAMES.len() >= 1000);
+        assert!(BUILTIN_NAMES.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn representative_functions_have_chinese_documents() {
+        for name in ["strlen", "strpos", "array_map", "json_encode", "mb_strlen"] {
+            let text = document_for(name).unwrap_or_else(|| panic!("缺失文档：{name}"));
+            assert!(text.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
+            assert!(text.starts_with("```php"), "应以签名置顶：{name}");
+            assert!(text.contains("**") && text.contains("### 说明"), "应含中文标题与章节：{name}");
+            assert!(is_builtin(name), "应登记为内置函数：{name}");
+            assert!(original_for(name).is_none(), "已翻译条目不应进原文表：{name}");
+        }
+        assert!(document_for("not_a_real_php_builtin_987654").is_none());
+    }
+
+    #[test]
+    fn picks_chinese_first_then_english_when_hidden() {
+        assert!(pick_content("strlen", Some("中"), Some("en"), false, true).unwrap().contains("中"));
+        assert!(pick_content("strlen", None, Some("en"), true, true).unwrap().contains("en"));
+        assert!(pick_content("strlen", None, None, true, true).unwrap().contains("手册"));
+        assert!(pick_content("strlen", None, None, false, true).is_none());
+    }
+
+    #[test]
+    fn fallback_shows_original_or_link_only_when_hide_enabled() {
+        let original = pick_content("array_find", None, Some("English body"), true, true).unwrap();
+        assert!(original.contains("未收录中文翻译"));
+        assert!(original.contains("English body"));
+        assert!(pick_content("my_helper", None, Some("English body"), false, false).is_none());
+        let link = pick_content("strlen", None, None, true, true).unwrap();
+        assert!(link.contains("暂未收录文档"));
+        assert!(link.contains("https://www.php.net/manual/zh/function.strlen.php"));
+        assert!(pick_content("my_helper", None, None, true, false).is_none());
+    }
+
+
+    #[test]
+    fn constant_cards_prefer_chinese_and_handle_misses() {
+        let zh = constant_content("SORT_ASC", false).expect("中文常量缺失");
+        assert!(zh.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
+        assert!(constant_for("SORT_ASC").is_some());
+        assert!(constant_content("NOT_A_REAL_CONST_XYZ", true).is_none());
+    }
+
+    #[test]
+    fn superglobal_cards_show_type_dimension() {
+        let card = superglobal_card("_SERVER").unwrap();
+        assert!(card.contains("**`_SERVER`**"));
+        assert!(card.contains("类型：`array`"));
+        assert!(card.contains("reserved.variables.php"));
+        assert!(superglobal_card("_NOT_A_SUPERGLOBAL").is_none());
+    }
+}
