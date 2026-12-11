@@ -1,11 +1,11 @@
 id = "xy-jx.chinese-php-document"
 name = "PHP 中文文档"
-version = "0.5.0"
+version = "0.5.1"
 description = "在 PHP 内置函数悬浮提示中显示离线中文文档（php/doc-zh 官方译本），并支持项目源码符号的悬浮卡片；可选开关隐藏语言服务器的英文悬浮。"
 authors = ["Chinese PHP Document adaptation contributors"]
 homepage = "https://github.com/XY-JX/chinese-php-document-openidea"
 license = "MIT AND CC-BY-3.0"
-change-notes = "0.5.0 — 新增 PHP 注解支持：补全、跳转定义、悬停、Import 快速修复、未知注解诊断，以及重建索引命令；框架分层重构。0.4.6 — 清单补全 homepage / 新功能说明与图标；清理死代码并统一 clippy 规范。0.4.5 — 设置改写更稳：覆盖引号键与等价表头，并用真 TOML 解析器校验；畸形 features 值不再吞掉后续设置。0.4.1 — 设置变更后弹窗引导重新打开项目。0.4.0 — 切换市场发布者前缀，CI 签名打包并在发布后自动提审。0.3.9 — 悬浮补齐类型维度，与原生能力对齐。0.3.2 — 悬浮改为速览布局（签名置顶、参数速览）。0.2.0 — 以 php/doc-zh 官方中文译本重建文档管线。"
+change-notes = "0.5.1 — 修复注解 use 导入的插入点（无已有 use 时不再写到 PHP 开放标签之外）。0.5.0 — 新增 PHP 注解支持：补全、跳转定义、悬停、Import 快速修复、未知注解诊断，以及重建索引命令；框架分层重构。0.4.6 — 清单补全 homepage / 新功能说明与图标；清理死代码并统一 clippy 规范。0.4.5 — 设置改写更稳：覆盖引号键与等价表头，并用真 TOML 解析器校验；畸形 features 值不再吞掉后续设置。0.4.1 — 设置变更后弹窗引导重新打开项目。0.4.0 — 切换市场发布者前缀，CI 签名打包并在发布后自动提审。0.3.9 — 悬浮补齐类型维度，与原生能力对齐。0.3.2 — 悬浮改为速览布局（签名置顶、参数速览）。0.2.0 — 以 php/doc-zh 官方中文译本重建文档管线。"
 categories = ["languages", "tools"]
 icon = "icon.svg"
 engines.openidea = "^1.18"
