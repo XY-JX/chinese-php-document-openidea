@@ -206,6 +206,8 @@ CI 流程：版本四源校验 → npm 测试 → 数据构建（doc-zh + doc-en
 ③ `curl -s https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json | grep -c "xy-jx.chinese-php-document"` 有输出 = 已进市场索引；
 最终以 设置 › 插件 › 插件市场 可搜到为准（齿轮菜单 › 重新扫描插件可跳过每日轮询）。
 
+**PR 维护**：① 自动 PR 与历史 PR 重叠时**折进同一线程**（在目标 PR 追加 `[[versions]]`，关掉兄弟 PR 注明 folded），不要开多个 supersede 让审核者反复重读；② PR 显示 `mergeable_state=dirty` 时按 §6「登记 PR 冲突」rebase，别等 maintainer；③ 自动评论机器人（CodeRabbit）只看 diff，误报时回复 main 上的文件直链 + 前序 PR 链接澄清即可。
+
 ### 5.6 市场审核经验（两轮 P2 实战）
 
 审核者会用 **SDK MockHost 回调 + 真 TOML 解析器**做黑盒验证，重点是「合法输入不得被写坏」：
@@ -249,6 +251,12 @@ CLI 本机构建（官方只发 Linux 预编译版）：
 | 文档构建断言 | 剩余尾注（`JSON 函数` 类别脚注）按“含 `###` 的完整条目末行”识别才安全 |
 | 改写用户 TOML | 必须以**完整值/表**为单位（多行数组整块替换、逐行注释备份可还原）；表头要识别 `["quoted"]` 等价键；**写入前校验**（重复表头、悬挂续行、括号/引号闭合），不合法即放弃写入。非法 settings 层会被 OpenIDEA 整层忽略，殃及无关设置 |
 | 悬浮顺序 | 插件永远在语言服务器之后；要置顶只能隐藏服务器 hover（§2.2） |
+| **登记 PR 冲突** | 自动 `registry-pr` 的 fork 基线可能旧（`merge-upstream` 失败被 `\|\| true` 吞掉）；追加新版本会与上游 main 已合并的条目**同文件尾部冲突**（`mergeable_state=dirty`）。对策：用 git data API 把分支 rebase 到上游 main head（新 blob→base_tree 新树→parent=main head 新 commit→force 更新 ref），内容= main 文件 + 新 `[[versions]]` |
+| **本地市场缓存过期** | IDE 用 `AppData\Roaming\ai.l0ng.openidea\plugins\market-index.json` 做签名校验与下载数展示；缓存旧会导致 `unknown publisher` 拒装、下载数不更新。对策：设置›插件›齿轮›**重新扫描插件**，或直接用最新官方索引替换该文件（旧的备份） |
+| **工作流测试断言过严** | `tests/release-workflow.test.mjs` 用正则锁死 staging 拷贝行；新增清单引用文件（如 icon）会挂 tag 构建。对策：断言「关键文件都在」而非「行完全一致」，新增引用文件时同步放宽断言 |
+| **CodeRabbit 看 diff 不看仓库** | 只审 PR 改动文件，会误报「缺 publisher 注册」（其实早于前序 PR 合并进 main）。对策：回复贴 main 上的文件直链 + 前序 PR 链接澄清，不必改代码 |
+| **重构丢测试** | 按目录重组模块时，原 `lib.rs` 内的 `mod tests` 会被整体替换掉。对策：重构前后比对 `cargo test -- --list` 数量，丢失的集成测试就近迁入新模块 |
+| **PowerShell 引号地狱** | 含反引号/中文/多行的文本替换别用 `String.Replace` 一行流；用 node 脚本做手术，避免转义损坏 |
 
 ## 7. 测试与验证约定
 
