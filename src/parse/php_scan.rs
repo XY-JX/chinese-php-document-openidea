@@ -60,8 +60,9 @@ pub struct PhpScan {
     pub namespace: Option<String>,
     /// 导入表：alias（小写）→ 完整名。
     pub imports: Vec<Import>,
-    /// 最后一条 `use` 之后的字节偏移，供插入新导入。
-    pub import_at: usize,
+    /// 新 `use` 的安全插入点（开放标签 / `declare` / `namespace` / 已有 `use` 之后）。
+    /// `None` = 找不到安全点，应拒绝生成导入编辑。
+    pub import_at: Option<usize>,
     pub classes: Vec<ClassDecl>,
     /// 所有 docblock 的字节区间 `[start, end)`。
     pub docblocks: Vec<(usize, usize)>,
@@ -72,7 +73,7 @@ pub struct PhpScan {
 /// 扫描 PHP 源码。
 pub fn scan(text: &str) -> PhpScan {
     let b = text.as_bytes();
-    let mut out = PhpScan { import_at: 0, ..PhpScan::default() };
+    let mut out = PhpScan { import_at: None, ..PhpScan::default() };
     let mut i = 0usize;
     let mut doc_start = 0usize;
     let mut pending_doc = String::new();
@@ -117,6 +118,12 @@ pub fn scan(text: &str) -> PhpScan {
             i = skip_heredoc(text, i);
             continue;
         }
+        // PHP 开放标签：其后是 use 导入的安全插入起点。
+        if b[i] == b'<' && (text[i..].starts_with("<?php") || text[i..].starts_with("<?=")) {
+            i = if text[i..].starts_with("<?php") { i + 5 } else { i + 3 };
+            out.import_at = Some(i);
+            continue;
+        }
 
         // 关键词识别
         let word_start = i;
@@ -139,6 +146,19 @@ pub fn scan(text: &str) -> PhpScan {
             if i > ns_start {
                 out.namespace = Some(text[ns_start..i].trim_end_matches('\\').to_string());
             }
+            // namespace 声明结尾（; 或 {）之后是 use 的插入点。
+            i = skip_ws(b, i);
+            if i < b.len() && (b[i] == b';' || b[i] == b'{') {
+                i += 1;
+            }
+            out.import_at = Some(i);
+            continue;
+        }
+
+        // declare(strict_types=1); 跳过整条，插入点顺延到其后。
+        if word == "declare" {
+            i = skip_to_semicolon(b, i);
+            out.import_at = Some(i);
             continue;
         }
 
@@ -254,7 +274,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
         }
         i = (i + 1).min(b.len());
         i = skip_to_semicolon(b, i);
-        out.import_at = i;
+        out.import_at = Some(i);
         return i;
     }
     // 单条 use：use A\B as C;
@@ -275,7 +295,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
         out.imports.push(Import { fqn, alias });
     }
     i = skip_to_semicolon(b, i);
-    out.import_at = i;
+    out.import_at = Some(i);
     i
 }
 

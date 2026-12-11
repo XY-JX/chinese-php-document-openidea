@@ -107,9 +107,11 @@ pub fn build(project: &Project) -> AnnotationIndex {
     index
 }
 
-/// 一条 `use` 文本编辑，插在已有导入之后。
-pub fn import_edit(text: &str, file: &php_scan::PhpScan, statement: &str) -> TextEdit {
-    insert_edit(text, file.import_at, &format!("\n{statement}"))
+/// 一条 `use` 文本编辑，插在安全插入点（开放标签/declare/namespace/已有 use 之后）。
+/// 无安全插入点（如文件里没有 PHP 开放标签）时返回 `None`，调用方应拒绝生成该编辑。
+pub fn import_edit(text: &str, file: &php_scan::PhpScan, statement: &str) -> Option<TextEdit> {
+    let at = file.import_at?;
+    Some(insert_edit(text, at, &format!("\n{statement}")))
 }
 
 /// 这个名字还需要补 `use` 吗？写了全名、已导入、或就在当前命名空间下的不算。
@@ -143,10 +145,16 @@ pub fn quickfix_edits(
 ) -> Vec<TextEdit> {
     let plan = php_scan::plan_import(file, fqn);
     let mut edits = Vec::new();
-    if needs_import(file, &annotation.name, fqn)
-        && let Some(statement) = plan.statement {
-            edits.push(import_edit(text, file, &statement));
-        }
+    if needs_import(file, &annotation.name, fqn) {
+        // 需要导入但找不到安全插入点：拒绝整个修复，避免把 use 写到 PHP 块外。
+        let Some(statement) = plan.statement else {
+            return edits;
+        };
+        let Some(edit) = import_edit(text, file, &statement) else {
+            return Vec::new();
+        };
+        edits.push(edit);
+    }
     if !plan.insert_text.eq_ignore_ascii_case(&annotation.name) {
         edits.push(TextEdit {
             range: byte_range(text, annotation.start, annotation.end),
@@ -159,6 +167,66 @@ pub fn quickfix_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 把 TextEdit（UTF-16 列）应用回源码，模拟编辑器接受补全/修复后的文本。
+    fn apply_edits(text: &str, edits: &[TextEdit]) -> String {
+        use openidea_plugin::text::offset;
+        let mut sorted = edits.to_vec();
+        sorted.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+        let mut out = text.to_string();
+        // 从后往前应用，避免位移
+        for e in sorted.iter().rev() {
+            let start = offset(&out, e.range.start).expect("start in range");
+            let end = offset(&out, e.range.end).expect("end in range");
+            out.replace_range(start..end, &e.text);
+        }
+        out
+    }
+
+    #[test]
+    fn first_import_lands_inside_php_block_after_namespace() {
+        let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n";
+        let file = php_scan::scan(text);
+        assert!(file.import_at.is_some(), "应有安全插入点");
+        let tag = php_scan::all_doc_tags(&file, text).remove(0);
+        let edits = quickfix_edits(text, &file, &tag, "Vendor\\Pkg\\Route");
+        assert_eq!(edits.len(), 1, "应生成一条 use 编辑");
+        let out = apply_edits(text, &edits);
+        assert!(out.starts_with("<?php"), "use 不得跑到 PHP 开放标签之前");
+        assert!(out.contains("namespace App;\nuse Vendor\\Pkg\\Route;"), "use 应在 namespace 之后：\n{out}");
+        assert!(!out.contains("<?php\nuse"), "use 不得插在 namespace 之前");
+    }
+
+    #[test]
+    fn first_import_without_namespace_lands_after_open_tag() {
+        let text = "<?php\n/** @Route */\nclass Demo {}\n";
+        let file = php_scan::scan(text);
+        assert!(file.import_at.is_some(), "应有安全插入点");
+        let tag = php_scan::all_doc_tags(&file, text).remove(0);
+        let edits = quickfix_edits(text, &file, &tag, "Vendor\\Pkg\\Route");
+        let out = apply_edits(text, &edits);
+        assert!(out.starts_with("<?php\nuse Vendor\\Pkg\\Route;"), "use 应紧跟开放标签：\n{out}");
+    }
+
+    #[test]
+    fn existing_import_control_appends_after_last_use() {
+        let text = "<?php\nnamespace App;\nuse App\\Log\\Logger;\n/** @Route */\nclass Demo {}\n";
+        let file = php_scan::scan(text);
+        let tag = php_scan::all_doc_tags(&file, text).remove(0);
+        let edits = quickfix_edits(text, &file, &tag, "Vendor\\Pkg\\Route");
+        assert_eq!(edits.len(), 1);
+        let out = apply_edits(text, &edits);
+        assert!(out.contains("use App\\Log\\Logger;\nuse Vendor\\Pkg\\Route;"), "应接在已有 use 之后：\n{out}");
+    }
+
+    #[test]
+    fn no_safe_insertion_point_declines_the_edit() {
+        // 没有 PHP 开放标签：不得生成把文本写到文件外的编辑
+        let text = "class Demo {}\n";
+        let file = php_scan::scan(text);
+        assert_eq!(file.import_at, None);
+        assert!(import_edit(text, &file, "use Vendor\\Pkg\\Route;").is_none());
+    }
 
     #[test]
     fn needs_import_skips_fully_qualified_and_imported() {

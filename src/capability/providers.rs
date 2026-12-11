@@ -166,10 +166,13 @@ impl Providers for ChinesePhpDocument {
             } else {
                 let plan = php_scan::plan_import(&file, &class.fqn);
                 item.insert_text = plan.insert_text;
-                if annotation::needs_import(&file, &typed, &class.fqn)
-                    && let Some(statement) = plan.statement {
-                        item.additional_edits.push(annotation::import_edit(&doc.text, &file, &statement));
+                if annotation::needs_import(&file, &typed, &class.fqn) {
+                    // 无安全插入点时退化为全限定名插入，绝不把 use 写到 PHP 块外。
+                    match plan.statement.and_then(|s| annotation::import_edit(&doc.text, &file, &s)) {
+                        Some(edit) => item.additional_edits.push(edit),
+                        None => item.insert_text = format!("\\{}", class.fqn),
                     }
+                }
             }
             items.push(item);
             if items.len() >= 200 {
