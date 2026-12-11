@@ -155,6 +155,25 @@ cargo build --locked --release --target wasm32-wasip2   # 本地验证 wasm 构�
 - 提交信息：`feat:/fix:/docs:/chore:` + 中文标题 + 正文写清“为什么”；功能与版本分开提交。
 - push / tag / Release / 市场 PR 属于外发动作，先征得用户确认。
 
+#### 发布前检查清单（打 tag 前逐项过，避免反复发布）
+
+反复发布 = 发一个 → 审核/使用发现 bug → 再发一个补丁。**每次补丁都是对用户的二次打扰**，
+所以打 tag 前必须把这张表走完：
+
+1. **全量测试**：`cargo test` + `npm test` 全绿；`cargo clippy --all-targets` 零告警。
+2. **`openidea-plugin check`** 通过（清单/图标/组件）。
+3. **编辑产出类功能必须“真应用编辑断言结果文本”**：补全的 `additional_edits`、quick fix 的
+   `edits`，测试要把编辑套回源码、断言最终文本，而不是只断言编辑列表。只验列表会漏掉
+   “插入点错误导致文本写坏”这类 bug（0.5.0 的 `use` 插到 PHP 块外就是这么漏掉的）。
+4. **边界优先于主路径**：空/首次/无前缀/无上下文的输入要专门测（无已有 `use`、无 namespace、
+   无 `<?php`、空选区……）。审核者最先打的就是这些点。
+5. **产出会写文件的，验“写完还能读”**：settings 改写、导入编辑，写出后用真解析器/真编辑器
+   语义再读一遍，非法即拒（参考 `settings_sync` 的写前校验）。
+6. **CI 自身也要被测**：改 `.github/workflows/` 后跑 `npm test`（含工作流约束用例）；涉及
+   GitHub API 的分支（如 contents PUT）注意**已存在文件必须传 blob sha**，2 次以上发布才会踩到。
+7. **打 tag 前 `git diff` 人肉过一遍**：确认没有混入调试代码、硬编码路径、误提交的密钥/生成物。
+8. **自问一句**：“审核者/用户拿到这个包，最先在哪挑出毛病？”——那个点现在就补测试或补防御。
+
 ### 5.3 发布（GitHub Release，CI 自动签名）
 
 ```sh
@@ -252,6 +271,8 @@ CLI 本机构建（官方只发 Linux 预编译版）：
 | 改写用户 TOML | 必须以**完整值/表**为单位（多行数组整块替换、逐行注释备份可还原）；表头要识别 `["quoted"]` 等价键；**写入前校验**（重复表头、悬挂续行、括号/引号闭合），不合法即放弃写入。非法 settings 层会被 OpenIDEA 整层忽略，殃及无关设置 |
 | 悬浮顺序 | 插件永远在语言服务器之后；要置顶只能隐藏服务器 hover（§2.2） |
 | **登记 PR 冲突** | 自动 `registry-pr` 的 fork 基线可能旧（`merge-upstream` 失败被 `\|\| true` 吞掉）；追加新版本会与上游 main 已合并的条目**同文件尾部冲突**（`mergeable_state=dirty`）。对策：用 git data API 把分支 rebase 到上游 main head（新 blob→base_tree 新树→parent=main head 新 commit→force 更新 ref），内容= main 文件 + 新 `[[versions]]` |
+| **`use` 插入点写坏文件** | 生成 `use`/导入编辑时，插入点不能是 0——无已有导入时会写到 `<?php` 之前。安全点优先级：开放标签 → `declare` → `namespace` → 已有 `use`；**找不到就拒写**。测试要把编辑**套回源码断言结果文本**（见 §5.2 检查清单第 3 条） |
+| **contents PUT 缺 sha** | GitHub API 更新**已存在**文件必须带 blob `sha`，否则 422 `sha wasn't supplied`；首次发布（文件新建）不暴露，**第 2 次发布才踩**。对策：先查分支上现有文件的 sha 再 PUT |
 | **本地市场缓存过期** | IDE 用 `AppData\Roaming\ai.l0ng.openidea\plugins\market-index.json` 做签名校验与下载数展示；缓存旧会导致 `unknown publisher` 拒装、下载数不更新。对策：设置›插件›齿轮›**重新扫描插件**，或直接用最新官方索引替换该文件（旧的备份） |
 | **工作流测试断言过严** | `tests/release-workflow.test.mjs` 用正则锁死 staging 拷贝行；新增清单引用文件（如 icon）会挂 tag 构建。对策：断言「关键文件都在」而非「行完全一致」，新增引用文件时同步放宽断言 |
 | **CodeRabbit 看 diff 不看仓库** | 只审 PR 改动文件，会误报「缺 publisher 注册」（其实早于前序 PR 合并进 main）。对策：回复贴 main 上的文件直链 + 前序 PR 链接澄清，不必改代码 |
@@ -260,10 +281,12 @@ CLI 本机构建（官方只发 Linux 预编译版）：
 
 ## 7. 测试与验证约定
 
+- **编辑产出必“真应用”**：凡返回 `TextEdit`/`additional_edits` 的功能（补全、quick fix、设置改写），
+  测试要把编辑套回源码、断言**最终文本**，不能只断言编辑列表——插入点错误只在结果文本上暴露。
 - **纯逻辑必测**：`support/settings_sync`（18 项：TOML 增删/备份还原/幂等/等价写法/畸形输入拒写）、`parse/php_scan`（9 项：扫描/导入/注解/参数）、`parse/call`（8 项）、`parse/source_docs`（13 项 docblock 结构）、`parse/receiver`（三种解析）、`refentry`（布局与 xi:include）、`release-version`（四源一致性）。
-- **能力层集成测**：`capability/hover`（含 MockHost 的悬浮路径）、`content/card`（卡片渲染）、`content/docs`（表完整性/内容选择/常量/超全局）、`support/annotation`（导入判定）。
+- **能力层集成测**：`capability/hover`（含 MockHost 的悬浮路径）、`content/card`（卡片渲染）、`content/docs`（表完整性/内容选择/常量/超全局）、`support/annotation`（导入判定 + **编辑应用回归**：首次导入/已有 use 对照/无安全点拒写）。
 - **真实数据断言**：`cargo test` 校验双表有序、代表函数含中文且签名置顶、内置名单规模、署名存在。
-- **当前规模**：63 项（`cargo test`）+ 23 项（`npm test`），分层就近放置。
+- **当前规模**：67 项（`cargo test`）+ 23 项（`npm test`），分层就近放置。
 - **IDE 手工清单**（发版前）：内置函数中文卡片（`strlen`/`json_encode`）；未翻译内置显示英文原文；自定义函数卡片含参数描述与返回值；同名方法按接收者消歧；注解补全/跳转/悬停/快速修复/未知警告；reindex 命令；开关切换后重开项目生效；来源链接可点击。
 
 ## 8. AI 协作约定
