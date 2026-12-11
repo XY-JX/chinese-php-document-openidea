@@ -220,7 +220,10 @@ jobs:
           gh api -X POST "repos/XY-JX/openidea-plugins/merge-upstream" -f branch="main" >/dev/null 2>&1 || true
           FORK_SHA=$(gh api "repos/XY-JX/openidea-plugins/branches/main" --jq .commit.sha)
           gh api -X POST "repos/XY-JX/openidea-plugins/git/refs" -f ref="refs/heads/${BR}" -f sha="${FORK_SHA}" >/dev/null
+          # 文件已存在时更新必须带 blob sha，否则 API 422 "sha wasn't supplied"。
+          FILE_SHA=$(gh api "repos/XY-JX/openidea-plugins/contents/plugins/xy-jx.chinese-php-document.toml?ref=${BR}" --jq .sha 2>/dev/null || true)
           gh api -X PUT "repos/XY-JX/openidea-plugins/contents/plugins/xy-jx.chinese-php-document.toml" \
+            ${FILE_SHA:+-f sha="${FILE_SHA}"} \
             -f message="Add version ${VERSION}" -f content="$(base64 -w0 registry.toml)" -f branch="${BR}" >/dev/null
           if ! curl -fsSL "https://raw.githubusercontent.com/l0ng-ai/openidea-plugins/main/publishers/xy-jx.toml" >/dev/null 2>&1; then
             gh api -X PUT "repos/XY-JX/openidea-plugins/contents/publishers/xy-jx.toml" \
