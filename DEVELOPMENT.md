@@ -244,6 +244,11 @@ CI 流程：版本四源校验 → npm 测试 → 数据构建（doc-zh + doc-en
 3. 向登记仓库提 PR（`publishers/` 首次才需要）；其 CI 校验哈希、签名与 `check`，
    合并后约一小时进市场索引，用户在 设置 › 插件 › 插件市场 安装。
 
+**API 操作凭据**（无 `gh`、无 token 环境变量时）：`git credential fill`（stdin 写
+`protocol=https\nhost=github.com\n`）取凭据管理器缓存的 token，再用
+`curl -K <临时配置文件>` 调 REST API——token 只进临时配置文件（用完删），不进
+命令行与输出。适用：改 PR 标题、发/删评论、开关 PR、查 checks。
+
 **收录检查**（三层）：① PR 是否 Merged（`l0ng-ai/openidea-plugins/pulls`）；
 ② `curl -sI https://raw.githubusercontent.com/l0ng-ai/openidea-plugins/main/plugins/xy-jx.chinese-php-document.toml` 200 = 已登记；
 ③ `curl -s https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json | grep -c "xy-jx.chinese-php-document"` 有输出 = 已进市场索引；
@@ -324,7 +329,10 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | **工作流测试断言过严** | `tests/release-workflow.test.mjs` 用正则锁死 staging 拷贝行；新增清单引用文件（如 icon）会挂 tag 构建。对策：断言「关键文件都在」而非「行完全一致」，新增引用文件时同步放宽断言 |
 | **CodeRabbit 看 diff 不看仓库** | 只审 PR 改动文件，会误报「缺 publisher 注册」（其实早于前序 PR 合并进 main）。对策：回复贴 main 上的文件直链 + 前序 PR 链接澄清，不必改代码 |
 | **重构丢测试** | 按目录重组模块时，原 `lib.rs` 内的 `mod tests` 会被整体替换掉。对策：重构前后比对 `cargo test -- --list` 数量，丢失的集成测试就近迁入新模块 |
-| **PowerShell 引号地狱** | 含反引号/中文/多行的文本替换别用 `String.Replace` 一行流；用 node 脚本做手术，避免转义损坏 |
+| **PowerShell 引号地狱** | 含反引号/中文/多行的文本替换别用 `String.Replace` 一行流；**内联 `node -e "…"` 同样必坏**（`\"`、`[]`、正则、模板串都会被 PS 拆散，一次会话踩了 5 次）：一律写 `%TEMP%\*.cjs` 跑完即删。同环境连带坑：`rg -n ""` 空模式参数被 PS 吞掉、路径被当正则（报 unrecognized escape sequence），正则参数用单引号；读 UTF-8 源码用 read/rg 或 `Get-Content -Encoding UTF8`（默认 ANSI 乱码、行数对不上）；`npm` 被执行策略拦（npm.ps1）改用 `npm.cmd` |
+| **批量外发脚本误伤自身** | 自动化批处理（关 PR/评论/推送）的对象必须写**显式 ID 清单**，禁止按标题/名字模糊匹配——本次先给 #661 改名含「0.5.7」再按标题批量关 PR，把 #661 自己误关。对策：ID 写死进脚本，执行前打印将作用的对象人工核对，事后核对终态；误伤补救=重开 + 删误发评论 |
+| **registry 自动 PR 积压** | 每打一个 tag，`registry-pr` 就自动向登记仓库开一条 `release-vX.Y.Z` PR；与手工汇总 PR 叠加会积压（本次 #661+#683–#687+#691 共 7 条开放，维护者翻了 3 条才审完）。对策：收敛 listing 后**立即关闭被取代的 PR**（每条留言写清去向），任何时刻只留一条待审 listing；给维护者的整合回复发在保留的那条上 |
+| **来源链接 Windows 点不开** | 卡片「来源」发的是规范 `file:///D:/…`，但 IDE hover 的 `sourceLink` 把 `URL.pathname` 当路径——盘符 URL 的 pathname 按规范必带前导 `/`，实际打开 `/D:/…`（IDE 自家 agents `fileHref` 有剥斜杠一行、`IpcPath` 契约入参是 `C:/a/b`）。**插件端无绕行**（`sourceLink` 两个分支都产不出合法盘符路径）；已提 [l0ng-ai/openidea#9952](https://github.com/l0ng-ai/openidea/pull/9952)，IDE 合并更新后生效。macOS/Linux 与跳转定义（走 Location）不受影响 |
 | **重新扫描报 `index: expected value at line 8 column 1`** | 与代理无关：`plugins\state.json` 的 `market_url` 被填成 GitHub 发布**页**（`releases/tag/…`）而非索引 JSON，GitHub HTML 前 7 行空白、第 8 行才是 `<!DOCTYPE html>`，serde_json 恰在 8:1 报 expected value。对策：`market_url` 置 `null` 回退官方索引，或填 `…/releases/latest/download/plugins-index.json` 这类**索引资产**地址（自建市场须发布 `plugins-index.json` 资产，发布页不行）。注意：IDE 仅在设置变更时写 state.json，运行中改文件需重启才生效；重启前勿动插件开关/主题，否则旧值写回 |
 | **文档缓存按 (path, 字节数) 键** | 同长度改写（如 `namespace App;`→花括号形态去尾填充）命中陈旧扫描，`use` 插到错误锚点、`php -l` 拒收——审核 P2（0.5.6）。对策：缓存键必须含**文档版本 + 文本指纹**（`app.rs::text_fingerprint`），文本一变必失效；回归测试要**同长度双版本**走 provider 全链并套回编辑断言结果文本（变异验证：退回旧键两条测试即红） |
 
