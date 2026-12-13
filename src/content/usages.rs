@@ -92,12 +92,14 @@ pub fn usages_block(doc_path: &str, name: &str) -> Option<String> {
 }
 
 /// 该行是否是 `name` 的定义（`function foo(` / `def foo(` 之类），而非调用。
+/// 比较一律走字符边界（`str::get`）：按字节切片会切穿多字节字符直接 panic（审核 P2）。
 fn is_definition_line(line: &str, name: &str) -> bool {
     for marker in ["function ", "function&", "def ", "fn ", "func "] {
         let Some(at) = line.find(marker) else { continue };
         let rest = line[at + marker.len()..].trim_start_matches(['&', ' ']);
-        if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
-            let after = &rest[name.len()..];
+        let Some(head) = rest.get(..name.len()) else { continue };
+        if head.eq_ignore_ascii_case(name) {
+            let after = rest.get(name.len()..).unwrap_or_default();
             if !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
                 return true;
             }
@@ -145,6 +147,17 @@ mod tests {
     }
 
     #[test]
+    fn definition_filter_is_utf8_safe() {
+        // 审核 P2 夹具：中文函数名的定义行里带 trim( 调用——不得 panic，
+        // 且不算 trim 的定义（它是含 trim 调用的用法行）。
+        let line = "function 中文名() { return trim($x); }";
+        assert!(!is_definition_line(line, "trim"), "带调用的定义行不算该调用的定义");
+        assert!(is_definition_line(line, "中文名"), "多字节名字的定义行要能识别");
+        // 名字长度落在多字节字符中间：旧实现按字节切片直接 panic
+        assert!(!is_definition_line("function 中文名($x) {}", "tr"));
+    }
+
+    #[test]
     fn usage_block_lists_call_sites_not_definitions() {
         let _mock = MockHost::install();
         _mock.on_search(|_q, _l| {
@@ -174,5 +187,27 @@ mod tests {
         assert!(block.contains("$this->limit->isBanned($id)"), "{block}");
         assert!(block.contains("#L42"), "{block}");
         assert!(!block.contains("LimitService.php"), "定义行不算用法：{block}");
+    }
+
+    #[test]
+    fn usage_block_survives_multibyte_definition_lines() {
+        // 悬停 trim 时命中「function 中文名() { return trim($x); }」——旧行为按
+        // 字节切片 panic 中止整个 hover 请求（审核 P2 的悬停复现）。
+        let _mock = MockHost::install();
+        _mock.on_search(|_q, _l| {
+            Ok(TextSearch {
+                matches: vec![TextMatch {
+                    location: Location {
+                        path: "/project/app/helpers.php".into(),
+                        range: Range::new(Position::new(3, 0), Position::new(3, 30)),
+                    },
+                    line: "function 中文名() { return trim($x); }".into(),
+                }],
+                limit_hit: false,
+            })
+        });
+        let block = usages_block("/project/app/helpers.php", "trim").expect("该行是 trim 的调用样例");
+        assert!(block.contains("trim($x)"), "{block}");
+        assert!(block.contains("helpers.php:4"), "{block}");
     }
 }

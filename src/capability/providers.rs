@@ -185,6 +185,8 @@ impl ChinesePhpDocument {
         crate::support::text::for_each_call_paren(&doc.text, |paren| {
             if let Some((name_end, name)) = callee_name(&doc.text, paren)
                 && let Some((_, replacement)) = crate::content::deprecated::rename_target(name)
+                // 只对全局函数调用给改名：`$query->join()` 这类方法调用不碰（审核 P2）。
+                && crate::parse::receiver::receiver_before(&doc.text, name_end).is_none()
             {
                 let inner = byte_range(&doc.text, name_end, paren);
                 if touches(selection, inner) {
@@ -402,6 +404,9 @@ fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     crate::support::text::for_each_call_paren(&doc.text, |paren| {
         if let Some((name_end, name)) = callee_name(&doc.text, paren)
             && let Some(info) = crate::content::deprecated::deprecated_function(name)
+            // 只对全局函数调用报警：`->`/`::` 同名方法不等于全局函数
+            // （`$collection->each()` 不是已移除的全局 each()，审核 P2）。
+            && crate::parse::receiver::receiver_before(&doc.text, name_end).is_none()
         {
             out.push(
                 Diagnostic::new(
@@ -725,18 +730,30 @@ mod tests {
     fn deprecated_rename_quickfix_rewrites_call_name() {
         let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
-        let text = "<?php\njoin($glue, $parts);\neach($x);\n";
+        let text = "<?php\nmbereg($p, $s);\neach($x);\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
-        // join 有一键改名；each 需要改结构，不提供
+        // mbereg 有一键改名；each 需要改结构，不提供
         assert_eq!(actions.len(), 1, "{:?}", actions.iter().map(|a| &a.title).collect::<Vec<_>>());
-        assert!(actions[0].title.contains("implode"), "{}", actions[0].title);
+        assert!(actions[0].title.contains("mb_ereg"), "{}", actions[0].title);
         let out = apply_edits(text, &actions[0].edits[0].1);
-        assert_eq!(out, "<?php\nimplode($glue, $parts);\neach($x);\n");
+        assert_eq!(out, "<?php\nmb_ereg($p, $s);\neach($x);\n");
 
         // 选区不覆盖调用时不给动作
         let far = byte_range(text, text.len() - 1, text.len());
         assert!(app.code_actions(&doc, far).is_empty(), "选区外不该给 quickfix");
+    }
+
+    #[test]
+    fn deprecated_edits_never_touch_method_calls() {
+        // 审核 P2 夹具：`->`/`::` 方法调用与全局函数同名不等于全局函数
+        //（查询构造器的 ->join()、集合的 ->each()），不给改名、不报弃用。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n$query->join('users');\n$obj->mbereg($p);\n$collection->each($x);\nFoo::mbereg($p);\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        assert!(app.code_actions(&doc, byte_range(text, 0, text.len())).is_empty(), "方法调用不得给改名 quickfix");
+        assert!(app.diagnostics(&doc).is_empty(), "同名方法不得报全局弃用");
     }
 }
 

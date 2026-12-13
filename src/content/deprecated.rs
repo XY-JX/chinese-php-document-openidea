@@ -35,7 +35,6 @@ pub const DEPRECATED: &[DeprecatedEntry] = &[
     ("ereg_replace", "PHP 7.0 起移除", "用 preg_replace()"),
     ("eregi", "PHP 7.0 起移除", "用 preg_match('/i')"),
     ("fgetss", "PHP 7.3 弃用 / 8.0 移除", "用 fgets() 加 strip_tags()"),
-    ("join", "PHP 7.4 起弃用（别名）", "用 implode()（join 是它的别名）"),
     ("mbereg", "PHP 8.0 起移除（别名）", "用 mb_ereg()"),
     ("mberegi", "PHP 8.0 起移除（别名）", "用 mb_eregi()"),
     ("mbereg_search_getpos", "PHP 8.0 起移除", "用 mb_ereg_search_getpos()"),
@@ -75,8 +74,8 @@ pub fn deprecated_function(name: &str) -> Option<DeprecatedInfo> {
 
 /// 安全的 1:1 改名对：`(旧名, 新名)`——调用形态完全不变的别名/改名类弃用，
 /// 可生成「一键改名」quickfix；参数形态有变的（ereg→preg_match 等）不入表。
+/// `join` 是 implode 的受支持别名（手册未标弃用），不入表。
 pub const RENAMES: &[(&str, &str)] = &[
-    ("join", "implode"),
     ("mbereg", "mb_ereg"),
     ("mberegi", "mb_eregi"),
     ("mbregex_encoding", "mb_regex_encoding"),
@@ -113,11 +112,13 @@ mod tests {
 
     #[test]
     fn rename_target_only_for_pure_renames() {
-        assert_eq!(rename_target("JOIN"), Some(("join", "implode")));
-        assert_eq!(rename_target("mbereg"), Some(("mbereg", "mb_ereg")));
+        assert_eq!(rename_target("MBereg"), Some(("mbereg", "mb_ereg")));
         assert!(rename_target("each").is_none(), "foreach 需要改结构，不给一键改名");
         assert!(rename_target("ereg").is_none(), "参数形态有变，不给一键改名");
         assert!(rename_target("strlen").is_none());
+        // join 是 implode 的受支持别名（手册未标弃用）：不弃用、不改名
+        assert!(deprecated_function("join").is_none(), "join 不是弃用函数");
+        assert!(rename_target("join").is_none(), "join 不提供改名");
         // 改名对必须都真实存在于弃用表
         for (old, _) in RENAMES {
             assert!(deprecated_function(old).is_some(), "改名对的旧名应是弃用项：{old}");
