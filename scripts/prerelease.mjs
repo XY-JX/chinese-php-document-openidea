@@ -92,6 +92,18 @@ function run(cmd, opts = {}) {
   else fail('无密钥/生成物入库', [...secrets, ...gen].join('\n'));
 }
 
+// 6b. 自上个 tag 以来的未发布提交（版本号未升则提示）
+{
+  const tags = run('git tag --sort=-v:refname');
+  const latestTag = (tags || '').split('\n').map((s) => s.trim()).find(Boolean);
+  const ahead = latestTag ? (run('git rev-list ' + latestTag + '..HEAD --count') || '').trim() : '';
+  if (ahead && Number(ahead) > 0) {
+    fail('自 ' + latestTag + ' 有 ' + ahead + ' 笔未发布提交', '先升版本号再打 tag，避免与既有 tag 冲突');
+  } else {
+    ok('无未发布提交（自 ' + (latestTag || '首个 tag') + '）');
+  }
+}
+
 // 7. 清单引用文件齐全
 {
   const toml = readFileSync(path.join(root, 'plugin.toml'), 'utf8');
