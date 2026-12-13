@@ -325,6 +325,8 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | **CodeRabbit 看 diff 不看仓库** | 只审 PR 改动文件，会误报「缺 publisher 注册」（其实早于前序 PR 合并进 main）。对策：回复贴 main 上的文件直链 + 前序 PR 链接澄清，不必改代码 |
 | **重构丢测试** | 按目录重组模块时，原 `lib.rs` 内的 `mod tests` 会被整体替换掉。对策：重构前后比对 `cargo test -- --list` 数量，丢失的集成测试就近迁入新模块 |
 | **PowerShell 引号地狱** | 含反引号/中文/多行的文本替换别用 `String.Replace` 一行流；用 node 脚本做手术，避免转义损坏 |
+| **重新扫描报 `index: expected value at line 8 column 1`** | 与代理无关：`plugins\state.json` 的 `market_url` 被填成 GitHub 发布**页**（`releases/tag/…`）而非索引 JSON，GitHub HTML 前 7 行空白、第 8 行才是 `<!DOCTYPE html>`，serde_json 恰在 8:1 报 expected value。对策：`market_url` 置 `null` 回退官方索引，或填 `…/releases/latest/download/plugins-index.json` 这类**索引资产**地址（自建市场须发布 `plugins-index.json` 资产，发布页不行）。注意：IDE 仅在设置变更时写 state.json，运行中改文件需重启才生效；重启前勿动插件开关/主题，否则旧值写回 |
+| **文档缓存按 (path, 字节数) 键** | 同长度改写（如 `namespace App;`→花括号形态去尾填充）命中陈旧扫描，`use` 插到错误锚点、`php -l` 拒收——审核 P2（0.5.6）。对策：缓存键必须含**文档版本 + 文本指纹**（`app.rs::text_fingerprint`），文本一变必失效；回归测试要**同长度双版本**走 provider 全链并套回编辑断言结果文本（变异验证：退回旧键两条测试即红） |
 
 ## 7. 测试与验证约定
 
