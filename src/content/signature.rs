@@ -188,7 +188,7 @@ pub fn arg_start_offsets(text: &str, open_paren: usize) -> Vec<usize> {
 
 /// 光标处于调用的第几个参数（0 起）；不在任何调用里返回 None。
 /// 返回 (调用名起止, 参数下标)。
-pub fn active_call_arg(text: &str, cursor: usize) -> Option<(usize, usize, usize)> {
+pub fn active_call_arg(text: &str, cursor: usize) -> Option<(usize, usize, usize, Option<String>)> {
     let b = text.as_bytes();
     // 向前找未闭合的 `(`
     let mut depth = 0i32;
@@ -208,7 +208,8 @@ pub fn active_call_arg(text: &str, cursor: usize) -> Option<(usize, usize, usize
                     let name_start = name_end;
                     let offsets = arg_start_offsets(text, i);
                     let idx = offsets.iter().filter(|&&o| o <= cursor).count().saturating_sub(1);
-                    return Some((name_start, i, idx));
+                    let named = offsets.get(idx).and_then(|&o| named_arg_name(text, o));
+                    return Some((name_start, i, idx, named));
                 }
                 depth -= 1;
             }
@@ -221,6 +222,32 @@ pub fn active_call_arg(text: &str, cursor: usize) -> Option<(usize, usize, usize
             }
             _ => {}
         }
+    }
+    None
+}
+
+/// 命名参数：若 arg_start 处是 name: value 形态，返回参数名。
+///
+/// 用于把签名帮助的 active_parameter 对准被命名的形参（PHP 8+）。
+pub fn named_arg_name(text: &str, arg_start: usize) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = arg_start;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let name_start = i;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    if i == name_start { return None; }
+    let name = &text[name_start..i];
+    let mut j = i;
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    // 必须紧跟冒号，且后面不是冒号（排除双冒号）才算命名参数
+    if j < b.len() && b[j] == b':' && (j + 1 >= b.len() || b[j + 1] != b':') {
+        return Some(name.to_string());
     }
     None
 }
@@ -268,7 +295,7 @@ mod tests {
     #[test]
     fn active_arg_index_counts_commas() {
         let text = "strpos($a, $b, $c)";
-        let (ns, _paren, idx) = active_call_arg(text, text.find("$b").unwrap() + 1).unwrap();
+        let (ns, _paren, idx, _named) = active_call_arg(text, text.find("$b").unwrap() + 1).unwrap();
         assert_eq!(&text[ns..ns + 6], "strpos");
         assert_eq!(idx, 1);
     }
@@ -306,7 +333,7 @@ mod tests {
         // 在 bar(1, 2) 内部的光标应定位到 bar 的参数
         let text = "foo(bar(1, 22), 3)";
         let cursor = text.find("22").unwrap();
-        let (ns, _paren, idx) = active_call_arg(text, cursor).unwrap();
+        let (ns, _paren, idx, _named) = active_call_arg(text, cursor).unwrap();
         assert_eq!(&text[ns..ns + 3], "bar");
         assert_eq!(idx, 1);
     }
@@ -320,11 +347,30 @@ mod tests {
     }
 
     #[test]
+    fn edge_named_arg_resolves_param_by_name() {
+        // PHP 8 命名参数
+        let text = "greet(times: 2, name: $x)";
+        let cursor = text.find("$x").unwrap();
+        let (_ns, _paren, _idx, named) = active_call_arg(text, cursor).unwrap();
+        assert_eq!(named.as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn edge_double_colon_is_not_named_arg() {
+        assert!(named_arg_name("Foo::bar(1)", 0).is_none());
+    }
+
+    #[test]
+    fn edge_positional_arg_has_no_name() {
+        assert!(named_arg_name("greet($x)", 6).is_none());
+    }
+
+    #[test]
     fn edge_static_call_active_arg() {
         // static::method($x, $y) 与 Class::method 的参数定位
         let text = "Foo::bar($x, $y)";
         let cursor = text.find("$y").unwrap();
-        let (ns, _paren, idx) = active_call_arg(text, cursor).unwrap();
+        let (ns, _paren, idx, _named) = active_call_arg(text, cursor).unwrap();
         assert_eq!(&text[ns..ns + 3], "bar");
         assert_eq!(idx, 1);
     }

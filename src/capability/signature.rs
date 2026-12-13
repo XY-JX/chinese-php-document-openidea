@@ -23,14 +23,12 @@ fn build_help(info: &SignatureInfo) -> SignatureHelp {
     let mut params = Vec::new();
     for (i, p) in info.params.iter().enumerate() {
         if i > 0 { label.push_str(", "); }
-        let start = label.len() as u32;
         let text = if p.type_hint.is_empty() {
             format!("${}", p.name)
         } else {
             format!("{} ${}", p.type_hint, p.name)
         };
         label.push_str(&text);
-        let end = label.len() as u32;
         let doc = if let Some(d) = &p.default {
             format!("默认值：{d}")
         } else if p.optional {
@@ -38,8 +36,9 @@ fn build_help(info: &SignatureInfo) -> SignatureHelp {
         } else {
             String::new()
         };
+        let text_label = format!("{} ${}", p.type_hint, p.name);
         params.push(Parameter {
-            label: ParameterLabel::Offsets((start, end)),
+            label: ParameterLabel::Text(text_label.trim().to_string()),
             documentation: if doc.is_empty() { None } else { Some(doc) },
         });
     }
@@ -60,10 +59,23 @@ fn build_help(info: &SignatureInfo) -> SignatureHelp {
 }
 
 /// 在光标处算出当前激活的参数下标，写入 SignatureHelp。
-pub fn with_active_param(mut help: SignatureHelp, arg_index: u32) -> SignatureHelp {
+///
+/// 传入 named 时优先按命名参数匹配形参名（PHP 8+ foo(name: $x)），匹配不到再按位置。
+pub fn with_active_param(mut help: SignatureHelp, arg_index: u32, named: Option<&str>) -> SignatureHelp {
     if let Some(sig) = help.signatures.first_mut() {
         let n = sig.parameters.len() as u32;
-        help.active_parameter = if n == 0 { 0 } else { arg_index.min(n - 1) };
+        let by_name = named.and_then(|want| {
+            sig.parameters.iter().position(|p| match &p.label {
+                ParameterLabel::Text(s) => s.contains(&format!("${want}")),
+                ParameterLabel::Offsets(_) => false,
+            })
+        });
+        help.active_parameter = match by_name {
+            Some(i) => i as u32,
+            None => {
+                if n == 0 { 0 } else { arg_index.min(n - 1) }
+            }
+        };
     }
     help
 }
@@ -71,20 +83,20 @@ pub fn with_active_param(mut help: SignatureHelp, arg_index: u32) -> SignatureHe
 /// 签名帮助入口：内置函数 → 项目自定义函数。
 pub fn builtin_signature_help(doc: &Document, at: Position) -> Option<SignatureHelp> {
     let cursor = text::offset(&doc.text, at)?;
-    let (name_start, _paren, arg_idx) = signature::active_call_arg(&doc.text, cursor)?;
+    let (name_start, _paren, arg_idx, named) = signature::active_call_arg(&doc.text, cursor)?;
     let name = &doc.text[name_start..doc.text[name_start..].find('(').map(|r| name_start + r)?];
     let name = name.trim();
     // 1. 内置函数文档表
     if let Some(markdown) = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name))
         && let Some(help) = signature_help_for(markdown) {
-            return Some(with_active_param(help, arg_idx as u32));
+            return Some(with_active_param(help, arg_idx as u32, named.as_deref()));
         }
     // 2. 项目自定义函数（当前文档或符号索引）
     if let Some(def) = source_docs::extract_definition_for(&doc.text, name, "php")
         .or_else(|| crate::content::source::find_definition(&doc.path, name, None, "php"))
         && let Some(info) = signature::parse_signature_line(&def.signature)
         && let Some(help) = signature_help_for_info(&info) {
-            return Some(with_active_param(help, arg_idx as u32));
+            return Some(with_active_param(help, arg_idx as u32, named.as_deref()));
         }
     None
 }

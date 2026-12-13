@@ -41,6 +41,14 @@ pub fn deprecated_function(name: &str) -> Option<DeprecatedInfo> {
         "strptime" => ("PHP 8.1 起弃用", "用 DateTime::createFromFormat()"),
         "quotemeta" => ("PHP 8.4 起弃用", "用 preg_quote()"),
         "get_class" => ("PHP 8.3 起弃用（无参调用）", "用 $obj::class 或 get_class($obj) 显式传参"),
+        // 更多 8.x 弃用/移除
+        "libxml_disable_entity_loader" => ("PHP 8.0 起弃用", "实体加载默认开启，移除该调用即可"),
+        "xmlrpc_encode" => ("PHP 8.0 起移除", "用 json_encode() 或专用 XML-RPC 库"),
+        "xmlrpc_decode" => ("PHP 8.0 起移除", "用 json_decode() 或专用 XML-RPC 库"),
+        "mbereg" => ("PHP 8.0 起移除（别名）", "用 mb_ereg()"),
+        "mberegi" => ("PHP 8.0 起移除（别名）", "用 mb_eregi()"),
+        "fgetss" => ("PHP 7.3 弃用 / 8.0 移除", "用 fgets() 加 strip_tags()"),
+        "convert_uudecode" => ("PHP 8.4 起弃用", "用 base64_decode() 或第三方 uuencode 库"),
         _ => return None,
     };
     Some(DeprecatedInfo { since: entry.0, replacement: entry.1 })
