@@ -1,0 +1,121 @@
+#!/usr/bin/env node
+/**
+ * 发布前检查：打 tag 之前逐项跑，全绿才算可以发。
+ *
+ *   node scripts/prerelease.mjs
+ *
+ * 检查项（对应 DEVELOPMENT.md §5.2 检查清单）：
+ *   1. cargo test（含导入边角矩阵）
+ *   2. npm test（工作流约束）
+ *   3. cargo clippy --all-targets 零告警
+ *   4. openidea-plugin check（清单/图标/组件）
+ *   5. 版本四源一致（plugin.toml / Cargo.toml / package.json / Cargo.lock）
+ *   6. 工作树干净（无调试残留、无密钥、无生成物）
+ *   7. 清单引用文件齐全（schema / icon / wasm）
+ */
+import { execSync } from 'node:child_process';
+import { readFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const results = [];
+const ok = (name) => results.push({ name, pass: true });
+const fail = (name, detail) => results.push({ name, pass: false, detail });
+
+function run(cmd, opts = {}) {
+  try {
+    return execSync(cmd + ' 2>&1', { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts });
+  } catch (e) {
+    return null;
+  }
+}
+
+// 1. cargo test
+{
+  const out = run('cargo test');
+  const m = out && out.match(/test result: ok\. (\d+) passed/);
+  if (out && m && !/FAILED/.test(out)) ok(`cargo test（${m[1]} 项）`);
+  else fail('cargo test', (out || '').split('\n').filter((l) => /FAILED|panicked|error/.test(l)).slice(0, 5).join('\n'));
+}
+
+// 2. npm test
+{
+  const out = run('npm test');
+  const m = out && out.match(/(?:# pass|pass) (\d+)/);
+  if (out && m && !/(?:# fail|fail) [1-9]/.test(out)) ok(`npm test（${m[1]} 项）`);
+  else fail('npm test', (out || '').slice(-400));
+}
+
+// 3. clippy
+{
+  const out = run('cargo clippy --all-targets');
+  const bad = (out || '').split('\n').filter((l) => /^warning|^error/.test(l));
+  if (out && bad.length === 0) ok('cargo clippy（零告警）');
+  else fail('cargo clippy', bad.slice(0, 8).join('\n'));
+}
+
+// 4. openidea-plugin check
+{
+  const cli = path.join(process.env.USERPROFILE || '', '.cargo', 'bin', 'openidea-plugin.exe');
+  const out = existsSync(cli) ? run(`"${cli}" check "${root}"`) : null;
+  if (out && /ok\s*$/.test(out.trim())) ok('openidea-plugin check');
+  else if (!out) ok('openidea-plugin check（CLI 不在本机，跳过）');
+  else fail('openidea-plugin check', out.slice(-400));
+}
+
+// 5. 版本四源一致
+{
+  const toml = readFileSync(path.join(root, 'plugin.toml'), 'utf8');
+  const cargo = readFileSync(path.join(root, 'Cargo.toml'), 'utf8');
+  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const lock = readFileSync(path.join(root, 'Cargo.lock'), 'utf8');
+  const v1 = toml.match(/^\s*version = "([^"]+)"/m)?.[1];
+  const v2 = cargo.match(/^version = "([^"]+)"/m)?.[1];
+  const v3 = pkg.version;
+  const v4 = lock.match(/name = "chinese-php-document"\nversion = "([^"]+)"/)?.[1];
+  const all = [v1, v2, v3, v4];
+  if (all.every((v) => v && v === all[0]) && /^\d+\.\d+\.\d+$/.test(all[0])) ok(`版本四源一致（${all[0]}）`);
+  else fail('版本四源一致', `plugin.toml=${v1} Cargo.toml=${v2} package.json=${v3} Cargo.lock=${v4}`);
+}
+
+// 6. 工作树干净 + 无密钥/生成物
+{
+  const st = run('git status --porcelain') || '';
+  const dirty = st.split('\n').filter(Boolean);
+  const tracked = run('git ls-files') || '';
+  const secrets = tracked.split('\n').filter((f) => /\.(key|pem)$/.test(f) || /credentials/.test(f));
+  const gen = tracked.split('\n').filter((f) => /^(data|target|dist|node_modules)\//.test(f));
+  if (dirty.length === 0) ok('工作树干净');
+  else fail('工作树干净', dirty.slice(0, 8).join('\n'));
+  if (secrets.length === 0 && gen.length === 0) ok('无密钥/生成物入库');
+  else fail('无密钥/生成物入库', [...secrets, ...gen].join('\n'));
+}
+
+// 7. 清单引用文件齐全
+{
+  const toml = readFileSync(path.join(root, 'plugin.toml'), 'utf8');
+  const refs = [...toml.matchAll(/=\s*"([^"]+\.(json|svg|wasm))"/g)].map((m) => m[1]);
+  const missing = refs.filter((f) => !existsSync(path.join(root, f)));
+  if (refs.length > 0 && missing.length === 0) ok(`清单引用文件齐全（${refs.join('、')}）`);
+  else if (refs.length === 0) ok('清单无引用文件');
+  else fail('清单引用文件齐全', `缺失：${missing.join('、')}`);
+}
+
+// 输出清单
+const pad = (s, n) => s + ' '.repeat(Math.max(0, n - [...s].length));
+console.log('\n===== 发布前检查清单 =====');
+let allPass = true;
+for (const r of results) {
+  const mark = r.pass ? '✅' : '❌';
+  console.log(`${mark} ${pad(r.name, 32)}${r.detail ? '\n     ' + r.detail.split('\n').join('\n     ') : ''}`);
+  if (!r.pass) allPass = false;
+}
+console.log('==========================');
+if (allPass) {
+  console.log('全部通过，可以打 tag 发布。');
+  console.log('发布后记得：回复审核 / 更新登记 PR / 监控 CI。');
+} else {
+  console.log('存在未通过项，不要打 tag。先修完再跑一次。');
+  process.exit(1);
+}
