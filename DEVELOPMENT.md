@@ -123,7 +123,7 @@ function name(params): Type {}
 - 变化时写项目 `.openidea/settings.toml`：给 5 个 PHP 语言服务器（intelephense/phpantom/phpactor/phoxite/devsense-php-ls，不含 laravel-lsp）的 `features` 去掉 `hover`；行内带 `# local.chinese-php-document:hide-lsp-hover` 标记。
 - 关闭时**只撤自己的行**：有备份注释则还原用户原配置；本插件新建的整节（节头也带标记）一并移除。写前比对、无变化不落盘。
 
-### 4.5 注解支持（自研，5 provider + reindex）
+### 4.5 注解支持（自研，补全/跳转/悬停/快速修复/诊断 + reindex）
 
 - **扫描器** `parse/php_scan.rs`：单遍词法状态机，跳过字符串/heredoc/注释，抓命名空间、`use`（含分组/别名）、类声明、docblock 里的 `@Name` 引用。非完整 PHP 解析器，只覆盖插件所需最小面。
 - **索引** `support/annotation.rs`：项目里「docblock 带 `@Annotation`，或类上标 `#[Attribute]`」的类。窄 glob（`**/Annotation/*.php` 等 4 个）+ 文件上限 3000；按项目根缓存 60s；新鲜且同项目时跳过宿主调用。
@@ -138,6 +138,15 @@ function name(params): Type {}
 - **命令** `reindex`：重建索引并清缓存（设置于 `app.rs::run_command`）。
 - **性能**：每个 provider 恰好 1 次 `scan()`，跨层传 `&PhpScan` 复用，不重复全文扫描。
 - 标准 PHPDoc 标签（`@param`/`@return`/`@see`/`@phpstan-*` 等）不视为注解引用。
+
+### 4.6 补全 / 签名帮助 / 行内提示 / 弃用诊断
+
+- **内置函数补全**（`capability/providers.rs`）：代码区按标识符前缀匹配 `BUILTIN_NAMES`，给出中文一句话摘要（`first_line_summary` 从文档 Markdown 取首个非围栏正文行）。docblock 里的 `@` 仍走注解补全，二者在 `completion` 里分流。
+- **中文签名帮助**（`capability/signature.rs` + `content/signature.rs`）：`LanguageFeatures::signature_help` 从调用点定位函数名，解析文档围栏签名（`content/signature.rs::parse_signature`）拆出参数名/类型/默认值，生成 `SignatureHelp`。**注意**：文档围栏首行是 `<?php`（触发高亮），签名在其后——解析要跳过 `<?` 开头的行。
+- **行内参数名提示**（`capability/inlay.rs`）：`InlayHints::inlay_hints` 在区间内找 `name(` 调用，按 `arg_start_offsets` 切参数（跳过前导空白、跳过嵌套调用），给每个实参前插 `参数名:` 提示。
+- **弃用函数诊断**（`content/deprecated.rs` + `capability/providers.rs`）：扫描 `标识符(` 形态的调用点查弃用表（27 项：`each`/`mysql_query`/`create_function`…），报 `deprecated-function` 警告 + 中文替代建议。与注解诊断独立，**总在跑**。
+- **PHPDoc 片段**（`snippets/php.json`）：纯数据贡献点，8 个中文占位模板；CI staging 必须拷 `snippets/`（清单引用即入包）。
+- **翻译覆盖率状态栏**（`app.rs::set_coverage_status`）：`activate` 时按 `translated_count()/BUILTIN_NAMES.len()` 算百分比，`host::set_status_item` 显示「中译 xx%」。
 
 ## 5. 开发与发布流程（速查）
 
