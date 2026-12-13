@@ -157,22 +157,31 @@ cargo build --locked --release --target wasm32-wasip2   # 本地验证 wasm 构�
 
 #### 发布前检查清单（打 tag 前逐项过，避免反复发布）
 
-反复发布 = 发一个 → 审核/使用发现 bug → 再发一个补丁。**每次补丁都是对用户的二次打扰**，
-所以打 tag 前必须把这张表走完：
+反复发布 = 发一个 → 审核/使用发现 bug → 再发一个补丁。**每次补丁都是对用户的二次打扰**。
+**一键跑全量检查**：
+
+```sh
+node scripts/prerelease.mjs    # 全绿才放行打 tag；有 ❌ 就先修
+```
+
+脚本覆盖下列各项（对应手动检查）：
 
 1. **全量测试**：`cargo test` + `npm test` 全绿；`cargo clippy --all-targets` 零告警。
 2. **`openidea-plugin check`** 通过（清单/图标/组件）。
-3. **编辑产出类功能必须“真应用编辑断言结果文本”**：补全的 `additional_edits`、quick fix 的
+3. **版本四源一致**（`plugin.toml`/`Cargo.toml`/`package.json`/`Cargo.lock` 根包）。
+4. **工作树干净**、无密钥/生成物入库。
+5. **清单引用文件齐全**（schema/icon/wasm 都存在）。
+6. **编辑产出类功能必须“真应用编辑断言结果文本”**：补全的 `additional_edits`、quick fix 的
    `edits`，测试要把编辑套回源码、断言最终文本，而不是只断言编辑列表。只验列表会漏掉
    “插入点错误导致文本写坏”这类 bug（0.5.0 的 `use` 插到 PHP 块外就是这么漏掉的）。
-4. **边界优先于主路径**：空/首次/无前缀/无上下文的输入要专门测（无已有 `use`、无 namespace、
-   无 `<?php`、空选区……）。审核者最先打的就是这些点。
-5. **产出会写文件的，验“写完还能读”**：settings 改写、导入编辑，写出后用真解析器/真编辑器
+7. **边界优先于主路径**：空/首次/无前缀/无上下文的输入要专门测（无已有 `use`、无 namespace、
+   无 `<?php`、trait use、闭包 use、多名字 use、use function/const、前导反斜杠……）。
+   审核者最先打的就是这些点。导入边角矩阵见 `parse/php_scan` 与 `support/annotation` 的 edge 测试。
+8. **产出会写文件的，验“写完还能读”**：settings 改写、导入编辑，写出后用真解析器/真编辑器
    语义再读一遍，非法即拒（参考 `settings_sync` 的写前校验）。
-6. **CI 自身也要被测**：改 `.github/workflows/` 后跑 `npm test`（含工作流约束用例）；涉及
+9. **CI 自身也要被测**：改 `.github/workflows/` 后跑 `npm test`（含工作流约束用例）；涉及
    GitHub API 的分支（如 contents PUT）注意**已存在文件必须传 blob sha**，2 次以上发布才会踩到。
-7. **打 tag 前 `git diff` 人肉过一遍**：确认没有混入调试代码、硬编码路径、误提交的密钥/生成物。
-8. **自问一句**：“审核者/用户拿到这个包，最先在哪挑出毛病？”——那个点现在就补测试或补防御。
+10. **自问一句**：“审核者/用户拿到这个包，最先在哪挑出毛病？”——那个点现在就补测试或补防御。
 
 ### 5.3 发布（GitHub Release，CI 自动签名）
 
@@ -251,6 +260,29 @@ openidea-plugin check <id>-<version>.oiplugin
 CLI 本机构建（官方只发 Linux 预编译版）：
 `cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.55 ide-host --bin openidea-plugin`；
 需要较新 stable（≥1.96），过旧先 `rustup update stable`。
+
+### 5.7 端到端发布流程（一张图走完）
+
+```
+改代码 → node scripts/prerelease.mjs（全绿才继续）
+   ↓
+git commit（功能与版本分开）
+   ↓
+四源升版 + cargo generate-lockfile + release-version.mjs 校验
+   ↓
+git tag -a vX.Y.Z && git push origin main vX.Y.Z
+   ↓
+CI：测试 → 数据构建 → WASM → check/pack/check → GitHub Release
+   ↓
+registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
+   ↓
+回复审核意见（逐条对应）→ 等 maintainer 合并
+   ↓
+合并后验证三层收录（PR Merged → registry main 有条目 → 索引收录）
+```
+
+**失败回路**：审核挑出 bug → 修 + `prerelease.mjs` 全绿 → 新 patch 版本 → 折进同一登记 PR。
+不要开多个 supersede PR。
 
 ## 6. 踩坑录（Gotchas）
 
