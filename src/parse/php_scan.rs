@@ -53,6 +53,15 @@ pub struct DocArg {
     pub end: usize,
 }
 
+/// 扫描过程中的作用域：只有命名空间级的 `use` 才是导入声明。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Namespace,
+    Class,
+    Function,
+    Other,
+}
+
 /// 扫描结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhpScan {
@@ -77,6 +86,11 @@ pub fn scan(text: &str) -> PhpScan {
     let mut i = 0usize;
     let mut doc_start = 0usize;
     let mut pending_doc = String::new();
+    // 作用域跟踪：use 只有在命名空间级才是导入；类体的 trait use、闭包 use 都不是。
+    let mut scope: Vec<Scope> = Vec::new();
+    let mut pending_scope: Option<Scope> = None;
+    // function(...) 之后、{ 之前出现的 use 是闭包捕获，不是导入。
+    let mut closure_sig = false;
 
     while i < b.len() {
         // 跳过空白
@@ -125,6 +139,19 @@ pub fn scan(text: &str) -> PhpScan {
             continue;
         }
 
+        // 花括号：作用域入栈/出栈；{ 消耗 pending 作用域
+        if b[i] == b'{' {
+            scope.push(pending_scope.take().unwrap_or(Scope::Other));
+            closure_sig = false;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            scope.pop();
+            i += 1;
+            continue;
+        }
+
         // 关键词识别
         let word_start = i;
         while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
@@ -149,6 +176,11 @@ pub fn scan(text: &str) -> PhpScan {
             // namespace 声明结尾（; 或 {）之后是 use 的插入点。
             i = skip_ws(b, i);
             if i < b.len() && (b[i] == b';' || b[i] == b'{') {
+                if b[i] == b'{' {
+                    // namespace X { }：作用域在 { 处入栈
+                    pending_scope = Some(Scope::Namespace);
+                    continue;
+                }
                 i += 1;
             }
             out.import_at = Some(i);
@@ -162,9 +194,15 @@ pub fn scan(text: &str) -> PhpScan {
             continue;
         }
 
-        // use A\B [as C]; 或 use A\{B, C};
+        // use 只有在命名空间级（栈空或栈顶为 namespace）才是导入声明；
+        // 类体里的 trait use、闭包签名里的 use 都不进导入表、不动插入点。
         if word == "use" {
-            i = parse_use(text, b, i, &mut out);
+            let at_namespace_level = scope.last().is_none_or(|s| matches!(s, Scope::Namespace));
+            if at_namespace_level && !closure_sig {
+                i = parse_use(text, b, i, &mut out);
+            } else {
+                i = skip_non_import_use(b, i);
+            }
             continue;
         }
 
@@ -201,11 +239,22 @@ pub fn scan(text: &str) -> PhpScan {
                     doc: summary(&pending_doc),
                     is_annotation,
                 });
+                pending_scope = Some(Scope::Class);
                 if extends.is_some() {
                     out.extends = extends;
                 }
             }
             pending_doc.clear();
+            continue;
+        }
+
+        // function 名(...) {...} 或闭包 function (...) use (...) {...}
+        if word == "function" {
+            pending_scope = Some(Scope::Function);
+            let after = skip_ws(b, i);
+            if after < b.len() && b[after] == b'(' {
+                closure_sig = true;
+            }
             continue;
         }
 
@@ -296,6 +345,48 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
     }
     i = skip_to_semicolon(b, i);
     out.import_at = Some(i);
+    i
+}
+
+/// 跳过非导入的 use 语句：trait 组合（可带 { ... }）或闭包捕获 use (...)。
+fn skip_non_import_use(b: &[u8], mut i: usize) -> usize {
+    i = skip_ws(b, i);
+    // 闭包捕获 use ($a, $b)：跳过括号组后停，后续 { 由主循环处理。
+    if i < b.len() && b[i] == b'(' {
+        let mut depth = 0usize;
+        while i < b.len() {
+            if b[i] == b'(' { depth += 1; }
+            if b[i] == b')' {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 { return i; }
+                continue;
+            }
+            i += 1;
+        }
+        return i;
+    }
+    // trait 组合 use T { ... } 或 use T;：跳到语句结束。
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 { return i; }
+            }
+            b';' if depth == 0 => return i + 1,
+            b'\'' | b'"' => {
+                i = skip_string(b, i);
+                continue;
+            }
+            _ => i += 1,
+        }
+    }
     i
 }
 

@@ -209,6 +209,41 @@ mod tests {
     }
 
     #[test]
+    fn trait_use_in_class_is_not_an_import_anchor() {
+        // 审核用例：类体里的 use SomeTrait 是 trait 组合，不是导入锚点
+        let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {\n    use SomeTrait;\n}\n";
+        let file = php_scan::scan(text);
+        // trait use 不得进入导入表
+        assert!(
+            !file.imports.iter().any(|im| im.fqn.contains("SomeTrait")),
+            "trait use 不应进导入表"
+        );
+        let tag = php_scan::all_doc_tags(&file, text).remove(0);
+        let edits = quickfix_edits(text, &file, &tag, "Vendor\\Pkg\\Route");
+        assert_eq!(edits.len(), 1, "应生成一条 use 编辑");
+        let out = apply_edits(text, &edits);
+        // use 必须在 namespace 之后、class 之前，绝不能落进类体
+        assert!(out.contains("namespace App;\nuse Vendor\\Pkg\\Route;"), "use 应在 namespace 之后：\n{out}");
+        assert!(!out.contains("use SomeTrait;\nuse Vendor"), "use 不得插到 trait use 之后（类体内）：\n{out}");
+        assert!(out.contains("class Demo {\n    use SomeTrait;\n}"), "类体应保持原样：\n{out}");
+    }
+
+    #[test]
+    fn closure_use_is_not_an_import_anchor() {
+        let text = "<?php\nnamespace App;\n$f = function () use ($x) { };\n/** @Route */\nclass Demo {}\n";
+        let file = php_scan::scan(text);
+        assert!(
+            !file.imports.iter().any(|im| im.fqn.contains('x') && im.alias == "x"),
+            "闭包捕获不应进导入表"
+        );
+        let tag = php_scan::all_doc_tags(&file, text).remove(0);
+        let edits = quickfix_edits(text, &file, &tag, "Vendor\\Pkg\\Route");
+        let out = apply_edits(text, &edits);
+        assert!(out.contains("namespace App;\nuse Vendor\\Pkg\\Route;"), "use 应在 namespace 之后：\n{out}");
+        assert!(!out.contains("use ($x) { };\nuse Vendor"), "use 不得插到闭包之后：\n{out}");
+    }
+
+    #[test]
     fn existing_import_control_appends_after_last_use() {
         let text = "<?php\nnamespace App;\nuse App\\Log\\Logger;\n/** @Route */\nclass Demo {}\n";
         let file = php_scan::scan(text);
