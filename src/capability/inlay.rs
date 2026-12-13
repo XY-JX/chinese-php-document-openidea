@@ -69,11 +69,19 @@ fn hints_for_call(doc: &Document, name: &str, open_paren: usize) -> Option<Vec<I
         hints.push(
             InlayHint::new(pos, format!("{}:", param.name))
                 .kind(InlayKind::Parameter)
-                .tooltip(format!(
-                    "{} {}",
-                    if param.type_hint.is_empty() { "(无类型)".to_string() } else { param.type_hint.clone() },
-                    param.name
-                ))
+                .tooltip({
+                    let mut tip = if param.type_hint.is_empty() {
+                        format!("`{}`", param.name)
+                    } else {
+                        format!("`{} ${}`", param.type_hint, param.name)
+                    };
+                    if let Some(d) = &param.default {
+                        tip.push_str(&format!(" = {d}"));
+                    } else if param.optional {
+                        tip.push_str("（可选）");
+                    }
+                    tip
+                })
                 .padding_right(),
         );
     }

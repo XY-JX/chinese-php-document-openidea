@@ -49,6 +49,17 @@ pub fn deprecated_function(name: &str) -> Option<DeprecatedInfo> {
         "mberegi" => ("PHP 8.0 起移除（别名）", "用 mb_eregi()"),
         "fgetss" => ("PHP 7.3 弃用 / 8.0 移除", "用 fgets() 加 strip_tags()"),
         "convert_uudecode" => ("PHP 8.4 起弃用", "用 base64_decode() 或第三方 uuencode 库"),
+        "mbereg_search_getpos" => ("PHP 8.0 起移除", "用 mb_ereg_search_getpos()"),
+        "mbregex_encoding" => ("PHP 8.0 起移除（别名）", "用 mb_regex_encoding()"),
+        "mysqli_execute" => ("PHP 8.1 起弃用（别名）", "用 mysqli_stmt_execute()"),
+        "oci_free_cursor" => ("PHP 8.0 起移除", "游标由 OCI8 自动释放，直接移除调用"),
+        "odbc_do" => ("PHP 8.0 起移除（别名）", "用 odbc_exec()"),
+        "pg_clientencoding" => ("PHP 8.0 起移除（别名）", "用 pg_client_encoding()"),
+        "pg_last_oid" => ("PHP 8.0 起移除", "用 pg_last_oid() 的替代：PDO lastInsertId() 或 RETURNING"),
+        "snmpwalkoid" => ("PHP 8.0 起移除", "用 snmprealwalk()"),
+        "socket_get_option" => ("PHP 8.0 起弃用（别名）", "用 socket_get_option() 的新写法或 stream_context_get_option()"),
+        "sodium_crypto_box_seal_open" => ("PHP 8.2 起弃用（别名）", "用 sodium_crypto_box_seal_open() 的正式名"),
+        "xslt_set_encoding" => ("PHP 8.0 起移除", "用 XSLTProcessor::setParameter() 或输出编码声明"),
         _ => return None,
     };
     Some(DeprecatedInfo { since: entry.0, replacement: entry.1 })

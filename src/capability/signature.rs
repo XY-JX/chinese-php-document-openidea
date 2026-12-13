@@ -47,10 +47,28 @@ fn build_help(info: &SignatureInfo) -> SignatureHelp {
         label.push_str(": ");
         label.push_str(&info.return_type);
     }
+    // 签名帮助说明：返回类型 + 中文一句话摘要（若有）
+    let mut doc_line = String::new();
+    if !info.return_type.is_empty() {
+        doc_line.push_str(&format!("返回 `{}`", info.return_type));
+    }
+    if let Some(summary) = crate::content::docs::document_for(&info.name).and_then(|md| {
+        md.lines()
+            .find(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("```") && !t.starts_with("<?") && t != "---"
+            })
+            .map(|l| l.trim().trim_start_matches('*').trim().to_string())
+    }) {
+        if !doc_line.is_empty() {
+            doc_line.push('。');
+        }
+        doc_line.push_str(&summary);
+    }
     SignatureHelp {
         signatures: vec![Signature {
             label,
-            documentation: Some(format!("PHP 内置函数 `{}`", info.name)),
+            documentation: if doc_line.is_empty() { None } else { Some(doc_line) },
             parameters: params,
         }],
         active_signature: 0,
@@ -128,6 +146,16 @@ mod tests {
         assert!(sig.label.contains("greet"), "{}", sig.label);
         assert_eq!(sig.parameters.len(), 2);
         assert_eq!(help.active_parameter, 1);
+    }
+
+    #[test]
+    fn signature_help_doc_includes_return_and_summary() {
+        let doc = document("<?php\nstrpos($a, $b);\n");
+        let at = Position { line: 1, character: 8 };
+        let help = builtin_signature_help(&doc, at).unwrap();
+        let d = help.signatures[0].documentation.clone().unwrap_or_default();
+        assert!(d.contains("返回"), "说明应含返回类型：{d}");
+        assert!(d.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)), "说明应含中文摘要：{d}");
     }
 
     #[test]
