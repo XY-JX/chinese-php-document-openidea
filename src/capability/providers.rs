@@ -345,3 +345,41 @@ fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     }
     out
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_builtin_completion_prefix_match() {
+        let items = builtin_completions("<?php\nstrp", 12);
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(names.iter().any(|n| n.starts_with("strp")), "{names:?}");
+        // 应有中文说明
+        assert!(items.iter().any(|i| i.documentation.is_some()), "应给中文摘要");
+    }
+
+    #[test]
+    fn edge_builtin_completion_no_prefix_is_empty() {
+        // 前缀为空时不弹补全（避免刷屏）
+        assert!(builtin_completions("<?php\n(", 7).is_empty());
+    }
+
+    #[test]
+    fn edge_builtin_completion_case_insensitive() {
+        let items = builtin_completions("<?php\nSTRP", 11);
+        assert!(items.iter().any(|i| i.label.starts_with("strp") || i.label.starts_with("STRP")), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn edge_deprecated_diagnostics_finds_calls() {
+        let doc = Document { language: "php".into(), text: "<?php\n$x = each($arr);\nmysql_query($sql);\nstrlen($s);\n".into(), ..Document::default() };
+        let diags = deprecated_diagnostics(&doc);
+        assert_eq!(diags.len(), 2, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
+        assert!(diags.iter().any(|d| d.message.contains("each")));
+        assert!(diags.iter().any(|d| d.message.contains("mysql_query")));
+        // strlen 不是弃用
+        assert!(!diags.iter().any(|d| d.message.contains("strlen")));
+    }
+}

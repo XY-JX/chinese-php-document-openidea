@@ -5,11 +5,17 @@ use openidea_plugin::providers::Document;
 use openidea_plugin::{Position, text};
 
 use crate::content::signature::{self, SignatureInfo};
+use crate::parse::source_docs;
 
 /// 从文档 Markdown 构造签名帮助。
 pub fn signature_help_for(markdown: &str) -> Option<SignatureHelp> {
     let info = signature::parse_signature(markdown)?;
     Some(build_help(&info))
+}
+
+/// 从已解析签名构造签名帮助。
+pub fn signature_help_for_info(info: &SignatureInfo) -> Option<SignatureHelp> {
+    Some(build_help(info))
 }
 
 fn build_help(info: &SignatureInfo) -> SignatureHelp {
@@ -62,15 +68,25 @@ pub fn with_active_param(mut help: SignatureHelp, arg_index: u32) -> SignatureHe
     help
 }
 
-/// 内置函数的签名帮助入口。
+/// 签名帮助入口：内置函数 → 项目自定义函数。
 pub fn builtin_signature_help(doc: &Document, at: Position) -> Option<SignatureHelp> {
     let cursor = text::offset(&doc.text, at)?;
     let (name_start, _paren, arg_idx) = signature::active_call_arg(&doc.text, cursor)?;
     let name = &doc.text[name_start..doc.text[name_start..].find('(').map(|r| name_start + r)?];
     let name = name.trim();
-    let markdown = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name))?;
-    let help = signature_help_for(markdown)?;
-    Some(with_active_param(help, arg_idx as u32))
+    // 1. 内置函数文档表
+    if let Some(markdown) = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name))
+        && let Some(help) = signature_help_for(markdown) {
+            return Some(with_active_param(help, arg_idx as u32));
+        }
+    // 2. 项目自定义函数（当前文档或符号索引）
+    if let Some(def) = source_docs::extract_definition_for(&doc.text, name, "php")
+        .or_else(|| crate::content::source::find_definition(&doc.path, name, None, "php"))
+        && let Some(info) = signature::parse_signature_line(&def.signature)
+        && let Some(help) = signature_help_for_info(&info) {
+            return Some(with_active_param(help, arg_idx as u32));
+        }
+    None
 }
 
 impl LanguageFeatures for crate::app::ChinesePhpDocument {
@@ -78,5 +94,36 @@ impl LanguageFeatures for crate::app::ChinesePhpDocument {
         if doc.language != "php" { return None; }
         if doc.text.len() > crate::app::MAX_DOCUMENT { return None; }
         builtin_signature_help(doc, at)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(source: &str) -> Document {
+        Document { language: "php".into(), text: source.into(), ..Document::default() }
+    }
+
+    #[test]
+    fn custom_function_signature_help() {
+        let doc = document("<?php\nfunction greet(string $name, int $times = 1): string {}\ngreet($x, $y);\n");
+        // 光标在 greet($x, |$y)
+        let at = Position { line: 2, character: 11 };
+        let help = builtin_signature_help(&doc, at).expect("自定义函数应有签名帮助");
+        let sig = &help.signatures[0];
+        assert!(sig.label.contains("greet"), "{}", sig.label);
+        assert_eq!(sig.parameters.len(), 2);
+        assert_eq!(help.active_parameter, 1);
+    }
+
+    #[test]
+    fn builtin_still_preferred_over_custom() {
+        // 同名时内置表优先（文档更全）
+        let doc = document("<?php\nfunction strlen(string $s): int {}\nstrlen($x);\n");
+        let at = Position { line: 2, character: 8 };
+        let help = builtin_signature_help(&doc, at).expect("内置函数应有签名帮助");
+        assert!(help.signatures[0].label.contains("string $string"), "应是内置 strlen 的签名：{}", help.signatures[0].label);
     }
 }

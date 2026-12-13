@@ -37,9 +37,8 @@ fn signature_line(markdown: &str) -> Option<&str> {
     Some(line)
 }
 
-/// 解析签名行 → 参数列表与返回类型。
-pub fn parse_signature(markdown: &str) -> Option<SignatureInfo> {
-    let line = signature_line(markdown)?;
+/// 解析签名行 → 参数列表与返回类型（裸签名，如 `function f(string $a): int`）。
+pub fn parse_signature_line(line: &str) -> Option<SignatureInfo> {
     // function name( ... )[: return]
     let open = line.find('(')?;
     let close = rfind_paren_close(line, open)?;
@@ -63,6 +62,12 @@ pub fn parse_signature(markdown: &str) -> Option<SignatureInfo> {
         params,
         return_type,
     })
+}
+
+/// 从文档 Markdown 解析签名（提取围栏内签名行后复用 `parse_signature_line`）。
+pub fn parse_signature(markdown: &str) -> Option<SignatureInfo> {
+    let line = signature_line(markdown)?;
+    parse_signature_line(line)
 }
 
 /// 找到与 `open` 配对的 `)`（考虑嵌套括号与字符串）。
@@ -265,6 +270,62 @@ mod tests {
         let text = "strpos($a, $b, $c)";
         let (ns, _paren, idx) = active_call_arg(text, text.find("$b").unwrap() + 1).unwrap();
         assert_eq!(&text[ns..ns + 6], "strpos");
+        assert_eq!(idx, 1);
+    }
+
+    /// 对抗性边界：签名解析与调用定位的各种形态。
+    #[test]
+    fn edge_named_and_variadic_params() {
+        // 变参 ...$arrays、引用 &$x、命名参数调用
+        let md = "\u{60}\u{60}\u{60}php\n<?php\nfunction array_map(?callable $callback, array $array, array ...$arrays): array {}\n\u{60}\u{60}\u{60}";
+        let sig = parse_signature(md).unwrap();
+        assert_eq!(sig.params.len(), 3);
+        assert_eq!(sig.params[2].name, "arrays");
+    }
+
+    #[test]
+    fn edge_default_with_comma_is_one_param() {
+        // 默认值含逗号：f($a = [1, 2]) 是一个参数
+        let md = "\u{60}\u{60}\u{60}php\n<?php\nfunction f($a = [1, 2], $b = 0) {}\n\u{60}\u{60}\u{60}";
+        let sig = parse_signature(md).unwrap();
+        assert_eq!(sig.params.len(), 2, "{:?}", sig.params);
+        assert_eq!(sig.params[0].name, "a");
+        assert_eq!(sig.params[0].default.as_deref(), Some("[1, 2]"));
+    }
+
+    #[test]
+    fn edge_nested_call_args_split_correctly() {
+        // foo(bar(1, 2), 3) 的两个顶层参数
+        let text = "foo(bar(1, 2), 3)";
+        let offsets = arg_start_offsets(text, text.find('(').unwrap());
+        assert_eq!(offsets.len(), 2);
+    }
+
+    #[test]
+    fn edge_active_arg_in_nested_call() {
+        // 在 bar(1, 2) 内部的光标应定位到 bar 的参数
+        let text = "foo(bar(1, 22), 3)";
+        let cursor = text.find("22").unwrap();
+        let (ns, _paren, idx) = active_call_arg(text, cursor).unwrap();
+        assert_eq!(&text[ns..ns + 3], "bar");
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn edge_no_params_signature() {
+        let md = "\u{60}\u{60}\u{60}php\n<?php\nfunction phpinfo(): bool {}\n\u{60}\u{60}\u{60}";
+        let sig = parse_signature(md).unwrap();
+        assert!(sig.params.is_empty());
+        assert_eq!(sig.return_type, "bool");
+    }
+
+    #[test]
+    fn edge_static_call_active_arg() {
+        // static::method($x, $y) 与 Class::method 的参数定位
+        let text = "Foo::bar($x, $y)";
+        let cursor = text.find("$y").unwrap();
+        let (ns, _paren, idx) = active_call_arg(text, cursor).unwrap();
+        assert_eq!(&text[ns..ns + 3], "bar");
         assert_eq!(idx, 1);
     }
 

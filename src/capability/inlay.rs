@@ -41,12 +41,15 @@ impl InlayHints for crate::app::ChinesePhpDocument {
 
 /// 为单个调用点生成参数名提示。
 fn hints_for_call(doc: &Document, name: &str, open_paren: usize) -> Option<Vec<InlayHint>> {
-    let markdown = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name));
-    eprintln!("hints_for_call name={name} has_md={}", markdown.is_some());
-    let markdown = markdown?;
-    let info = signature::parse_signature(markdown);
-    eprintln!("hints_for_call parsed={:?}", info.as_ref().map(|i| (i.name.clone(), i.params.len())));
-    let info = info?;
+    // 1. 内置函数文档表；2. 项目自定义函数定义
+    let info = crate::content::docs::document_for(name)
+        .or_else(|| crate::content::docs::original_for(name))
+        .and_then(signature::parse_signature)
+        .or_else(|| {
+            crate::parse::source_docs::extract_definition_for(&doc.text, name, "php")
+                .or_else(|| crate::content::source::find_definition(&doc.path, name, None, "php"))
+                .and_then(|d| signature::parse_signature_line(&d.signature))
+        })?;
     if info.params.is_empty() { return None; }
     let offsets = signature::arg_start_offsets(&doc.text, open_paren);
     if offsets.is_empty() { return None; }
@@ -92,9 +95,7 @@ mod tests {
         let src = "<?php\n$result = strpos($a, $b);\n";
         let doc = document(src);
         let open = doc.text.find('(').unwrap();
-        eprintln!("open={} name_before={:?}", open, &doc.text[open.saturating_sub(6)..open]);
         let h = hints_for_call(&doc, "strpos", open);
-        eprintln!("hints={:?}", h.as_ref().map(|v| v.len()));
         assert!(h.is_some(), "hints_for_call 应返回提示");
         assert_eq!(h.unwrap().len(), 2);
     }
@@ -112,6 +113,42 @@ mod tests {
         let labels: Vec<&str> = hints.iter().map(|h| h.label.as_str()).collect();
         assert!(labels.iter().any(|l| l.contains("haystack")), "{labels:?}");
         assert!(labels.iter().any(|l| l.contains("needle")), "{labels:?}");
+    }
+
+    /// 对抗性边界：行内提示的各种调用形态。
+    #[test]
+    fn edge_nested_call_hints() {
+        let _mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\nfoo(strpos($a, $b), 3);\n");
+        let full = Range { start: Position { line: 0, character: 0 }, end: Position { line: 2, character: 0 } };
+        let hints = plugin.inlay_hints(&doc, full);
+        let labels: Vec<&str> = hints.iter().map(|h| h.label.as_str()).collect();
+        // 内层 strpos 的参数应有提示，外层 foo 是未知函数无提示
+        assert!(labels.iter().any(|l| l.contains("haystack")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("needle")), "{labels:?}");
+    }
+
+    #[test]
+    fn edge_static_method_call() {
+        let _mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\nFoo::strpos($a, $b);\n");
+        let full = Range { start: Position { line: 0, character: 0 }, end: Position { line: 2, character: 0 } };
+        let hints = plugin.inlay_hints(&doc, full);
+        let labels: Vec<&str> = hints.iter().map(|h| h.label.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("haystack")), "{labels:?}");
+    }
+
+    #[test]
+    fn edge_fewer_args_than_params_still_hints() {
+        let _mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\nstrpos($a);\n");
+        let full = Range { start: Position { line: 0, character: 0 }, end: Position { line: 2, character: 0 } };
+        let hints = plugin.inlay_hints(&doc, full);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].label.contains("haystack"));
     }
 
     #[test]
