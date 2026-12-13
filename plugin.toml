@@ -1,6 +1,6 @@
 id = "xy-jx.chinese-php-document"
 name = "PHP 中文助手"
-version = "0.5.9"
+version = "0.5.10"
 description = "PHP 开发中文助手：内置函数中文文档悬浮、补全与中文签名帮助、注解支持（补全/跳转/悬停/快速修复/诊断）、弃用函数提示、行内参数名提示、PHPDoc 片段、项目源码卡片与翻译覆盖率状态栏。"
 authors = ["Chinese PHP Document adaptation contributors"]
 homepage = "https://github.com/XY-JX/chinese-php-document-openidea"
