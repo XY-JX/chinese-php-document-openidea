@@ -145,7 +145,10 @@ impl Providers for ChinesePhpDocument {
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = php_scan::scan(&doc.text);
         let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else {
-            return builtin_completions(&doc.text, cursor);
+            // 代码区：内置函数 + 项目符号补全（中文说明）
+            let mut items = builtin_completions(&doc.text, cursor);
+            items.extend(symbol_completions(&doc.path, &doc.text, cursor));
+            return items;
         };
         self.ensure_annotation_index(&doc.path);
         let idx = self.annotations.borrow();
@@ -347,6 +350,53 @@ fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
 }
 
 
+/// 项目符号补全：查当前文档类声明与项目符号索引，给出 docblock 摘要。
+fn symbol_completions(doc_path: &str, text: &str, cursor: usize) -> Vec<CompletionItem> {
+    use openidea_plugin::host;
+    let b = text.as_bytes();
+    let mut start = cursor.min(b.len());
+    while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+        start -= 1;
+    }
+    let typed = &text[start..cursor.min(b.len())];
+    if typed.is_empty() { return Vec::new(); }
+    let lower = typed.to_ascii_lowercase();
+    let mut items = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    // 1. 当前文档里的类/接口/trait/enum 声明（含 docblock 摘要）
+    let file = crate::parse::php_scan::scan(text);
+    for class in &file.classes {
+        if !class.name.to_ascii_lowercase().starts_with(&lower) { continue; }
+        if !seen.insert(class.name.clone()) { continue; }
+        let mut item = CompletionItem::new(&class.name, CompletionKind::Class);
+        item.detail = Some(class.name.clone());
+        if !class.doc.is_empty() { item.documentation = Some(class.doc.clone()); }
+        item.sort_text = Some(format!("0{}", class.name));
+        items.push(item);
+    }
+    // 2. 项目符号索引（跨文件）
+    if let Ok(projects) = host::projects() {
+        let project = projects.iter()
+            .find(|p| p.root().ok().is_some_and(|root| doc_path.starts_with(&root)))
+            .or_else(|| projects.first());
+        if let Some(project) = project
+            && let Ok(symbols) = project.symbols(typed, 16) {
+                for s in &symbols {
+                    if !s.name.to_ascii_lowercase().starts_with(&lower) { continue; }
+                    if !seen.insert(s.name.clone()) { continue; }
+                    let is_class = matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum");
+                    let mut item = CompletionItem::new(&s.name, if is_class { CompletionKind::Class } else { CompletionKind::Function });
+                    item.detail = Some(s.container.clone().unwrap_or_else(|| s.kind.clone()));
+                    item.sort_text = Some(format!("1{}", s.name));
+                    items.push(item);
+                    if items.len() >= 100 { break; }
+                }
+            }
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +423,24 @@ mod tests {
     }
 
     #[test]
+    fn edge_symbol_completion_includes_local_class() {
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let text = "<?php\n/** 订单服务 */\nclass OrderService {}\nOrd";
+        let items = symbol_completions("", text, text.len());
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(names.contains(&"OrderService"), "{names:?}");
+        // 应带 docblock 摘要
+        let it = items.iter().find(|i| i.label == "OrderService").unwrap();
+        assert!(it.documentation.as_deref().unwrap_or("").contains("订单服务"), "{:?}", it.documentation);
+    }
+
+    #[test]
+    fn edge_symbol_completion_no_prefix_empty() {
+        let _mock = openidea_plugin::mock::MockHost::install();
+        assert!(symbol_completions("", "<?php\n(", 7).is_empty());
+    }
+
+    #[test]
     fn edge_deprecated_diagnostics_finds_calls() {
         let doc = Document { language: "php".into(), text: "<?php\n$x = each($arr);\nmysql_query($sql);\nstrlen($s);\n".into(), ..Document::default() };
         let diags = deprecated_diagnostics(&doc);
@@ -383,3 +451,4 @@ mod tests {
         assert!(!diags.iter().any(|d| d.message.contains("strlen")));
     }
 }
+

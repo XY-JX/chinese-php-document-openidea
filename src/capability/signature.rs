@@ -76,6 +76,34 @@ fn build_help(info: &SignatureInfo) -> SignatureHelp {
     }
 }
 
+/// 用 docblock 的参数说明填充签名帮助的参数文档（按参数名匹配）。
+///
+/// doc_params 形如 [(head, desc)]，来自 source_docs::DocComment::params。
+pub fn with_param_docs(mut help: SignatureHelp, doc_params: &[(String, String)]) -> SignatureHelp {
+    if let Some(sig) = help.signatures.first_mut() {
+        for p in sig.parameters.iter_mut() {
+            let name = match &p.label {
+                ParameterLabel::Text(s) => s.rsplit('$').next().unwrap_or(s).trim().to_string(),
+                ParameterLabel::Offsets(_) => continue,
+            };
+            // docblock 说明优先，保留已有的默认值/可选标注
+            if let Some((_, desc)) = doc_params.iter().find(|(head, _)| {
+                head.split_whitespace().any(|w| {
+                    w.trim_start_matches('&').trim_start_matches('$') == name
+                })
+            }) && !desc.is_empty() {
+                let extra = p.documentation.clone().unwrap_or_default();
+                let merged = if extra.is_empty() || extra == "可选参数" {
+                    desc.clone()
+                } else {
+                    format!("{desc}（{extra}）")
+                };
+                p.documentation = Some(merged);
+            }
+        }
+    }
+    help
+}
 /// 在光标处算出当前激活的参数下标，写入 SignatureHelp。
 ///
 /// 传入 named 时优先按命名参数匹配形参名（PHP 8+ foo(name: $x)），匹配不到再按位置。
@@ -114,6 +142,13 @@ pub fn builtin_signature_help(doc: &Document, at: Position) -> Option<SignatureH
         .or_else(|| crate::content::source::find_definition(&doc.path, name, None, "php"))
         && let Some(info) = signature::parse_signature_line(&def.signature)
         && let Some(help) = signature_help_for_info(&info) {
+            // 用 docblock 的参数说明充实提示
+            let doc_params: Vec<(String, String)> = def
+                .doc
+                .as_ref()
+                .map(|d| d.params.clone())
+                .unwrap_or_default();
+            let help = with_param_docs(help, &doc_params);
             return Some(with_active_param(help, arg_idx as u32, named.as_deref()));
         }
     None
@@ -146,6 +181,17 @@ mod tests {
         assert!(sig.label.contains("greet"), "{}", sig.label);
         assert_eq!(sig.parameters.len(), 2);
         assert_eq!(help.active_parameter, 1);
+    }
+
+    #[test]
+    fn custom_fn_signature_help_carries_doc_params() {
+        let doc = document("<?php\n/**\n * 打招呼\n * @param string $name 人名\n * @param int $times 次数\n * @return string\n */\nfunction greet(string $name, int $times = 1): string {}\ngreet($x, $y);\n");
+        let at = Position { line: 8, character: 11 };
+        let help = builtin_signature_help(&doc, at).expect("自定义函数应有签名帮助");
+        let p0 = &help.signatures[0].parameters[0];
+        assert_eq!(p0.documentation.as_deref(), Some("人名"), "{:?}", p0);
+        let p1 = &help.signatures[0].parameters[1];
+        assert!(p1.documentation.as_deref().unwrap_or("").contains("次数"), "{:?}", p1);
     }
 
     #[test]
