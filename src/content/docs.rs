@@ -106,12 +106,17 @@ pub fn pick_content(
     None
 }
 
-/// 内置常量卡片：优先中文，开关开启时未翻译的显示英文原文（含提示段与手册入口）。
-pub fn constant_content(name: &str, hide_lsp: bool) -> Option<String> {
+/// 是否为已收录的内置常量（中文或英文表任一命中）。
+pub fn is_constant(name: &str) -> bool {
+    constant_for(name).is_some() || constant_original_for(name).is_some()
+}
+
+/// 内置常量卡片：优先中文，开关开启时未翻译的显示英文原文（含提示段、用法样例与手册入口）。
+pub fn constant_content(name: &str, hide_lsp: bool, usages: Option<&str>) -> Option<String> {
     if let Some(translated) = constant_for(name) {
         return Some(format!(
             "{}{}{ATTRIBUTION_ZH}",
-            with_notes(name, translated, None),
+            with_notes(name, translated, usages),
             manual_line(name, "constant")
         ));
     }
@@ -119,7 +124,7 @@ pub fn constant_content(name: &str, hide_lsp: bool) -> Option<String> {
     constant_original_for(name).map(|original| {
         format!(
             "{}{}{ATTRIBUTION_EN}",
-            with_notes(name, original, None),
+            with_notes(name, original, usages),
             manual_line(name, "constant")
         )
     })
@@ -205,10 +210,10 @@ mod tests {
 
     #[test]
     fn constant_cards_prefer_chinese_and_handle_misses() {
-        let zh = constant_content("SORT_ASC", false).expect("中文常量缺失");
+        let zh = constant_content("SORT_ASC", false, None).expect("中文常量缺失");
         assert!(zh.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
         assert!(constant_for("SORT_ASC").is_some());
-        assert!(constant_content("NOT_A_REAL_CONST_XYZ", true).is_none());
+        assert!(constant_content("NOT_A_REAL_CONST_XYZ", true, None).is_none());
     }
 
     #[test]
@@ -242,9 +247,14 @@ mod tests {
     fn cards_carry_manual_links_and_constant_notes() {
         let card = pick_content("md5", Some("正文"), None, false, true, None).unwrap();
         assert!(card.contains("[PHP 官方手册](https://www.php.net/manual/zh/function.md5.php)"), "{card}");
-        let const_card = constant_content("SORT_STRING", true).expect("SORT_STRING 应出常量卡");
+        let const_card = constant_content("SORT_STRING", true, Some("### 项目内用法\n\n- `a.php:1` `x`")).expect("SORT_STRING 应出常量卡");
         assert!(const_card.contains("**陷阱**：按字符串比较数值会错序"), "{const_card}");
         assert!(const_card.contains("constant.sort-string.php"), "{const_card}");
         assert!(const_card.contains("相关："), "常量也接相关组：{const_card}");
+        assert!(const_card.contains("### 项目内用法"), "常量也接用法样例：{const_card}");
+        assert!(
+            const_card.find("### 项目内用法").unwrap() < const_card.find("PHP 手册中文译本").unwrap(),
+            "用法段应在署名之前"
+        );
     }
 }

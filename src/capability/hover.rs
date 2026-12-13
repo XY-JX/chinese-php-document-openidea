@@ -117,16 +117,24 @@ impl HoverProvider for ChinesePhpDocument {
             }
             let word = analysis.word.as_ref()?;
             // 内置常量（大小写敏感）在函数表未命中时兜底。
-            if let Some(markdown) = docs::constant_content(&word.name, hide_lsp) {
-                if markdown.len() > MAX_MARKDOWN { return None; }
-                return Some(Hover::new(markdown).range(Range {
-                    start: text::position(&doc.text, word.start),
-                    end: text::position(&doc.text, word.end),
-                }));
+            if docs::is_constant(&word.name) {
+                let usages = self.usages_cached(&doc.path, &word.name);
+                if let Some(markdown) = docs::constant_content(&word.name, hide_lsp, usages.as_deref()) {
+                    if markdown.len() > MAX_MARKDOWN { return None; }
+                    return Some(Hover::new(markdown).range(Range {
+                        start: text::position(&doc.text, word.start),
+                        end: text::position(&doc.text, word.end),
+                    }));
+                }
             }
-            // 超全局变量（$_SERVER 等）：类型维度简卡，不受开关限制。
+            // 超全局变量（$_SERVER 等）：类型维度简卡 + 项目内用法，不受开关限制。
             if analysis.call.is_none() && byte_before_dollar(&doc.text, word.start)
-                && let Some(markdown) = docs::superglobal_card(&word.name) {
+                && let Some(card) = docs::superglobal_card(&word.name) {
+                    let markdown = match self.usages_cached(&doc.path, &word.name) {
+                        Some(usages) => format!("{card}\n\n{usages}"),
+                        None => card,
+                    };
+                    if markdown.len() > MAX_MARKDOWN { return None; }
                     return Some(Hover::new(markdown).range(Range {
                         start: text::position(&doc.text, word.start),
                         end: text::position(&doc.text, word.end),

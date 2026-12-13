@@ -705,6 +705,23 @@ mod tests {
     }
 
     #[test]
+    fn userland_deprecated_resolves_this_property_chains() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_deprecated_project(&mock);
+        let mut app = ChinesePhpDocument::default();
+        // $this->g 的属性类型 Greeter 解析出接收者类 → 弃用方法告警（原漏报）
+        let doc = Document {
+            path: "/project/use.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\nclass C {\n    private Greeter $g;\n    public function f() {\n        $this->g->greet();\n    }\n}\n".into(),
+        };
+        let diags = app.diagnostics(&doc);
+        assert_eq!(diags.len(), 1, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
+        assert!(diags[0].message.contains("Greeter::greet()"), "{}", diags[0].message);
+    }
+
+    #[test]
     fn deprecated_rename_quickfix_rewrites_call_name() {
         let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();

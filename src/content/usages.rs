@@ -11,6 +11,8 @@ use crate::support::text::file_uri;
 
 /// 最多展示的调用样例数。
 pub const MAX_SAMPLES: usize = 3;
+/// 每个 TTL 窗口内允许的新搜索次数（缓存命中不计），防大项目连环悬停打爆全文搜索。
+pub const SEARCH_BUDGET: u32 = 8;
 /// 搜索最多取多少行（先过滤定义行，再截断展示）。
 const SEARCH_LIMIT: u32 = 16;
 

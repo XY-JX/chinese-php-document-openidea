@@ -1,10 +1,12 @@
-﻿//! 方法调用接收者的轻量解析：`$var->`、`Name::`、`$this->`、`self::`。
+//! 方法调用接收者的轻量解析：`$var->`、`Name::`、`$this->`、`self::`。
 //! 不做完整类型推导，只取参数类型提示、new 赋值与所在类声明，用于悬浮卡片消歧。
 
 pub enum Receiver {
     This,
     Class(String),
     Variable(String),
+    /// `$this->prop`（成员访问）：prop 是属性名，按属性声明的类型解析。
+    Member(String),
 }
 
 /// 调用名之前若是 `->` / `?->` / `::`，返回接收者。
@@ -27,6 +29,17 @@ pub fn receiver_before(source: &str, offset: usize) -> Option<Receiver> {
     if token.is_empty() { return None; }
     if let Some(name) = token.strip_prefix('$') {
         return Some(if name == "this" { Receiver::This } else { Receiver::Variable(name.to_string()) });
+    }
+    // `$this->prop` 链：token 是属性名（调用箭头已剥，这里还剩链箭头）。
+    // 只认 $this/self/static 基址，其他基址的属性在别的类里，不做猜测。
+    if rest[..start].ends_with("->") {
+        let head = rest[..start][..rest[..start].len() - 2].trim_end().trim_end_matches(['?', ':']);
+        let word_start = head
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '\\' || !c.is_ascii()))
+            .map_or(0, |i| i + 1);
+        if matches!(&head[word_start..], "$this" | "self" | "static") {
+            return Some(Receiver::Member(token.to_string()));
+        }
     }
     match token {
         "self" | "static" => Some(Receiver::This),
@@ -76,6 +89,8 @@ pub fn resolve_class(source: &str, offset: usize, receiver: &Receiver) -> Option
         Receiver::This => enclosing_class(source, offset),
         Receiver::Class(name) => Some(short_name(name).to_string()),
         Receiver::Variable(var) => variable_type(source, offset, var),
+        // 属性的类型就是成员调用的接收者类：声明/构造器提升/@var 都按局部变量同法回溯。
+        Receiver::Member(prop) => variable_type(source, offset, prop),
     }
 }
 
@@ -111,6 +126,10 @@ fn variable_type(source: &str, offset: usize, var: &str) -> Option<String> {
             if let Some(kind) = new_on_line(line, local) {
                 return Some(kind);
             }
+            // 无类型声明（`private $x;` 之类，无调用括号）：类型在上方 docblock 的 @var 行。
+            if needle.starts_with('$') && !line.contains('(') && let Some(kind) = var_on_prev_lines(before, line_start) {
+                return Some(kind);
+            }
             at = found;
         }
     }
@@ -134,6 +153,10 @@ fn typed_on_line(line: &str, local: usize, needle: &str) -> Option<String> {
     }
     let head = preceding_word(line, local)?;
     if head == "new" { return None; }
+    // 可见性/修饰词不是类型（`private $x;` 无类型声明，类型在上一行 @var）。
+    if matches!(head, "public" | "private" | "protected" | "static" | "var" | "readonly" | "abstract" | "final") {
+        return None;
+    }
     let kind = head.trim_start_matches('?').split('|').next().unwrap_or(head);
     if kind.is_empty() || kind.contains('$') { return None; }
     Some(type_short(kind))
@@ -148,6 +171,22 @@ fn new_on_line(line: &str, local: usize) -> Option<String> {
     let tail = after.strip_prefix("new ").unwrap_or(after).trim_start();
     let token: String = tail.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '\\' || !c.is_ascii()).collect();
     (!token.is_empty()).then(|| type_short(&token))
+}
+
+/// 上方 docblock 的 `@var Type`（`/** @var Type */` 单行或 `* @var Type` 多行）。
+fn var_on_prev_lines(before: &str, line_start: usize) -> Option<String> {
+    for prev in before[..line_start].lines().rev().take(3) {
+        if let Some(at) = prev.find("@var") {
+            let kind = prev[at + 4..].split_whitespace().next()?;
+            return Some(type_short(kind.trim_start_matches('?')));
+        }
+        let trimmed = prev.trim();
+        if trimmed.is_empty() || trimmed.starts_with('*') || trimmed.starts_with("/*") || trimmed.ends_with("*/") {
+            continue;
+        }
+        break;
+    }
+    None
 }
 
 fn type_short(kind: &str) -> String {
@@ -184,5 +223,37 @@ mod tests {
         let source = "<?php\nfunction f(Request $req, ?Foo\\Bar $bar) {\n    $req->post();\n    $bar->post();\n}\n";
         assert_eq!(resolve_class(source, source.rfind("$req->post()").unwrap() + 6, &Receiver::Variable("req".into())).as_deref(), Some("Request"));
         assert_eq!(resolve_class(source, source.rfind("$bar->post()").unwrap() + 6, &Receiver::Variable("bar".into())).as_deref(), Some("Bar"));
+    }
+
+    #[test]
+    fn resolves_this_property_chains() {
+        // $this->prop->m()：属性声明/构造器提升/@var 的类型就是接收者类
+        let typed = "<?php\nclass Svc {\n    private LimitService $limit;\n    public function f() {\n        $this->limit->isBanned();\n    }\n}\n";
+        let at = typed.rfind("isBanned").unwrap();
+        let receiver = receiver_before(typed, at).unwrap();
+        assert!(matches!(receiver, Receiver::Member(_)), "应识别为属性访问");
+        assert_eq!(resolve_class(typed, at, &receiver).as_deref(), Some("LimitService"));
+
+        let promoted = "<?php\nclass Svc {\n    public function __construct(private LimitService $limit) {}\n    public function f() {\n        $this->limit->isBanned();\n    }\n}\n";
+        let at = promoted.rfind("isBanned").unwrap();
+        assert_eq!(
+            resolve_class(promoted, at, &receiver_before(promoted, at).unwrap()).as_deref(),
+            Some("LimitService")
+        );
+
+        let docblock = "<?php\nclass Svc {\n    /** @var LimitService */\n    private $limit;\n    public function f() {\n        $this->limit->isBanned();\n    }\n}\n";
+        let at = docblock.rfind("isBanned").unwrap();
+        assert_eq!(
+            resolve_class(docblock, at, &receiver_before(docblock, at).unwrap()).as_deref(),
+            Some("LimitService")
+        );
+    }
+
+    #[test]
+    fn does_not_guess_foreign_property_chains() {
+        // $other->limit 的属性在别的类里：宁可漏报不误报
+        let source = "<?php\nclass Svc {\n    private LimitService $limit;\n    public function f($other) {\n        $other->limit->isBanned();\n    }\n}\n";
+        let at = source.rfind("isBanned").unwrap();
+        assert!(matches!(receiver_before(source, at), Some(Receiver::Class(_))));
     }
 }

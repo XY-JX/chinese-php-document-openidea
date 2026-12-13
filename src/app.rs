@@ -53,6 +53,8 @@ pub struct ChinesePhpDocument {
     pub(crate) deprecated_cache: RefCell<TtlCache>,
     /// 项目内用法缓存：函数名 → (构建时间, 卡片段)。
     pub(crate) usage_cache: RefCell<TtlCache>,
+    /// 用法搜索预算窗口：(窗口起点, 已用新搜索次数)。
+    pub(crate) usage_budget: Cell<Option<(std::time::Instant, u32)>>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
@@ -155,6 +157,15 @@ impl ChinesePhpDocument {
                 return value.clone();
             }
         }
+        // 预算护栏：窗口内限次新搜索（缓存命中不受影响），防连环悬停打爆全文搜索。
+        let (since, used) = match self.usage_budget.get() {
+            Some((since, used)) if since.elapsed() <= crate::support::annotation::INDEX_TTL => (since, used),
+            _ => (std::time::Instant::now(), 0),
+        };
+        if used >= crate::content::usages::SEARCH_BUDGET {
+            return None;
+        }
+        self.usage_budget.set(Some((since, used + 1)));
         let value = crate::content::usages::usages_block(doc_path, name);
         let mut cache = self.usage_cache.borrow_mut();
         if cache.len() >= 512 { cache.clear(); }
@@ -351,5 +362,31 @@ mod tests {
         let t1 = app.cached_tokens(&v1);
         let t2 = app.cached_tokens(&v2);
         assert_ne!(t1, t2, "分词缓存必须按文本失效");
+    }
+
+    #[test]
+    fn usage_search_respects_budget() {
+        use openidea_plugin::TextSearch;
+        use openidea_plugin::mock::MockHost;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let mock = MockHost::install();
+        let calls = Arc::new(AtomicU32::new(0));
+        let count = calls.clone();
+        mock.on_search(move |_q, _l| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(TextSearch::default())
+        });
+        let app = ChinesePhpDocument::default();
+        for i in 0..12 {
+            app.usages_cached("/project/a.php", &format!("fn{i}"));
+        }
+        let fired = calls.load(Ordering::SeqCst);
+        assert!(fired <= crate::content::usages::SEARCH_BUDGET, "搜索预算应限制新搜索次数：{fired}");
+        // 缓存命中不耗预算：重查已问过的名字不再触发搜索
+        for i in 0..12 {
+            app.usages_cached("/project/a.php", &format!("fn{i}"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), fired, "缓存命中不应触发搜索");
     }
 }
