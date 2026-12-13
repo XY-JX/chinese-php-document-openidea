@@ -374,11 +374,8 @@ fn symbol_completions(doc_path: &str, text: &str, cursor: usize) -> Vec<Completi
         items.push(item);
     }
     // 2. 项目符号索引（跨文件）
-    if let Ok(projects) = host::projects() {
-        let project = projects.iter()
-            .find(|p| p.root().ok().is_some_and(|root| doc_path.starts_with(&root)))
-            .or_else(|| projects.first());
-        if let Some(project) = project
+    if let Ok(projects) = host::projects()
+        && let Some(project) = crate::content::source::locate_project(&projects, doc_path)
             && let Ok(symbols) = project.symbols(typed, 16) {
                 for s in &symbols {
                     if !s.name.to_ascii_lowercase().starts_with(&lower) { continue; }
@@ -391,7 +388,6 @@ fn symbol_completions(doc_path: &str, text: &str, cursor: usize) -> Vec<Completi
                     if items.len() >= 100 { break; }
                 }
             }
-    }
     items
 }
 
