@@ -5,6 +5,12 @@
       "title": "隐藏系统悬浮，只显示中文文档",
       "default": false,
       "description": "打开后移除 PHP 语言服务器的 hover 能力（写入项目 .openidea/settings.toml，弹窗引导重新打开项目后生效）。内置函数优先显示中文文档，未收录翻译的显示官方英文原文；框架、类与自定义函数显示项目源码中的定义与注释。本设置支持项目级覆盖：在设置页选择「此项目」可按项目单独开关。"
+    },
+    "showInlayHints": {
+      "type": "boolean",
+      "title": "显示行内参数名提示",
+      "default": true,
+      "description": "在函数调用的实参前显示参数名提示（如 →haystack:）。关闭后不再显示行内提示，其余功能不受影响。本设置支持项目级覆盖。"
     }
   }
 }

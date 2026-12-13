@@ -16,6 +16,7 @@ use crate::content::source;
 pub const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 pub const MAX_MARKDOWN: usize = 60 * 1024;
 pub const SETTING_HIDE_LSP: &str = "hideLspHover";
+pub const SETTING_INLAY: &str = "showInlayHints";
 pub const SETTINGS_PATH: &str = ".openidea/settings.toml";
 
 /// PHP 关键字：不为这些词生成源码悬浮。

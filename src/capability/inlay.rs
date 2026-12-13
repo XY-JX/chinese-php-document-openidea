@@ -7,12 +7,18 @@ use openidea_plugin::providers::Document;
 #[allow(unused_imports)]
 use openidea_plugin::{Position, Range, text};
 
+use openidea_plugin::host;
+
 use crate::content::signature;
 
 impl InlayHints for crate::app::ChinesePhpDocument {
     fn inlay_hints(&mut self, doc: &Document, range: Range) -> Vec<InlayHint> {
         if doc.language != "php" { return Vec::new(); }
         if doc.text.len() > crate::app::MAX_DOCUMENT { return Vec::new(); }
+        // 「显示行内参数名提示」关闭时不渲染
+        if !host::setting_bool(crate::app::SETTING_INLAY).unwrap_or(true) {
+            return Vec::new();
+        }
         let start = text::offset(&doc.text, range.start).unwrap_or(0);
         let end = text::offset(&doc.text, range.end).unwrap_or(doc.text.len());
         let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
@@ -125,6 +131,19 @@ mod tests {
     }
 
     /// 对抗性边界：行内提示的各种调用形态。
+    #[test]
+    fn inlay_respects_off_switch() {
+        let mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\nstrpos($a, $b);\n");
+        let full = Range { start: Position { line: 0, character: 0 }, end: Position { line: 2, character: 0 } };
+        // 默认开启：有提示
+        assert!(!plugin.inlay_hints(&doc, full).is_empty());
+        // 关闭开关：无提示
+        mock.set_setting(crate::app::SETTING_INLAY, "false");
+        assert!(plugin.inlay_hints(&doc, full).is_empty(), "关闭后不应有行内提示");
+    }
+
     #[test]
     fn edge_nested_call_hints() {
         let _mock = MockHost::install();
