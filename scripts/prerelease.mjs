@@ -92,13 +92,20 @@ function run(cmd, opts = {}) {
   else fail('无密钥/生成物入库', [...secrets, ...gen].join('\n'));
 }
 
-// 6b. 自上个 tag 以来的未发布提交（版本号未升则提示）
+// 6b. 自上个 tag 以来的未发布提交（版本号已升则放行，否则提示）
 {
   const tags = run('git tag --sort=-v:refname');
   const latestTag = (tags || '').split('\n').map((s) => s.trim()).find(Boolean);
   const ahead = latestTag ? (run('git rev-list ' + latestTag + '..HEAD --count') || '').trim() : '';
-  if (ahead && Number(ahead) > 0) {
-    fail('自 ' + latestTag + ' 有 ' + ahead + ' 笔未发布提交', '先升版本号再打 tag，避免与既有 tag 冲突');
+  const tagVer = latestTag ? latestTag.replace(/^v/, '') : '';
+  // 当前版本（已由第 5 项校验四源一致，取 plugin.toml 的）
+  const toml = readFileSync(path.join(root, 'plugin.toml'), 'utf8');
+  const curVer = toml.match(/^\s*version = "([^"]+)"/m)?.[1] || '';
+  const bumped = curVer && tagVer && curVer !== tagVer;
+  if (ahead && Number(ahead) > 0 && !bumped) {
+    fail('自 ' + latestTag + ' 有 ' + ahead + ' 笔未发布提交且版本号未升', '先升版本号再打 tag，避免与既有 tag 冲突');
+  } else if (ahead && Number(ahead) > 0) {
+    ok('已升版 ' + curVer + '（自 ' + latestTag + ' ' + ahead + ' 笔），可打 tag');
   } else {
     ok('无未发布提交（自 ' + (latestTag || '首个 tag') + '）');
   }
