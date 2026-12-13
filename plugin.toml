@@ -1,11 +1,11 @@
 id = "xy-jx.chinese-php-document"
 name = "PHP 中文助手"
-version = "0.5.4"
+version = "0.5.5"
 description = "PHP 开发中文助手：内置函数中文文档悬浮、补全与中文签名帮助、注解支持（补全/跳转/悬停/快速修复/诊断）、弃用函数提示、行内参数名提示、PHPDoc 片段、项目源码卡片与翻译覆盖率状态栏。"
 authors = ["Chinese PHP Document adaptation contributors"]
 homepage = "https://github.com/XY-JX/chinese-php-document-openidea"
 license = "MIT AND CC-BY-3.0"
-change-notes = "0.5.4 — 修复方括号命名空间 namespace App { } 的 use 插入点（此前落在块外）。0.5.3 — 修复导入解析边角：多名字 use、use function/const、前导反斜杠导入。0.5.2 — 修复 trait use / 闭包 use 被误作导入锚点。0.5.1 — 修复注解 use 导入的插入点。0.5.0 — 新增 PHP 注解支持与框架分层重构。"
+change-notes = "0.5.5 — 命名参数签名高亮、弃用表扩至 46 项、行内/签名 tooltip 深化、数据表与逻辑分离。0.5.4 — 修复方括号命名空间 namespace App { } 的 use 插入点（此前落在块外）。0.5.3 — 修复导入解析边角：多名字 use、use function/const、前导反斜杠导入。0.5.2 — 修复 trait use / 闭包 use 被误作导入锚点。0.5.1 — 修复注解 use 导入的插入点。0.5.0 — 新增 PHP 注解支持与框架分层重构。"
 categories = ["languages", "tools"]
 icon = "icon.svg"
 engines.openidea = "^1.18"
