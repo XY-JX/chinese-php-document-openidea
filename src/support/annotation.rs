@@ -229,6 +229,21 @@ mod tests {
     }
 
     #[test]
+    fn first_import_lands_inside_braced_namespace() {
+        // 审核 P2：namespace App { } 的 use 必须插在 { 之后（块内）
+        let text = "<?php\nnamespace App {\n/** @Route */\nclass Demo {}\n}\n";
+        let file = php_scan::scan(text);
+        assert!(file.import_at.is_some(), "应有安全插入点");
+        let tag = php_scan::all_doc_tags(&file, text).remove(0);
+        let edits = quickfix_edits(text, &file, &tag, "Vendor\\Pkg\\Route");
+        assert_eq!(edits.len(), 1, "应生成一条 use 编辑");
+        let out = apply_edits(text, &edits);
+        // use 必须在 { 之后、class 之前
+        assert!(out.contains("namespace App {\nuse Vendor\\Pkg\\Route;"), "use 应在花括号块内：\n{out}");
+        assert!(!out.contains("<?php\nuse "), "use 不得跑到 namespace 之前：\n{out}");
+    }
+
+    #[test]
     fn closure_use_is_not_an_import_anchor() {
         let text = "<?php\nnamespace App;\n$f = function () use ($x) { };\n/** @Route */\nclass Demo {}\n";
         let file = php_scan::scan(text);

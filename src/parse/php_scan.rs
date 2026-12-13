@@ -177,8 +177,10 @@ pub fn scan(text: &str) -> PhpScan {
             i = skip_ws(b, i);
             if i < b.len() && (b[i] == b';' || b[i] == b'{') {
                 if b[i] == b'{' {
-                    // namespace X { }：作用域在 { 处入栈
+                    // namespace X { }：作用域在 { 处入栈，
+                    // use 必须插在 { 之后（块内），否则落在命名空间外。
                     pending_scope = Some(Scope::Namespace);
+                    out.import_at = Some(i + 1);
                     continue;
                 }
                 i += 1;
