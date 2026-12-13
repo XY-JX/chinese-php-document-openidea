@@ -87,20 +87,25 @@ pub fn fallback_markdown(name: &str) -> String {
     format!("**`{name}`**（暂未收录文档）\n\n[PHP 官方中文手册]({manual})")
 }
 
+/// 超全局变量条目：`(名称, 类型, 中文说明)`。
+pub type SuperglobalEntry = (&'static str, &'static str, &'static str);
+
+/// PHP 超全局变量表（数据与逻辑分离，新增项只改表）。
+pub const SUPERGLOBALS: &[SuperglobalEntry] = &[
+    ("GLOBALS", "array", "全局变量表"),
+    ("_COOKIE", "array", "HTTP Cookie"),
+    ("_ENV", "array", "环境变量"),
+    ("_FILES", "array", "上传文件"),
+    ("_GET", "array", "HTTP GET 参数"),
+    ("_POST", "array", "HTTP POST 参数"),
+    ("_REQUEST", "array", "请求参数（GET/POST/Cookie 合并）"),
+    ("_SERVER", "array", "执行环境与请求信息"),
+    ("_SESSION", "array", "会话数据"),
+];
+
 /// PHP 超全局变量简卡：类型维度与官方手册入口。
 pub fn superglobal_card(name: &str) -> Option<String> {
-    let (summary, kind) = match name {
-        "_GET" => ("HTTP GET 参数", "array"),
-        "_POST" => ("HTTP POST 参数", "array"),
-        "_COOKIE" => ("HTTP Cookie", "array"),
-        "_FILES" => ("上传文件", "array"),
-        "_ENV" => ("环境变量", "array"),
-        "_REQUEST" => ("请求参数（GET/POST/Cookie 合并）", "array"),
-        "_SERVER" => ("执行环境与请求信息", "array"),
-        "_SESSION" => ("会话数据", "array"),
-        "GLOBALS" => ("全局变量表", "array"),
-        _ => return None,
-    };
+    let (_, kind, summary) = SUPERGLOBALS.iter().find(|(n, _, _)| *n == name)?;
     let manual = "https://www.php.net/manual/zh/reserved.variables.php";
     Some(format!("**`{name}`**\n\n类型：`{kind}` · {summary}\n\n[PHP 官方中文手册]({manual})"))
 }
