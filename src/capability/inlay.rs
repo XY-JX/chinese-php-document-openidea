@@ -18,23 +18,24 @@ impl InlayHints for crate::app::ChinesePhpDocument {
         let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
 
         let mut hints = Vec::new();
-        let bytes = doc.text.as_bytes();
-        let mut i = lo;
-        while i < hi.min(bytes.len()) {
-            if bytes[i] == b'(' {
-                let mut name_end = i;
-                while name_end > 0 && (bytes[name_end - 1].is_ascii_alphanumeric() || bytes[name_end - 1] == b'_') {
-                    name_end -= 1;
-                }
-                if name_end < i {
-                    let name = &doc.text[name_end..i];
-                    if let Some(h) = hints_for_call(doc, name, i) {
-                        hints.extend(h);
-                    }
+        // 只扫代码区，跳过字符串/注释/heredoc，避免误报
+        crate::support::text::for_each_call_paren(&doc.text[..hi.min(doc.text.len())], |paren| {
+            if paren < lo {
+                return true;
+            }
+            let b = doc.text.as_bytes();
+            let mut name_end = paren;
+            while name_end > 0 && (b[name_end - 1].is_ascii_alphanumeric() || b[name_end - 1] == b'_') {
+                name_end -= 1;
+            }
+            if name_end < paren {
+                let name = &doc.text[name_end..paren];
+                if let Some(h) = hints_for_call(doc, name, paren) {
+                    hints.extend(h);
                 }
             }
-            i += 1;
-        }
+            true
+        });
         hints
     }
 }

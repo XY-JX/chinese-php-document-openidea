@@ -322,30 +322,28 @@ fn first_line_summary(markdown: &str) -> Option<String> {
 /// 扫描调用点，对弃用/移除的 PHP 内置函数给出中文警告。
 fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    let bytes = doc.text.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'(' {
-            let mut name_end = i;
-            while name_end > 0 && (bytes[name_end - 1].is_ascii_alphanumeric() || bytes[name_end - 1] == b'_') {
-                name_end -= 1;
-            }
-            if name_end < i {
-                let name = &doc.text[name_end..i];
-                if let Some(info) = crate::content::deprecated::deprecated_function(name) {
-                    out.push(
-                        Diagnostic::new(
-                            byte_range(&doc.text, name_end, i),
-                            Severity::Warning,
-                            format!("{} \u{60}{}\u{60}：{}", info.since, name, info.replacement),
-                        )
-                        .code("deprecated-function"),
-                    );
-                }
+    // 只扫代码区，跳过字符串/注释/heredoc，避免误报
+    crate::support::text::for_each_call_paren(&doc.text, |paren| {
+        let b = doc.text.as_bytes();
+        let mut name_end = paren;
+        while name_end > 0 && (b[name_end - 1].is_ascii_alphanumeric() || b[name_end - 1] == b'_') {
+            name_end -= 1;
+        }
+        if name_end < paren {
+            let name = &doc.text[name_end..paren];
+            if let Some(info) = crate::content::deprecated::deprecated_function(name) {
+                out.push(
+                    Diagnostic::new(
+                        byte_range(&doc.text, name_end, paren),
+                        Severity::Warning,
+                        format!("{} \u{60}{}\u{60}：{}", info.since, name, info.replacement),
+                    )
+                    .code("deprecated-function"),
+                );
             }
         }
-        i += 1;
-    }
+        true
+    });
     out
 }
 
@@ -420,6 +418,21 @@ mod tests {
     fn edge_builtin_completion_case_insensitive() {
         let items = builtin_completions("<?php\nSTRP", 11);
         assert!(items.iter().any(|i| i.label.starts_with("strp") || i.label.starts_with("STRP")), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn edge_deprecated_skips_strings_and_comments() {
+        // 字符串/注释里的调用不得误报
+        let doc = Document { language: "php".into(), text: "<?php\n// each($x);\n$a = \"mysql_query($sql)\";\n/* ereg($p) */\nstrlen($s);\n".into(), ..Document::default() };
+        let diags = deprecated_diagnostics(&doc);
+        assert!(diags.is_empty(), "字符串/注释内不应误报：{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn edge_deprecated_still_finds_real_calls() {
+        let doc = Document { language: "php".into(), text: "<?php\n$x = each($arr);\n".into(), ..Document::default() };
+        let diags = deprecated_diagnostics(&doc);
+        assert_eq!(diags.len(), 1);
     }
 
     #[test]
