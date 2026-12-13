@@ -70,6 +70,28 @@ pub fn parse_signature(markdown: &str) -> Option<SignatureInfo> {
     parse_signature_line(line)
 }
 
+/// 多形态内置函数的备选签名行（主形态来自文档表围栏；此处只列其他形态）。
+/// 参数名小写存储，查表大小写不敏感。
+pub const OVERLOADS: &[(&str, &[&str])] = &[
+    ("max", &["max(array $values): mixed"]),
+    ("min", &["min(array $values): mixed"]),
+    ("session_set_cookie_params", &["session_set_cookie_params(array $options): bool"]),
+    ("setcookie", &["setcookie(string $name, mixed $value = \"\", array $options): bool"]),
+    ("setrawcookie", &["setrawcookie(string $name, mixed $value = \"\", array $options): bool"]),
+    ("strtok", &["strtok(string $token): string|false"]),
+    ("strtr", &["strtr(string $string, array $replace_pairs): string"]),
+];
+
+/// 该内置函数的备选形态签名行（无则空）。
+pub fn overloads_for(name: &str) -> &'static [&'static str] {
+    let lower = name.to_ascii_lowercase();
+    OVERLOADS
+        .iter()
+        .find(|(n, _)| *n == lower)
+        .map(|(_, lines)| *lines)
+        .unwrap_or(&[])
+}
+
 /// 找到与 `open` 配对的 `)`（考虑嵌套括号与字符串）。
 fn rfind_paren_close(s: &str, open: usize) -> Option<usize> {
     let b = s.as_bytes();

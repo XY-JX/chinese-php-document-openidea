@@ -49,10 +49,16 @@ pub struct ChinesePhpDocument {
     pub(crate) scan_cache: RefCell<Option<(String, u64, u64, crate::parse::php_scan::PhpScan)>>,
     /// 分词缓存：避免每次 hover 都全文分词并分配 Token 向量（键同上）。
     pub(crate) tokens_cache: RefCell<TokensCache>,
+    /// 用户代码弃用缓存：`(类短名\0函数名)` → (构建时间, 弃用消息)。
+    pub(crate) deprecated_cache: RefCell<TtlCache>,
+    /// 项目内用法缓存：函数名 → (构建时间, 卡片段)。
+    pub(crate) usage_cache: RefCell<TtlCache>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
 type TokensCache = Option<(String, u64, u64, Vec<crate::parse::call::Token>)>;
+/// TTL 字符串缓存槽：键 → (构建时间, 值)。
+type TtlCache = HashMap<String, (std::time::Instant, Option<String>)>;
 
 /// 文本指纹（FNV-1a 64）：文档缓存键的一部分，文本一变（哪怕同字节数）必变。
 fn text_fingerprint(text: &str) -> u64 {
@@ -103,6 +109,59 @@ impl ChinesePhpDocument {
         tokens
     }
 
+    /// 项目符号是否标记弃用（`@deprecated` docblock 或 `#[\Deprecated]` 属性）。
+    /// 方法调用只认与接收者类一致的命中，裸调用只认函数；结果带 TTL 缓存。
+    pub(crate) fn userland_deprecated(
+        &self,
+        doc_path: &str,
+        name: &str,
+        preferred: Option<&str>,
+    ) -> Option<String> {
+        use std::ops::Deref;
+        let key = format!("{}\u{1}{}", preferred.unwrap_or_default().to_ascii_lowercase(), name.to_ascii_lowercase());
+        {
+            let cache = self.deprecated_cache.borrow();
+            if let Some((at, value)) = cache.deref().get(&key)
+                && at.elapsed() <= crate::support::annotation::INDEX_TTL
+            {
+                return value.clone();
+            }
+        }
+        let chosen = source::find_hits(doc_path, name, preferred, "php").into_iter().find(|hit| {
+            match preferred {
+                Some(preferred) => hit
+                    .container
+                    .as_deref()
+                    .is_some_and(|c| crate::parse::receiver::short_name(c).eq_ignore_ascii_case(preferred)),
+                None => hit.container.is_none(),
+            }
+        });
+        let value = chosen.and_then(|hit| hit.definition.deprecated);
+        let mut cache = self.deprecated_cache.borrow_mut();
+        if cache.len() >= 512 { cache.clear(); }
+        cache.insert(key, (std::time::Instant::now(), value.clone()));
+        value
+    }
+
+    /// 项目内调用样例卡片段（带 TTL 缓存）：同一符号不重复全文搜索。
+    pub(crate) fn usages_cached(&self, doc_path: &str, name: &str) -> Option<String> {
+        use std::ops::Deref;
+        let key = name.to_ascii_lowercase();
+        {
+            let cache = self.usage_cache.borrow();
+            if let Some((at, value)) = cache.deref().get(&key)
+                && at.elapsed() <= crate::support::annotation::INDEX_TTL
+            {
+                return value.clone();
+            }
+        }
+        let value = crate::content::usages::usages_block(doc_path, name);
+        let mut cache = self.usage_cache.borrow_mut();
+        if cache.len() >= 512 { cache.clear(); }
+        cache.insert(key, (std::time::Instant::now(), value.clone()));
+        value
+    }
+
     /// 「隐藏系统悬浮」开关值（带缓存）。
     pub(crate) fn hide_lsp(&self) -> bool {
         if let Some(cached) = self.hide_lsp.get() { return cached; }
@@ -122,9 +181,13 @@ impl ChinesePhpDocument {
         value
     }
 
-    /// 源码卡片入口：词法分析给出的调用/词位 → 卡片。
+    /// 源码卡片入口：词法分析给出的调用/词位 → 卡片（含项目内用法样例）。
     pub(crate) fn hover_to(&self, doc: &openidea_plugin::hover::Document, word: &call::Call, language: &str) -> Option<openidea_plugin::hover::Hover> {
         let card = self.source_card(doc, word, language)?;
+        let card = match self.usages_cached(&doc.path, &word.name) {
+            Some(usages) => format!("{card}\n\n{usages}"),
+            None => card,
+        };
         if card.len() > MAX_MARKDOWN { return None; }
         Some(openidea_plugin::hover::Hover::new(card).range(openidea_plugin::Range {
             start: openidea_plugin::text::position(&doc.text, word.start),

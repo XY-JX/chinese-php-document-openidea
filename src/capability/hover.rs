@@ -98,13 +98,15 @@ impl HoverProvider for ChinesePhpDocument {
                 Some(off) => call::analyze_at(&doc.text, off, &tokens),
                 None => call::analyze(&doc.text, at.line, at.character),
             };
-            if let Some(call) = &analysis.call
-                && let Some(markdown) = docs::pick_content(
+            if let Some(call) = &analysis.call {
+                let usages = self.usages_cached(&doc.path, &call.name);
+                if let Some(markdown) = docs::pick_content(
                     &call.name,
                     docs::document_for(&call.name),
                     docs::original_for(&call.name),
                     hide_lsp,
                     docs::is_builtin(&call.name),
+                    usages.as_deref(),
                 ) {
                     if markdown.len() > MAX_MARKDOWN { return None; }
                     return Some(Hover::new(markdown).range(Range {
@@ -112,6 +114,7 @@ impl HoverProvider for ChinesePhpDocument {
                         end: text::position(&doc.text, call.end),
                     }));
                 }
+            }
             let word = analysis.word.as_ref()?;
             // 内置常量（大小写敏感）在函数表未命中时兜底。
             if let Some(markdown) = docs::constant_content(&word.name, hide_lsp) {

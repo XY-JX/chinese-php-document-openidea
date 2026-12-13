@@ -51,24 +51,44 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.binary_search(&name).is_ok()
 }
 
+/// 注记、项目内用法与相关函数段：接在正文后、署名前（无内容时原样返回）。
+fn with_notes(name: &str, body: &str, usages: Option<&str>) -> String {
+    let mut out = body.to_string();
+    if let Some(notes) = crate::content::notes::notes_block(name) {
+        out.push_str("\n\n");
+        out.push_str(&notes);
+    }
+    if let Some(usages) = usages {
+        out.push_str("\n\n");
+        out.push_str(usages);
+    }
+    if let Some(related) = crate::content::notes::related_line(name) {
+        out.push_str("\n\n");
+        out.push_str(&related);
+    }
+    out
+}
+
 /// 内置函数/常量的正文选择：优先中文，开关开启时未翻译的显示英文原文。
 ///
-/// `hide_lsp` 为 true 时未译条目也出卡（英文原文/手册入口）；`builtin` 为内置函数时给出手册兜底。
+/// `hide_lsp` 为 true 时未译条目也出卡（英文原文/手册入口）；`builtin` 为内置函数时给出手册兜底；
+/// `usages` 为「项目内用法」段（见 `content::usages`）。
 pub fn pick_content(
     name: &str,
     zh: Option<&str>,
     en: Option<&str>,
     hide_lsp: bool,
     builtin: bool,
+    usages: Option<&str>,
 ) -> Option<String> {
     if let Some(translated) = zh {
-        return Some(format!("{translated}{ATTRIBUTION_ZH}"));
+        return Some(format!("{}{ATTRIBUTION_ZH}", with_notes(name, translated, usages)));
     }
     if !hide_lsp { return None; }
     if let Some(original) = en {
-        return Some(format!("{original}{ATTRIBUTION_EN}"));
+        return Some(format!("{}{ATTRIBUTION_EN}", with_notes(name, original, usages)));
     }
-    if builtin { return Some(fallback_markdown(name)); }
+    if builtin { return Some(with_notes(name, &fallback_markdown(name), usages)); }
     None
 }
 
@@ -140,22 +160,22 @@ mod tests {
 
     #[test]
     fn picks_chinese_first_then_english_when_hidden() {
-        assert!(pick_content("strlen", Some("中"), Some("en"), false, true).unwrap().contains("中"));
-        assert!(pick_content("strlen", None, Some("en"), true, true).unwrap().contains("en"));
-        assert!(pick_content("strlen", None, None, true, true).unwrap().contains("手册"));
-        assert!(pick_content("strlen", None, None, false, true).is_none());
+        assert!(pick_content("strlen", Some("中"), Some("en"), false, true, None).unwrap().contains("中"));
+        assert!(pick_content("strlen", None, Some("en"), true, true, None).unwrap().contains("en"));
+        assert!(pick_content("strlen", None, None, true, true, None).unwrap().contains("手册"));
+        assert!(pick_content("strlen", None, None, false, true, None).is_none());
     }
 
     #[test]
     fn fallback_shows_original_or_link_only_when_hide_enabled() {
-        let original = pick_content("array_find", None, Some("English body"), true, true).unwrap();
+        let original = pick_content("array_find", None, Some("English body"), true, true, None).unwrap();
         assert!(original.contains("未收录中文翻译"));
         assert!(original.contains("English body"));
-        assert!(pick_content("my_helper", None, Some("English body"), false, false).is_none());
-        let link = pick_content("strlen", None, None, true, true).unwrap();
+        assert!(pick_content("my_helper", None, Some("English body"), false, false, None).is_none());
+        let link = pick_content("strlen", None, None, true, true, None).unwrap();
         assert!(link.contains("暂未收录文档"));
         assert!(link.contains("https://www.php.net/manual/zh/function.strlen.php"));
-        assert!(pick_content("my_helper", None, None, true, false).is_none());
+        assert!(pick_content("my_helper", None, None, true, false, None).is_none());
     }
 
 
@@ -174,5 +194,23 @@ mod tests {
         assert!(card.contains("类型：`array`"));
         assert!(card.contains("reserved.variables.php"));
         assert!(superglobal_card("_NOT_A_SUPERGLOBAL").is_none());
+    }
+
+    #[test]
+    fn builtin_cards_append_notes_and_related() {
+        let md5 = pick_content("md5", Some("正文"), None, false, true, Some("### 项目内用法\n\n- x")).unwrap();
+        assert!(md5.contains("### 提示"), "{md5}");
+        assert!(md5.contains("**陷阱**：勿用于密码哈希"), "{md5}");
+        assert!(md5.contains("相关："), "{md5}");
+        assert!(md5.contains("`password_hash`"), "{md5}");
+        assert!(md5.contains("### 项目内用法"), "{md5}");
+        assert!(
+            md5.find("### 提示").unwrap() < md5.find("### 项目内用法").unwrap()
+                && md5.find("### 项目内用法").unwrap() < md5.find("PHP 手册中文译本").unwrap(),
+            "提示 → 用法 → 署名 的顺序"
+        );
+        let plain = pick_content("strval", Some("正文"), None, false, true, None).unwrap();
+        assert!(!plain.contains("### 提示"), "无注记函数不加提示段：{plain}");
+        assert!(!plain.contains("相关："), "{plain}");
     }
 }

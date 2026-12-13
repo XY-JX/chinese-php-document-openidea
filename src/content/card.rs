@@ -26,6 +26,10 @@ pub fn render_source_block(
     };
     parts.push(format!("```{language}\n{body}\n```"));
     parts.push("---".to_string());
+    if let Some(message) = &definition.deprecated {
+        let line = if message.is_empty() { "**已弃用**".to_string() } else { format!("**已弃用**：{message}") };
+        parts.push(line);
+    }
     if let Some(doc) = &definition.doc {
         let mut paragraphs = doc.summary.split("\n\n").map(str::trim).filter(|p| !p.is_empty());
         if let Some(title) = paragraphs.next() {
@@ -78,6 +82,7 @@ mod tests {
                 returns: Some(("Response".to_string(), "响应体".to_string())),
                 extra: vec!["@see apiOk()".to_string()],
             }),
+            deprecated: None,
         };
         let rendered = render_source_block(
             &Some("app\\functions".to_string()), &definition, "app/functions.php", "D:/proj/app/functions.php", "php");
@@ -100,10 +105,29 @@ mod tests {
                 returns: None,
                 extra: vec![],
             }),
+            deprecated: None,
         };
         let rendered = render_source_block(&None, &definition, "a.php", "D:/proj/a.php", "php");
         assert!(!rendered.contains("### 参数"));
         assert!(!rendered.contains("### 返回值"));
         assert!(rendered.contains("参数：`mixed $x`"));
+    }
+
+    #[test]
+    fn source_card_marks_deprecated_definitions() {
+        let definition = Definition {
+            signature: "function legacySend()".to_string(),
+            doc: None,
+            deprecated: Some("用 newSend()".to_string()),
+        };
+        let rendered = render_source_block(&None, &definition, "a.php", "D:/proj/a.php", "php");
+        assert!(rendered.contains("**已弃用**：用 newSend()"), "{rendered}");
+        let bare = Definition {
+            signature: "function legacySend()".to_string(),
+            doc: None,
+            deprecated: Some(String::new()),
+        };
+        let rendered = render_source_block(&None, &bare, "a.php", "D:/proj/a.php", "php");
+        assert!(rendered.contains("**已弃用**"), "{rendered}");
     }
 }

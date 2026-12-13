@@ -7,12 +7,6 @@ use openidea_plugin::{Position, text};
 use crate::content::signature::{self, SignatureInfo};
 use crate::parse::source_docs;
 
-/// 从文档 Markdown 构造签名帮助。
-pub fn signature_help_for(markdown: &str) -> Option<SignatureHelp> {
-    let info = signature::parse_signature(markdown)?;
-    Some(build_help(&info))
-}
-
 /// 从已解析签名构造签名帮助。
 pub fn signature_help_for_info(info: &SignatureInfo) -> Option<SignatureHelp> {
     Some(build_help(info))
@@ -104,11 +98,12 @@ pub fn with_param_docs(mut help: SignatureHelp, doc_params: &[(String, String)])
     }
     help
 }
-/// 在光标处算出当前激活的参数下标，写入 SignatureHelp。
+/// 在光标处算出当前激活的参数下标，写入 SignatureHelp（作用于当前激活的形态）。
 ///
 /// 传入 named 时优先按命名参数匹配形参名（PHP 8+ foo(name: $x)），匹配不到再按位置。
 pub fn with_active_param(mut help: SignatureHelp, arg_index: u32, named: Option<&str>) -> SignatureHelp {
-    if let Some(sig) = help.signatures.first_mut() {
+    let active = help.active_signature as usize;
+    if let Some(sig) = help.signatures.get_mut(active) {
         let n = sig.parameters.len() as u32;
         let by_name = named.and_then(|want| {
             sig.parameters.iter().position(|p| match &p.label {
@@ -126,17 +121,44 @@ pub fn with_active_param(mut help: SignatureHelp, arg_index: u32, named: Option<
     help
 }
 
+/// 按已输入实参数选激活形态：优先「光标正落在该形态最后一个参数上」的精确匹配，
+/// 否则取第一个还能容纳的形态（主形态在前）；变参视为总能容纳。
+fn pick_active(infos: &[SignatureInfo], arg_index: u32) -> u32 {
+    let fits = |info: &SignatureInfo| {
+        let total = info.params.len() as u32;
+        info.params.iter().any(|p| p.type_hint.contains("...")) || total > arg_index
+    };
+    let exact = infos
+        .iter()
+        .position(|info| info.params.len() as u32 == arg_index + 1 && fits(info));
+    exact.or_else(|| infos.iter().position(fits)).unwrap_or(0) as u32
+}
+
 /// 签名帮助入口：内置函数 → 项目自定义函数。
 pub fn builtin_signature_help(doc: &Document, at: Position) -> Option<SignatureHelp> {
     let cursor = text::offset(&doc.text, at)?;
     let (name_start, _paren, arg_idx, named) = signature::active_call_arg(&doc.text, cursor)?;
     let name = &doc.text[name_start..doc.text[name_start..].find('(').map(|r| name_start + r)?];
     let name = name.trim();
-    // 1. 内置函数文档表
+    // 1. 内置函数文档表（多形态：主形态 + OVERLOADS 备选，按实参下标择优）
     if let Some(markdown) = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name))
-        && let Some(help) = signature_help_for(markdown) {
-            return Some(with_active_param(help, arg_idx as u32, named.as_deref()));
+        && let Some(canonical) = signature::parse_signature(markdown)
+    {
+        let mut infos = vec![canonical];
+        for line in signature::overloads_for(name) {
+            if let Some(info) = signature::parse_signature_line(line) {
+                infos.push(info);
+            }
         }
+        let active = pick_active(&infos, arg_idx as u32);
+        let signatures: Vec<Signature> = infos
+            .iter()
+            .filter_map(signature_help_for_info)
+            .flat_map(|h| h.signatures)
+            .collect();
+        let help = SignatureHelp { signatures, active_signature: active, active_parameter: 0 };
+        return Some(with_active_param(help, arg_idx as u32, named.as_deref()));
+    }
     // 2. 项目自定义函数（当前文档或符号索引）
     if let Some(def) = source_docs::extract_definition_for(&doc.text, name, "php")
         .or_else(|| crate::content::source::find_definition(&doc.path, name, None, "php"))
@@ -211,5 +233,39 @@ mod tests {
         let at = Position { line: 2, character: 8 };
         let help = builtin_signature_help(&doc, at).expect("内置函数应有签名帮助");
         assert!(help.signatures[0].label.contains("string $string"), "应是内置 strlen 的签名：{}", help.signatures[0].label);
+    }
+
+    #[test]
+    fn builtin_overloads_list_alternate_forms_and_activate_by_arity() {
+        // strtr：两参形态（映射表）是备选；光标在第 2 个实参上恰好是它的末位 → 激活备选
+        let doc = document("<?php\nstrtr($s, $x);\n");
+        let at = Position { line: 1, character: 12 };
+        let help = builtin_signature_help(&doc, at).expect("strtr 应有签名帮助");
+        assert_eq!(help.signatures.len(), 2, "{:?}", help.signatures.iter().map(|s| &s.label).collect::<Vec<_>>());
+        assert!(help.signatures[0].label.contains("string $from"), "{}", help.signatures[0].label);
+        assert!(help.signatures[1].label.contains("array $replace_pairs"), "{}", help.signatures[1].label);
+        assert_eq!(help.active_signature, 1, "两参形态精确匹配末位实参");
+
+        // strtok：单参续用形态 vs 双参初始化形态
+        let doc = document("<?php\nstrtok($next);\n");
+        let at = Position { line: 1, character: 12 };
+        let help = builtin_signature_help(&doc, at).unwrap();
+        assert_eq!(help.signatures.len(), 2);
+        assert_eq!(help.active_signature, 1, "单参调用 → 一参续用形态");
+
+        let doc = document("<?php\nstrtok($s, $tok);\n");
+        let at = Position { line: 1, character: 15 };
+        let help = builtin_signature_help(&doc, at).unwrap();
+        assert_eq!(help.active_signature, 0, "双参调用 → 主形态");
+    }
+
+    #[test]
+    fn builtin_variadic_form_stays_active_for_extra_args() {
+        // max(…$values) 变参形态总能容纳；数组形态只接 1 个实参
+        let doc = document("<?php\nmax(1, 2);\n");
+        let at = Position { line: 1, character: 8 };
+        let help = builtin_signature_help(&doc, at).unwrap();
+        assert_eq!(help.signatures.len(), 2);
+        assert_eq!(help.active_signature, 0, "第二个实参上仍是变参主形态");
     }
 }

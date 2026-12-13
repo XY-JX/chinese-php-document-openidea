@@ -137,6 +137,47 @@ impl ChinesePhpDocument {
         let at = php_scan::function_at(&text, name)?;
         Some(Location { path, range: byte_range(&text, at, at + name.len()) })
     }
+    /// 用户代码弃用调用：项目符号带 `@deprecated` docblock 或 `#[\Deprecated]` 属性时警告。
+    /// 有接收者的方法调用须解析出类名才报；裸调用只认函数，避免同名误报。
+    pub(crate) fn userland_deprecated_diagnostics(&self, doc: &Document) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        crate::support::text::for_each_call_paren(&doc.text, |paren| {
+            let Some((name_end, name)) = callee_name(&doc.text, paren) else { return true };
+            // 内置弃用表已报过；关键字/语言结构不查项目符号
+            if crate::content::deprecated::deprecated_function(name).is_some() {
+                return true;
+            }
+            let lower = name.to_ascii_lowercase();
+            if crate::app::PHP_KEYWORDS.contains(&lower.as_str()) {
+                return true;
+            }
+            let receiver = crate::parse::receiver::receiver_before(&doc.text, name_end);
+            let preferred = receiver
+                .as_ref()
+                .and_then(|it| crate::parse::receiver::resolve_class(&doc.text, name_end, it));
+            // 解析不出接收者类时宁可漏报不误报
+            if receiver.is_some() && preferred.is_none() {
+                return true;
+            }
+            if let Some(message) = self.userland_deprecated(&doc.path, name, preferred.as_deref()) {
+                let label = match preferred.as_deref() {
+                    Some(class) => format!("{class}::{name}()"),
+                    None => format!("{name}()"),
+                };
+                let text = if message.is_empty() {
+                    format!("已弃用 \u{60}{label}\u{60}")
+                } else {
+                    format!("已弃用 \u{60}{label}\u{60}：{message}")
+                };
+                out.push(
+                    Diagnostic::new(byte_range(&doc.text, name_end, paren), Severity::Warning, text)
+                        .code("deprecated-function"),
+                );
+            }
+            true
+        });
+        out
+    }
 }
 
 impl Providers for ChinesePhpDocument {
@@ -248,6 +289,8 @@ impl DiagnosticsProvider for ChinesePhpDocument {
         let mut out = Vec::new();
         // 弃用/移除函数警告（与注解无关，总在跑）
         out.extend(deprecated_diagnostics(doc));
+        // 用户代码弃用（@deprecated docblock / #[\Deprecated] 属性）
+        out.extend(self.userland_deprecated_diagnostics(doc));
         self.ensure_annotation_index(&doc.path);
         // 项目里一个注解类都没有，说明不用注解，别刷注解警告。
         if self.annotations.borrow().is_empty() {
@@ -320,27 +363,31 @@ fn first_line_summary(markdown: &str) -> Option<String> {
 }
 
 /// 扫描调用点，对弃用/移除的 PHP 内置函数给出中文警告。
+/// 调用括号前的被调名（`(` 前连续标识符字符）：(名字起始偏移, 名字)。
+fn callee_name(text: &str, paren: usize) -> Option<(usize, &str)> {
+    let b = text.as_bytes();
+    let mut name_end = paren;
+    while name_end > 0 && (b[name_end - 1].is_ascii_alphanumeric() || b[name_end - 1] == b'_') {
+        name_end -= 1;
+    }
+    (name_end < paren).then_some((name_end, &text[name_end..paren]))
+}
+
 fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     // 只扫代码区，跳过字符串/注释/heredoc，避免误报
     crate::support::text::for_each_call_paren(&doc.text, |paren| {
-        let b = doc.text.as_bytes();
-        let mut name_end = paren;
-        while name_end > 0 && (b[name_end - 1].is_ascii_alphanumeric() || b[name_end - 1] == b'_') {
-            name_end -= 1;
-        }
-        if name_end < paren {
-            let name = &doc.text[name_end..paren];
-            if let Some(info) = crate::content::deprecated::deprecated_function(name) {
-                out.push(
-                    Diagnostic::new(
-                        byte_range(&doc.text, name_end, paren),
-                        Severity::Warning,
-                        format!("{} \u{60}{}\u{60}：{}", info.since, name, info.replacement),
-                    )
-                    .code("deprecated-function"),
-                );
-            }
+        if let Some((name_end, name)) = callee_name(&doc.text, paren)
+            && let Some(info) = crate::content::deprecated::deprecated_function(name)
+        {
+            out.push(
+                Diagnostic::new(
+                    byte_range(&doc.text, name_end, paren),
+                    Severity::Warning,
+                    format!("{} \u{60}{}\u{60}：{}", info.since, name, info.replacement),
+                )
+                .code("deprecated-function"),
+            );
         }
         true
     });
@@ -524,6 +571,114 @@ mod tests {
         assert!(out1.contains("namespace App;\nuse Vendor\\Pkg\\Route;"), "v1：use 应在 namespace 之后：\n{out1}");
         assert!(out2.contains("namespace App {\nuse Vendor\\Pkg\\Route;"), "v2：use 应在花括号块内：\n{out2}");
         assert!(!out2.contains("namespace App \nuse"), "v2：use 不得插在 namespace 与左花括号之间：\n{out2}");
+    }
+
+    /// 项目符号 fixture：`@deprecated` 的 legacySend、`#[\Deprecated]` 的 oldSend、
+    /// 类 Greeter 里 `@deprecated` 的 greet。
+    fn seed_deprecated_project(mock: &openidea_plugin::mock::MockHost) {
+        mock.add_file(
+            "src/Legacy.php",
+            "<?php\n\
+             /**\n\
+              * 发验证码。\n\
+              * @deprecated 用 newSend()\n\
+              */\n\
+             function legacySend() {}\n\
+             \n\
+             #[\\Deprecated(\"改用 send2()\")]\n\
+             function oldSend() {}\n\
+             \n\
+             class Greeter {\n\
+                 /** @deprecated 用 greet2() */\n\
+                 public function greet() {}\n\
+             }\n",
+        );
+        let loc = |line: u32| Location {
+            path: "/project/src/Legacy.php".into(),
+            range: openidea_plugin::Range::new(
+                openidea_plugin::Position::new(line, 0),
+                openidea_plugin::Position::new(line, 1),
+            ),
+        };
+        mock.set_symbols(
+            "/project",
+            vec![
+                openidea_plugin::SymbolInfo {
+                    name: "legacySend".into(),
+                    kind: "function".into(),
+                    container: None,
+                    location: loc(5),
+                },
+                openidea_plugin::SymbolInfo {
+                    name: "oldSend".into(),
+                    kind: "function".into(),
+                    container: None,
+                    location: loc(8),
+                },
+                openidea_plugin::SymbolInfo {
+                    name: "greet".into(),
+                    kind: "method".into(),
+                    container: Some("Greeter".into()),
+                    location: loc(13),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn userland_deprecated_bare_calls_warn_with_message() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_deprecated_project(&mock);
+        let mut app = ChinesePhpDocument::default();
+        let doc = Document {
+            path: "/project/use.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\nlegacySend();\noldSend();\neach($x);\n".into(),
+        };
+        let diags = app.diagnostics(&doc);
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(diags.len(), 3, "{messages:?}");
+        assert!(
+            diags.iter().any(|d| d.message.contains("legacySend") && d.message.contains("用 newSend()")),
+            "{messages:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.message.contains("oldSend") && d.message.contains("改用 send2()")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn userland_deprecated_method_calls_match_receiver_class() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_deprecated_project(&mock);
+        let mut app = ChinesePhpDocument::default();
+        let doc = Document {
+            path: "/project/use.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\nGreeter::greet();\n".into(),
+        };
+        let diags = app.diagnostics(&doc);
+        assert_eq!(diags.len(), 1, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
+        assert!(diags[0].message.contains("Greeter::greet()"), "{}", diags[0].message);
+        assert!(diags[0].message.contains("用 greet2()"), "{}", diags[0].message);
+    }
+
+    #[test]
+    fn userland_deprecated_skips_unresolvable_receivers() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_deprecated_project(&mock);
+        let mut app = ChinesePhpDocument::default();
+        // $x 无类型提示，接收者解析不出：宁可漏报不误报
+        let doc = Document {
+            path: "/project/use.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\n$x->greet();\n".into(),
+        };
+        assert!(app.diagnostics(&doc).is_empty(), "接收者解析不出时不应误报");
     }
 }
 

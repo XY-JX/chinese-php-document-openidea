@@ -4,6 +4,8 @@
 pub struct Definition {
     pub signature: String,
     pub doc: Option<DocComment>,
+    /// 弃用标记：`#[\Deprecated]` 属性或 docblock `@deprecated`（有消息则为消息文本）。
+    pub deprecated: Option<String>,
 }
 
 /// 结构化 docblock：一句话标题 + 参数列表 + 返回 + 其余标注。
@@ -186,6 +188,54 @@ pub fn parse_docblock(raw: &[String]) -> DocComment {
     DocComment { summary: paragraphs.join("\n\n"), params, returns, extra }
 }
 
+/// `#[\Deprecated]` / `#[Deprecated(…)]` 属性行 → 消息（无消息为空串）；非该属性返回 `None`。
+fn deprecated_attribute(line: &str) -> Option<String> {
+    let inner = line.trim().strip_prefix("#[")?.strip_suffix(']')?.trim();
+    let inner = inner.trim_start_matches('\\').trim_start();
+    let after = inner.strip_prefix("Deprecated")?;
+    // 名字必须在此结束：`#[DeprecatedHandler]` 之类不算。
+    if !after.is_empty() && !after.starts_with('(') && !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(first_quoted(after))
+}
+
+/// 括号参数里的第一个引号串（`message: "…"` 或位置参数 `"…"`），没有则空串。
+fn first_quoted(after: &str) -> String {
+    for quote in ['"', '\''] {
+        if let Some(start) = after.find(quote) {
+            let rest = &after[start + quote.len_utf8()..];
+            if let Some(end) = rest.find(quote) {
+                return rest[..end].to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 签名行上方的弃用信息：`#[\Deprecated]` 属性优先，其次 docblock 的 `@deprecated` 行。
+fn deprecated_above(lines: &[&str], index: usize, doc: &Option<DocComment>) -> Option<String> {
+    let mut i = index;
+    while i > 0 {
+        let previous = lines[i - 1].trim();
+        if previous.is_empty() {
+            i -= 1;
+            continue;
+        }
+        if let Some(message) = deprecated_attribute(previous) {
+            return Some(message);
+        }
+        if previous.starts_with("#[") {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    let extra = &doc.as_ref()?.extra;
+    let line = extra.iter().find(|line| line.trim().to_ascii_lowercase().starts_with("@deprecated"))?;
+    Some(line.trim()["@deprecated".len()..].trim().to_string())
+}
+
 /// 提取 `name` 的第一条定义（签名行 + 紧邻 docblock）。
 pub fn extract_definition(source: &str, name: &str) -> Option<Definition> {
     if name.is_empty() || name.len() > 128 { return None; }
@@ -194,7 +244,8 @@ pub fn extract_definition(source: &str, name: &str) -> Option<Definition> {
         if !is_definition_line(line, name) { continue; }
         let signature = line.trim().trim_end_matches('{').trim_end().to_string();
         let doc = docblock_lines(&lines, index).map(|raw| parse_docblock(&raw));
-        return Some(Definition { signature, doc });
+        let deprecated = deprecated_above(&lines, index, &doc);
+        return Some(Definition { signature, doc, deprecated });
     }
     None
 }
@@ -208,7 +259,7 @@ pub fn extract_definition_for(source: &str, name: &str, language: &str) -> Optio
         if !is_generic_definition(line, name) { continue; }
         let signature = line.trim().trim_end_matches('{').trim_end().to_string();
         let doc = generic_doc(&lines, index, language).map(|text| raw_doc(&text));
-        return Some(Definition { signature, doc });
+        return Some(Definition { signature, doc, deprecated: None });
     }
     None
 }
@@ -508,5 +559,34 @@ mod tests {
         let def = extract_definition_for(rust, "send_code", "rust").unwrap();
         assert_eq!(def.signature, "pub fn send_code(to: &str) -> Result<(), Error>");
         assert!(def.doc.unwrap().summary.starts_with("发送验证码。"));
+    }
+
+    #[test]
+    fn deprecated_attribute_and_docblock_are_detected() {
+        let source = "<?php\n/**\n * 发验证码。\n * @deprecated 用 newSend()\n */\nfunction legacySend() {}\n";
+        let def = extract_definition(source, "legacySend").unwrap();
+        assert_eq!(def.deprecated.as_deref(), Some("用 newSend()"));
+
+        let source = "<?php\n#[\\Deprecated(\"改用 send2()\")]\nfunction oldSend() {}\n";
+        let def = extract_definition(source, "oldSend").unwrap();
+        assert_eq!(def.deprecated.as_deref(), Some("改用 send2()"));
+
+        let source = "<?php\n#[\\Deprecated]\nfunction bareOld() {}\n";
+        let def = extract_definition(source, "bareOld").unwrap();
+        assert_eq!(def.deprecated.as_deref(), Some(""), "无消息属性应为空串");
+
+        let source = "<?php\nfunction freshFn() {}\n";
+        assert!(extract_definition(source, "freshFn").unwrap().deprecated.is_none());
+    }
+
+    #[test]
+    fn deprecated_attribute_precedes_docblock_and_ignores_other_attributes() {
+        let source = "<?php\n/**\n * @deprecated 文档块说的\n */\n#[\\Deprecated(message: \"属性说的\")]\n#[Other]\nfunction oldSend() {}\n";
+        let def = extract_definition(source, "oldSend").unwrap();
+        assert_eq!(def.deprecated.as_deref(), Some("属性说的"), "属性优先于 docblock");
+
+        let source = "<?php\n#[DeprecatedHandler]\nfunction notDeprecated() {}\n";
+        let def = extract_definition(source, "notDeprecated").unwrap();
+        assert!(def.deprecated.is_none(), "名字前缀相同的其他属性不算弃用");
     }
 }
