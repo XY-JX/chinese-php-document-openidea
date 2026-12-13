@@ -23,8 +23,8 @@ fn byte_offset(source: &str, line: u32, character: u32) -> Option<usize> {
     (column == character).then_some(start + text.len())
 }
 
-#[derive(Debug)]
-struct Token { start: usize, end: usize, word: bool }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Token { pub(crate) start: usize, pub(crate) end: usize, pub(crate) word: bool }
 
 fn identifier(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' || b >= 128 }
 
@@ -54,7 +54,7 @@ fn heredoc_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-fn tokens(source: &str) -> Vec<Token> {
+pub(crate) fn tokenize(source: &str) -> Vec<Token> {
     let bytes = source.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -144,7 +144,12 @@ pub fn analyze(source: &str, line: u32, character: u32) -> Analysis {
     let Some(offset) = byte_offset(source, line, character) else {
         return Analysis { call: None, word: None };
     };
-    let tokens = tokens(source);
+    let tokens = tokenize(source);
+    analyze_at(source, offset, &tokens)
+}
+
+/// 用已分词结果定位调用/标识符（供缓存复用，避免重复全文分词）。
+pub fn analyze_at(source: &str, offset: usize, tokens: &[Token]) -> Analysis {
     let word = tokens.iter()
         .find(|t| t.start <= offset && offset < t.end && t.word)
         .and_then(|t| word_from(source, t))
@@ -153,7 +158,7 @@ pub fn analyze(source: &str, line: u32, character: u32) -> Analysis {
             let token = tokens.iter().find(|t| t.start <= offset && offset < t.end && !t.word)?;
             identifier_in_span(source, token.start, token.end, offset)
         });
-    let call = function_call_at(&tokens, source, offset);
+    let call = function_call_at(tokens, source, offset);
     Analysis { call, word }
 }
 

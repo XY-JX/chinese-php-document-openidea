@@ -1,4 +1,4 @@
-﻿//! PHP 源码的轻量词法扫描（只服务本插件的注解支持）。
+//! PHP 源码的轻量词法扫描（只服务本插件的注解支持）。
 //!
 //! 自研单遍状态机：跳过字符串 / heredoc / 注释（docblock 除外），抽出
 //! 命名空间、`use` 导入、类声明与 docblock 里的 `@Name` 引用。不是完整
@@ -806,11 +806,14 @@ pub fn unquote(s: &str) -> Option<String> {
 /// 廉价判定光标是否在 docblock 内（不全文扫描，供悬浮热路径前置过滤）。
 ///
 /// 向前找最近的 /** 与 */ ：/** 在 */ 之后（或没有 */）则在 docblock 内。
+///
+/// 只回看 4 KiB 窗口（docblock 通常很小），把热路径从 O(n) 降到 O(窗口)。
 /// 字符串里的伪 docblock 可能误判为「在内」，但不会漏判——误判只多走一次
-/// 完整解析，不影响正确性；漏判才会丢功能。
+/// 完整解析，不影响正确性；漏判才会丢功能（超大 docblock >4KiB 时）。
 pub fn cursor_in_docblock(text: &str, cursor: usize) -> bool {
     let end = cursor.min(text.len());
-    let before = &text[..end];
+    let start = end.saturating_sub(4096);
+    let before = &text[start..end];
     let open = before.rfind("/**");
     let close = before.rfind("*/");
     match (open, close) {

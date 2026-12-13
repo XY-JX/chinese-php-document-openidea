@@ -91,7 +91,13 @@ impl HoverProvider for ChinesePhpDocument {
             }
         let hide_lsp = self.hide_lsp();
         if doc.language == "php" {
-            let analysis = call::analyze(&doc.text, at.line, at.character);
+            // 用缓存分词，避免每次 hover 都全文 tokenize
+            let tokens = self.cached_tokens(doc);
+            let offset = text::offset(&doc.text, at);
+            let analysis = match offset {
+                Some(off) => call::analyze_at(&doc.text, off, &tokens),
+                None => call::analyze(&doc.text, at.line, at.character),
+            };
             if let Some(call) = &analysis.call
                 && let Some(markdown) = docs::pick_content(
                     &call.name,

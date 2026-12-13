@@ -47,6 +47,8 @@ pub struct ChinesePhpDocument {
     /// 文档扫描缓存：同一文档同一内容不重复全文扫描（悬浮热路径）。
     /// 键为 (path, 文本长度)，内容变了长度多半也变；长度相同则复用。
     pub(crate) scan_cache: RefCell<Option<(String, usize, crate::parse::php_scan::PhpScan)>>,
+    /// 分词缓存：避免每次 hover 都全文分词并分配 Token 向量。
+    pub(crate) tokens_cache: RefCell<Option<(String, usize, Vec<crate::parse::call::Token>)>>,
 }
 
 impl ChinesePhpDocument {
@@ -65,6 +67,23 @@ impl ChinesePhpDocument {
         let scan = crate::parse::php_scan::scan(&doc.text);
         *self.scan_cache.borrow_mut() = Some((doc.path.clone(), doc.text.len(), scan.clone()));
         scan
+    }
+
+    /// 取文档的分词结果（带缓存）：同一文档同一长度不重复全文分词。
+    pub(crate) fn cached_tokens(&self, doc: &openidea_plugin::hover::Document) -> Vec<crate::parse::call::Token> {
+        use std::ops::Deref;
+        {
+            let cache = self.tokens_cache.borrow();
+            if let Some((path, len, tokens)) = cache.deref()
+                && *len == doc.text.len()
+                && path == &doc.path
+            {
+                return tokens.clone();
+            }
+        }
+        let tokens = crate::parse::call::tokenize(&doc.text);
+        *self.tokens_cache.borrow_mut() = Some((doc.path.clone(), doc.text.len(), tokens.clone()));
+        tokens
     }
 
     /// 「隐藏系统悬浮」开关值（带缓存）。
@@ -112,6 +131,7 @@ impl Plugin for ChinesePhpDocument {
                     self.hide_lsp.set(None);
                     self.source_cache.borrow_mut().clear();
                     self.scan_cache.borrow_mut().take();
+                    self.tokens_cache.borrow_mut().take();
                     sync_all(Some(ctx));
                 }
         }
