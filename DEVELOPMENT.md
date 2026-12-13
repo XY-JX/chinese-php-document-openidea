@@ -1,14 +1,14 @@
 # OpenIDEA 插件开发指南（AI 协作版）
 
-> 本项目（PHP 中文文档悬浮插件）的开发经验沉淀：OpenIDEA 插件模型的关键事实、本项目架构与规范、数据管线、发布纪律与踩坑录。
+> 本项目（PHP 中文助手）的开发经验沉淀：OpenIDEA 插件模型的关键事实、本项目架构与规范、数据管线、发布纪律与踩坑录。
 > 供人类开发者与 AI 编码代理共用——**动手改代码前先读完本文**，能避开绝大多数已知的坑。
 
 ## 1. 项目速览
 
 | | |
 |---|---|
-| 定位 | PHP 内置函数离线中文文档悬浮 + 注解支持（补全/跳转/悬停/快速修复/诊断）；开关打开后隐藏语言服务器的英文悬浮，框架/自定义符号改从项目源码生成卡片 |
-| 形态 | OpenIDEA 原生 WebAssembly 插件（Rust SDK → `wasm32-wasip2`），包名 `xy-jx.chinese-php-document`（市场发布者前缀） |
+| 定位 | PHP 中文助手：内置函数中文文档悬浮与补全、中文签名帮助、注解支持（补全/跳转/悬停/快速修复/诊断/reindex）、弃用函数诊断、行内参数名提示、PHPDoc 片段、源码卡片、翻译覆盖率状态栏 |
+| 形态 | OpenIDEA 原生 WebAssembly 插件（Rust SDK → `wasm32-wasip2`），包名 `xy-jx.chinese-php-document`（市场发布者前缀），显示名「PHP 中文助手」 |
 | 数据 | 中文：`php/doc-zh`（官方译本）；英文原文兜底：`php/doc-en`；均固定提交 + SHA-256 校验 |
 | 构建 | Node.js 20+（数据管线）+ Rust stable（WASM）；CI 全托管，产物 `.oiplugin` |
 | 版本 | `plugin.toml` / `Cargo.toml` / `package.json` / `Cargo.lock` **四源必须一致**（见 §5） |
@@ -17,17 +17,22 @@
 plugin.toml                     清单：能力、providers（5 种）、reindex 命令、settings schema
 settings.schema.json            设置项 hideLspHover（默认 false）
 icon.svg                        插件图标（≤16 KiB，官方净化）
-src/lib.rs                      入口：mod 声明 + register_plugin!（14 行）
-src/app.rs                      核心状态、Plugin 生命周期、设置同步
+snippets/php.json               PHPDoc/类/函数 中文占位片段（contributes.snippets）
+src/lib.rs                      入口：mod 声明 + register_plugin!（providers/hover/diagnostics/language_features/inlay_hints）
+src/app.rs                      核心状态、Plugin 生命周期、设置同步、翻译覆盖率状态栏
 src/capability/                 能力层（SDK trait 实现）
   hover.rs                      悬浮编排：注解 → 内置文档 → 常量/超全局 → 源码卡
-  providers.rs                  补全 / 跳转定义 / 代码动作 / 诊断 + 注解定位
+  providers.rs                  补全（注解 + 内置函数）/ 跳转 / 代码动作 / 诊断（注解 + 弃用函数）
+  signature.rs                  中文签名帮助（signature-help）
+  inlay.rs                      行内参数名提示（inlay-hints）
 src/content/                    内容生成层
-  docs.rs                       文档表封装（include!）+ 内容选择
+  docs.rs                       文档表封装（include!）+ 内容选择 + 翻译计数
   card.rs                       卡片渲染（签名→摘要→参数→来源）
-  source.rs                     源码卡片查询（项目符号索引）
+  source.rs                     源码卡片查询（项目符号索引 + vendor 兜底）
+  signature.rs                  签名解析（参数名/类型/默认值 + 调用点参数定位）
+  deprecated.rs                 弃用/移除函数表（诊断 + 中文替代建议）
 src/parse/                      解析层
-  php_scan.rs                   PHP 词法扫描（命名空间/use/类/docblock 注解）
+  php_scan.rs                   PHP 词法扫描（命名空间/use/类/docblock 注解 + 作用域跟踪）
   call.rs                       PHP 调用点识别（一次分词给出函数调用与任意标识符）
   receiver.rs                   接收者消歧：$x->/Foo::/$this-> → 类短名
   source_docs.rs                定义行 + docblock 结构化解析（摘要/参数/返回/标注）
@@ -40,6 +45,7 @@ scripts/build-docs.mjs          DocBook → Markdown 双表（中文 + 英文原
 scripts/refentry.mjs            refentry 渲染器（签名/章节/参见/xi:include）
 scripts/entities.mjs            实体展开（DTD 与 XML 两种定义风格）
 scripts/release-version.mjs     四源版本校验（CI 第一步）
+scripts/prerelease.mjs          发布前一键检查（8 项，全绿才打 tag）
 data/                           生成物：functions.rs、functions_en.rs、builtins.rs（gitignore）
 ```
 
@@ -318,7 +324,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 - **纯逻辑必测**：`support/settings_sync`（18 项：TOML 增删/备份还原/幂等/等价写法/畸形输入拒写）、`parse/php_scan`（9 项：扫描/导入/注解/参数）、`parse/call`（8 项）、`parse/source_docs`（13 项 docblock 结构）、`parse/receiver`（三种解析）、`refentry`（布局与 xi:include）、`release-version`（四源一致性）。
 - **能力层集成测**：`capability/hover`（含 MockHost 的悬浮路径）、`content/card`（卡片渲染）、`content/docs`（表完整性/内容选择/常量/超全局）、`support/annotation`（导入判定 + **编辑应用回归**：首次导入/已有 use 对照/无安全点拒写）。
 - **真实数据断言**：`cargo test` 校验双表有序、代表函数含中文且签名置顶、内置名单规模、署名存在。
-- **当前规模**：67 项（`cargo test`）+ 23 项（`npm test`），分层就近放置。
+- **当前规模**：87 项（`cargo test`）+ 23 项（`npm test`），分层就近放置。
 - **IDE 手工清单**（发版前）：内置函数中文卡片（`strlen`/`json_encode`）；未翻译内置显示英文原文；自定义函数卡片含参数描述与返回值；同名方法按接收者消歧；注解补全/跳转/悬停/快速修复/未知警告；reindex 命令；开关切换后重开项目生效；来源链接可点击。
 
 ## 8. AI 协作约定
