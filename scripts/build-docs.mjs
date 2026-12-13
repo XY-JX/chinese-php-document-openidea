@@ -34,12 +34,18 @@ async function collectFiles(directory, predicate) {
   return paths.sort();
 }
 
-const zhEntFiles = ['extensions.ent', 'language-defs.ent', 'language-snippets.ent'];
+// 实体定义随上游布局演进（根级 extensions.ent / language-defs.ent → entities/*.ent），
+// 一律收集树内全部 *.ent（根级、entities/、扩展级 reference/*/entities/），后者按文件序覆盖。
 const zhTexts = [];
-for (const name of zhEntFiles) zhTexts.push(await readFile(path.join(root, name), 'utf8'));
+for (const file of await collectFiles(root, name => name.endsWith('.ent'))) {
+  zhTexts.push(await readFile(file, 'utf8'));
+}
+
 const enTexts = [];
 if (values['en-entities']) {
-  for (const name of (await readdir(path.resolve(values['en-entities']))).sort()) {
+  // 兜底快照（legacy-*）的实体先加载，新版同名实体覆盖之。
+  const enEntNames = (await readdir(path.resolve(values['en-entities']))).sort();
+  for (const name of [...enEntNames.filter(n => n.startsWith('legacy-')), ...enEntNames.filter(n => !n.startsWith('legacy-'))]) {
     if (name.endsWith('.ent')) enTexts.push(await readFile(path.join(values['en-entities'], name), 'utf8'));
   }
 }

@@ -353,7 +353,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 1. **先读本文与 README/NOTICE**，再动代码；OpenIDEA 行为疑问先查 §2 事实清单，再查官方文档（openidea.sh/zh/plugins/*），不要凭感觉调 API。
 2. **每处行为改动带测试**；跑 `npm test` + `cargo test`（含数据构建）全绿才算完成；不许“构建通过就当功能可用”。
 3. **版本/标签**：不擅自打 tag 或发布；版本变更必须四源同步（含 `Cargo.lock`）。push/tag/Release 属于外发动作，先征得用户确认。
-4. **数据管线**：上游固定提交与哈希写在 `scripts/fetch-manual.mjs`；升级数据源必须重新核对 `NOTICE.md` 的署名与许可，CC BY 署名（译者名单在 `data/coverage.json`）不可删。
+4. **数据管线**：上游随发布自动取最新（`scripts/fetch-manual.mjs` 解析默认分支 HEAD，按提交号内容寻址下载，提交号记入 `toolchain.txt` 溯源）；改动管线后必须重新核对 `NOTICE.md` 的署名与许可，CC BY 署名（译者名单每次构建写入 `data/coverage.json`）不可删。
 5. **不删用户数据**：`settings_sync` 只动带标记的行；项目外文件、用户配置一律不碰；临时文件放 `%TEMP%` 用完清理。
 6. **改动边界**：生成物（`data/`、`dist/`、`target/`）不入库；不引入原生编译依赖（npm 只用纯 JS）；不猜 URL，官方手册链接按 `manual/zh|en/<id>.php` 规则生成。
 7. **数据表与逻辑分离**：静态查表数据（弃用函数、超全局、关键字、服务器列表等）一律声明为模块级 `const XXX: &[(&str, …)]`，查找函数只做 lookup；**禁止在 `match`/`if` 里嵌字面量数据表**。新增项只改表不改逻辑，表头注释写清分组与排序约定。

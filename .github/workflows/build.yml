@@ -96,8 +96,10 @@ jobs:
           rustc --version > artifacts/toolchain.txt
           cargo --version >> artifacts/toolchain.txt
           printf '%s\n' 'OpenIDEA SDK: ba880dac06a921162ae71c0f402c3655096bb1c2' \
-            'php/doc-zh: 68527e1ddb0ac62a31cde2bd10c0095a3c10bc3c' \
-            'php/doc-en entities: c3020fde9f8101f72fec121f96873d7eb3e0f6a2' >> artifacts/toolchain.txt
+            "php/doc-zh: ${{ steps.source.outputs.zh_rev }}" \
+            "php/doc-en entities: ${{ steps.source.outputs.en_rev }}" \
+            "php/doc-zh legacy fallback: ${{ steps.source.outputs.zh_legacy_rev }}" \
+            "php/doc-en legacy fallback: ${{ steps.source.outputs.en_legacy_rev }}" >> artifacts/toolchain.txt
 
       - name: 官方检查、打包并再次检查最终安装包
         env:
