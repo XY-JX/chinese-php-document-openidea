@@ -459,5 +459,71 @@ mod tests {
         // strlen 不是弃用
         assert!(!diags.iter().any(|d| d.message.contains("strlen")));
     }
+
+    #[test]
+    fn edge_deprecated_review_fixture_warns_only_real_call() {
+        // 审核 P2 夹具：注释与字符串里的调用不报，只报最后一行真实调用
+        let doc = Document {
+            language: "php".into(),
+            text: "<?php\n// each($items);\n$example = 'mysql_query($sql)';\neach($items);\n".into(),
+            ..Document::default()
+        };
+        let diags = deprecated_diagnostics(&doc);
+        assert_eq!(
+            diags.len(),
+            1,
+            "应只有 1 条真实调用警告：{:?}",
+            diags.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// 把返回的编辑套回源码（与 annotation 测试同法：从后往前应用）。
+    fn apply_edits(text: &str, edits: &[openidea_plugin::TextEdit]) -> String {
+        use openidea_plugin::text::offset;
+        let mut sorted = edits.to_vec();
+        sorted.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+        let mut out = text.to_string();
+        for e in sorted.iter().rev() {
+            let start = offset(&out, e.range.start).expect("start in range");
+            let end = offset(&out, e.range.end).expect("end in range");
+            out.replace_range(start..end, &e.text);
+        }
+        out
+    }
+
+    #[test]
+    fn same_length_edit_quickfix_uses_fresh_scan() {
+        // 审核 P2 复现：同字节数改写后（文档版本 +1）再次请求导入，
+        // 不得复用旧扫描锚点，use 必须落在各自文本的正确位置。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let mut idx = annotation::AnnotationIndex::default();
+        idx.insert(
+            annotation::AnnotationClass {
+                fqn: "Vendor\\Pkg\\Route".into(),
+                short: "Route".into(),
+                path: "Route.php".into(),
+                range: byte_range("Route", 0, 5),
+                doc: String::new(),
+            },
+            "vendor\\pkg\\route".into(),
+        );
+        app.annotations = std::cell::RefCell::new(idx);
+        // 同长度：花括号形态靠去掉尾部 3 字节填充补偿
+        let text1 = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n//\n";
+        let text2 = "<?php\nnamespace App {\n/** @Route */\nclass Demo {}\n}\n";
+        assert_eq!(text1.len(), text2.len(), "复现条件：两次文本字节数相同");
+        let doc1 = Document { path: "x.php".into(), language: "php".into(), version: 1, text: text1.into() };
+        let doc2 = Document { path: "x.php".into(), language: "php".into(), version: 2, text: text2.into() };
+        let a1 = app.code_actions(&doc1, byte_range(text1, 0, text1.len()));
+        let a2 = app.code_actions(&doc2, byte_range(text2, 0, text2.len()));
+        assert_eq!(a1.len(), 1, "v1 应有一条导入修复");
+        assert_eq!(a2.len(), 1, "v2 应有一条导入修复");
+        let out1 = apply_edits(text1, &a1[0].edits[0].1);
+        let out2 = apply_edits(text2, &a2[0].edits[0].1);
+        assert!(out1.contains("namespace App;\nuse Vendor\\Pkg\\Route;"), "v1：use 应在 namespace 之后：\n{out1}");
+        assert!(out2.contains("namespace App {\nuse Vendor\\Pkg\\Route;"), "v2：use 应在花括号块内：\n{out2}");
+        assert!(!out2.contains("namespace App \nuse"), "v2：use 不得插在 namespace 与左花括号之间：\n{out2}");
+    }
 }
 

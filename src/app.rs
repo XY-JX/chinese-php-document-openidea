@@ -45,44 +45,61 @@ pub struct ChinesePhpDocument {
     /// 项目注解类索引。
     pub(crate) annotations: RefCell<AnnotationIndex>,
     /// 文档扫描缓存：同一文档同一内容不重复全文扫描（悬浮热路径）。
-    /// 键为 (path, 文本长度)，内容变了长度多半也变；长度相同则复用。
-    pub(crate) scan_cache: RefCell<Option<(String, usize, crate::parse::php_scan::PhpScan)>>,
-    /// 分词缓存：避免每次 hover 都全文分词并分配 Token 向量。
-    pub(crate) tokens_cache: RefCell<Option<(String, usize, Vec<crate::parse::call::Token>)>>,
+    /// 键为 (path, 文档版本, 文本指纹)——文本一变即失效，同长度改写也不例外。
+    pub(crate) scan_cache: RefCell<Option<(String, u64, u64, crate::parse::php_scan::PhpScan)>>,
+    /// 分词缓存：避免每次 hover 都全文分词并分配 Token 向量（键同上）。
+    pub(crate) tokens_cache: RefCell<TokensCache>,
+}
+
+/// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
+type TokensCache = Option<(String, u64, u64, Vec<crate::parse::call::Token>)>;
+
+/// 文本指纹（FNV-1a 64）：文档缓存键的一部分，文本一变（哪怕同字节数）必变。
+fn text_fingerprint(text: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in text.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 impl ChinesePhpDocument {
-    /// 取文档的扫描结果（带缓存）：同一文档同一长度不重复全文扫描。
+    /// 取文档的扫描结果（带缓存）：文档版本与文本指纹都相同才复用。
     pub(crate) fn cached_scan(&self, doc: &openidea_plugin::hover::Document) -> crate::parse::php_scan::PhpScan {
         use std::ops::Deref;
+        let fingerprint = text_fingerprint(&doc.text);
         {
             let cache = self.scan_cache.borrow();
-            if let Some((path, len, scan)) = cache.deref()
-                && *len == doc.text.len()
+            if let Some((path, version, fp, scan)) = cache.deref()
                 && path == &doc.path
+                && *version == doc.version
+                && *fp == fingerprint
             {
                 return scan.clone();
             }
         }
         let scan = crate::parse::php_scan::scan(&doc.text);
-        *self.scan_cache.borrow_mut() = Some((doc.path.clone(), doc.text.len(), scan.clone()));
+        *self.scan_cache.borrow_mut() = Some((doc.path.clone(), doc.version, fingerprint, scan.clone()));
         scan
     }
 
-    /// 取文档的分词结果（带缓存）：同一文档同一长度不重复全文分词。
+    /// 取文档的分词结果（带缓存）：文档版本与文本指纹都相同才复用。
     pub(crate) fn cached_tokens(&self, doc: &openidea_plugin::hover::Document) -> Vec<crate::parse::call::Token> {
         use std::ops::Deref;
+        let fingerprint = text_fingerprint(&doc.text);
         {
             let cache = self.tokens_cache.borrow();
-            if let Some((path, len, tokens)) = cache.deref()
-                && *len == doc.text.len()
+            if let Some((path, version, fp, tokens)) = cache.deref()
                 && path == &doc.path
+                && *version == doc.version
+                && *fp == fingerprint
             {
                 return tokens.clone();
             }
         }
         let tokens = crate::parse::call::tokenize(&doc.text);
-        *self.tokens_cache.borrow_mut() = Some((doc.path.clone(), doc.text.len(), tokens.clone()));
+        *self.tokens_cache.borrow_mut() = Some((doc.path.clone(), doc.version, fingerprint, tokens.clone()));
         tokens
     }
 
@@ -245,5 +262,31 @@ mod tests {
         assert!(reload_prompt(true).contains("隐藏"));
         assert!(reload_prompt(true).contains("重新打开项目或重启"));
         assert!(reload_prompt(false).contains("恢复"));
+    }
+
+    #[test]
+    fn same_length_edit_invalidates_document_caches() {
+        use openidea_plugin::hover::Document;
+        let app = ChinesePhpDocument::default();
+        // 审核 P2 复现条件：同字节数改写（分号形态 → 花括号形态，去掉尾部 3 字节填充补偿）
+        let v1 = Document {
+            path: "x.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n//\n".into(),
+        };
+        let v2 = Document {
+            path: "x.php".into(),
+            language: "php".into(),
+            version: 2,
+            text: "<?php\nnamespace App {\n/** @Route */\nclass Demo {}\n}\n".into(),
+        };
+        assert_eq!(v1.text.len(), v2.text.len(), "复现条件：两次文本字节数相同");
+        let s1 = app.cached_scan(&v1);
+        let s2 = app.cached_scan(&v2);
+        assert_ne!(s1.import_at, s2.import_at, "扫描缓存必须按文本失效：{:?} vs {:?}", s1.import_at, s2.import_at);
+        let t1 = app.cached_tokens(&v1);
+        let t2 = app.cached_tokens(&v2);
+        assert_ne!(t1, t2, "分词缓存必须按文本失效");
     }
 }

@@ -60,7 +60,7 @@ impl AnnotationIndex {
         }
     }
 
-    fn insert(&mut self, class: AnnotationClass, fqn: String) {
+    pub(crate) fn insert(&mut self, class: AnnotationClass, fqn: String) {
         let at = self.items.len();
         self.by_short.entry(class.short.to_ascii_lowercase()).or_default().push(at);
         self.by_fqn.entry(fqn.to_ascii_lowercase()).or_insert(at);
