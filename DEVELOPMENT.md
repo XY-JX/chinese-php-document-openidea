@@ -194,11 +194,18 @@ node scripts/prerelease.mjs    # 全绿才放行打 tag；有 ❌ 就先修
 7. **边界优先于主路径**：空/首次/无前缀/无上下文的输入要专门测（无已有 `use`、无 namespace、
    无 `<?php`、trait use、闭包 use、多名字 use、use function/const、前导反斜杠……）。
    审核者最先打的就是这些点。导入边角矩阵见 `parse/php_scan` 与 `support/annotation` 的 edge 测试。
+- **对抗夹具先行**（新能力上线前）：误用形态（同名方法/别名）、Unicode 边界、调用形态混淆
+  三类夹具按 §5.2 第 11 项写进功能提交，别等审核者来补。
 8. **产出会写文件的，验“写完还能读”**：settings 改写、导入编辑，写出后用真解析器/真编辑器
    语义再读一遍，非法即拒（参考 `settings_sync` 的写前校验）。
 9. **CI 自身也要被测**：改 `.github/workflows/` 后跑 `npm test`（含工作流约束用例）；涉及
    GitHub API 的分支（如 contents PUT）注意**已存在文件必须传 blob sha**，2 次以上发布才会踩到。
 10. **自问一句**：“审核者/用户拿到这个包，最先在哪挑出毛病？”——那个点现在就补测试或补防御。
+11. **发布前对抗演练（0.5.8–0.5.10 审查循环的教训：P2 全落在新特性上）**：每个新能力上线前按
+    审核者口味写 1~2 个对抗夹具——误用形态（同名方法/别名）、Unicode 边界（多字节名字、
+    长度恰落字符中间的切片）、调用形态混淆（裸调用 vs `->`/`::`）——走公共 provider 真应用
+    验证（套回编辑/断言结果文本，同 §7）。**新功能三问**：调用形态有没有混淆？字节切片安全吗
+    （`str::get` 不是 `[..]`）？README/能力表同步了吗？三问恰好对应 0.5.10 的三个 P2。
 
 ### 5.3 发布（GitHub Release，CI 自动签名）
 
@@ -314,7 +321,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | `--locked` 构建失败 | 版本号变更后忘记同步 `Cargo.lock` 根包版本；`release-version.mjs` 已四源校验 |
 | 打包被 `check` 拒绝 | manifest 引用的文件（如 `settings.schema.json`）没拷进 staging；引用即必须入包 |
 | 市场审核要 README 理由 | 规则要求 README 说明「做什么 + 为何需要每项高风险能力」；能力表单独成节（「能力声明」），不要只埋在功能描述里。README 里不得写与能力矛盾的承诺（如「不读取项目文件」） |
-| Rust UTF-8 切片 panic | `text[..n]` 按字节切中文会崩，用 `text.get(..n)`；比较用 `eq_ignore_ascii_case` |
+| Rust UTF-8 切片 panic | `text[..n]` 按字节切中文会崩，用 `text.get(..n)`；比较用 `eq_ignore_ascii_case`。**会复发**（0.5.8 usages.rs 又犯，审核 P2）：评审/自查必 grep 所有 `&str` 的 `[..]` 字节切片，多字节名字 + 长度恰落字符中间是标准夹具 |
 | `?->` 后缀识别 | `strip_suffix("->")` 会截断 `?->`，先匹配 `?->` |
 | 实体解析漏定义 | doc-zh 用 DTD `<!ENTITY>`，doc-en 用 `<entity name>` XML 风格，扩展级 `reference/*/entities.ent` 也要收；两种都要解析 |
 | xi:include 解析 | 语料里有 7 种 xpointer：裸 ID、`id()/refsect1[@role=…]`（`/*`、`/.` 后缀）、谓词 `//db:elem[db:sub[text()='v']]`、位置 `…/descendant::db:elem[N]`、同名后代；跨页目标需全树登记 `xml:id` 后按需补解析 |
@@ -335,6 +342,8 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | **批量外发脚本误伤自身** | 自动化批处理（关 PR/评论/推送）的对象必须写**显式 ID 清单**，禁止按标题/名字模糊匹配——本次先给 #661 改名含「0.5.7」再按标题批量关 PR，把 #661 自己误关。对策：ID 写死进脚本，执行前打印将作用的对象人工核对，事后核对终态；误伤补救=重开 + 删误发评论 |
 | **registry 自动 PR 积压** | 每打一个 tag，`registry-pr` 就自动向登记仓库开一条 `release-vX.Y.Z` PR；与手工汇总 PR 叠加会积压（本次 #661+#683–#687+#691 共 7 条开放，维护者翻了 3 条才审完）。对策：收敛 listing 后**立即关闭被取代的 PR**（每条留言写清去向），任何时刻只留一条待审 listing；给维护者的整合回复发在保留的那条上 |
 | **`git commit -- <路径>` 漏未跟踪文件** | pathspec 提交只带**已跟踪**文件，新建的 `.rs`/`.mjs` 会静默漏掉（一次会话踩 2 次，build-docs 的 import 直接断）。对策：提交后必看 `git status` 是否还有 `??`；新建文件先 `git add` 再提交；或统一 `git add -A && git commit` |
+| **事实表凭记忆写错** | `join` 被当弃用写进表（手册实为 implode 的**受支持别名**），连带误报弃用 + 错误改名 quickfix，审核 P2。对策：弃用/改名/速查/版本注记每条**对照 php.net 手册原文核实**再入表；`join` 之后不进任何弃用类表 |
+| **全局函数表误伤同名方法** | 内置函数特性（弃用诊断/改名 quickfix）不区分调用形态时，`$query->join()`、`$collection->each()` 会被当全局函数处理——改名改坏代码或误报弃用。对策：函数表类特性**只对裸调用生效**（`receiver_before(...).is_none()` 才动作），`->`/`::` 一律跳过；宁可漏报不误报 |
 | **来源链接 Windows 点不开** | 卡片「来源」发的是规范 `file:///D:/…`，但 IDE hover 的 `sourceLink` 把 `URL.pathname` 当路径——盘符 URL 的 pathname 按规范必带前导 `/`，实际打开 `/D:/…`（IDE 自家 agents `fileHref` 有剥斜杠一行、`IpcPath` 契约入参是 `C:/a/b`）。**插件端无绕行**（`sourceLink` 两个分支都产不出合法盘符路径）；已提 [l0ng-ai/openidea#9952](https://github.com/l0ng-ai/openidea/pull/9952)，IDE 合并更新后生效。macOS/Linux 与跳转定义（走 Location）不受影响 |
 | **重新扫描报 `index: expected value at line 8 column 1`** | 与代理无关：`plugins\state.json` 的 `market_url` 被填成 GitHub 发布**页**（`releases/tag/…`）而非索引 JSON，GitHub HTML 前 7 行空白、第 8 行才是 `<!DOCTYPE html>`，serde_json 恰在 8:1 报 expected value。对策：`market_url` 置 `null` 回退官方索引，或填 `…/releases/latest/download/plugins-index.json` 这类**索引资产**地址（自建市场须发布 `plugins-index.json` 资产，发布页不行）。注意：IDE 仅在设置变更时写 state.json，运行中改文件需重启才生效；重启前勿动插件开关/主题，否则旧值写回 |
 | **文档缓存按 (path, 字节数) 键** | 同长度改写（如 `namespace App;`→花括号形态去尾填充）命中陈旧扫描，`use` 插到错误锚点、`php -l` 拒收——审核 P2（0.5.6）。对策：缓存键必须含**文档版本 + 文本指纹**（`app.rs::text_fingerprint`），文本一变必失效；回归测试要**同长度双版本**走 provider 全链并套回编辑断言结果文本（变异验证：退回旧键两条测试即红） |
@@ -346,7 +355,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 - **纯逻辑必测**：`support/settings_sync`（18 项：TOML 增删/备份还原/幂等/等价写法/畸形输入拒写）、`parse/php_scan`（9 项：扫描/导入/注解/参数）、`parse/call`（8 项）、`parse/source_docs`（13 项 docblock 结构）、`parse/receiver`（三种解析）、`refentry`（布局与 xi:include）、`release-version`（四源一致性）。
 - **能力层集成测**：`capability/hover`（含 MockHost 的悬浮路径）、`content/card`（卡片渲染）、`content/docs`（表完整性/内容选择/常量/超全局）、`support/annotation`（导入判定 + **编辑应用回归**：首次导入/已有 use 对照/无安全点拒写）。
 - **真实数据断言**：`cargo test` 校验双表有序、代表函数含中文且签名置顶、内置名单规模、署名存在。
-- **当前规模**：106 项（`cargo test`）+ 23 项（`npm test`），分层就近放置。
+- **当前规模**：143 项（`cargo test`）+ 27 项（`npm test`），分层就近放置。
 - **IDE 手工清单**（发版前）：内置函数中文卡片（`strlen`/`json_encode`）；未翻译内置显示英文原文；自定义函数卡片含参数描述与返回值；同名方法按接收者消歧；注解补全/跳转/悬停/快速修复/未知警告；reindex 命令；开关切换后重开项目生效；来源链接可点击。
 
 ## 8. AI 协作约定
