@@ -73,6 +73,25 @@ pub fn deprecated_function(name: &str) -> Option<DeprecatedInfo> {
         .map(|&(_, since, replacement)| DeprecatedInfo { since, replacement })
 }
 
+/// 安全的 1:1 改名对：`(旧名, 新名)`——调用形态完全不变的别名/改名类弃用，
+/// 可生成「一键改名」quickfix；参数形态有变的（ereg→preg_match 等）不入表。
+pub const RENAMES: &[(&str, &str)] = &[
+    ("join", "implode"),
+    ("mbereg", "mb_ereg"),
+    ("mberegi", "mb_eregi"),
+    ("mbregex_encoding", "mb_regex_encoding"),
+    ("odbc_do", "odbc_exec"),
+    ("pg_clientencoding", "pg_client_encoding"),
+    ("quotemeta", "preg_quote"),
+    ("snmpwalkoid", "snmprealwalk"),
+];
+
+/// 该调用是否有安全改名（函数名大小写不敏感）：`(旧名, 新名)`。
+pub fn rename_target(name: &str) -> Option<(&'static str, &'static str)> {
+    let lower = name.to_ascii_lowercase();
+    RENAMES.iter().copied().find(|(old, _)| *old == lower)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +109,19 @@ mod tests {
     fn replacement_text_is_useful() {
         let info = deprecated_function("create_function").unwrap();
         assert!(info.replacement.contains("匿名函数"));
+    }
+
+    #[test]
+    fn rename_target_only_for_pure_renames() {
+        assert_eq!(rename_target("JOIN"), Some(("join", "implode")));
+        assert_eq!(rename_target("mbereg"), Some(("mbereg", "mb_ereg")));
+        assert!(rename_target("each").is_none(), "foreach 需要改结构，不给一键改名");
+        assert!(rename_target("ereg").is_none(), "参数形态有变，不给一键改名");
+        assert!(rename_target("strlen").is_none());
+        // 改名对必须都真实存在于弃用表
+        for (old, _) in RENAMES {
+            assert!(deprecated_function(old).is_some(), "改名对的旧名应是弃用项：{old}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use openidea_plugin::diagnostics::DiagnosticsProvider;
 use openidea_plugin::providers::{CodeAction, CompletionItem, CompletionKind, Document, Providers};
-use openidea_plugin::{Diagnostic, Location, Severity, host, text};
+use openidea_plugin::{Diagnostic, Location, Severity, TextEdit, host, text};
 
 use crate::support::annotation::{self};
 use crate::app::ChinesePhpDocument;
@@ -178,6 +178,29 @@ impl ChinesePhpDocument {
         });
         out
     }
+    /// 弃用函数的 1:1 改名 quickfix（`join(` → `implode(` 等）：只改名字，
+    /// 调用形态不动；参数形态有变的弃用项不提供一键改名。
+    pub(crate) fn deprecated_rename_actions(&self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
+        let mut out = Vec::new();
+        crate::support::text::for_each_call_paren(&doc.text, |paren| {
+            if let Some((name_end, name)) = callee_name(&doc.text, paren)
+                && let Some((_, replacement)) = crate::content::deprecated::rename_target(name)
+            {
+                let inner = byte_range(&doc.text, name_end, paren);
+                if touches(selection, inner) {
+                    out.push(CodeAction {
+                        title: format!("改用 \u{60}{replacement}()\u{60}"),
+                        kind: Some("quickfix".to_string()),
+                        preferred: true,
+                        edits: vec![(doc.path.clone(), vec![TextEdit { range: inner, text: replacement.to_string() }])],
+                        data: None,
+                    });
+                }
+            }
+            true
+        });
+        out
+    }
 }
 
 impl Providers for ChinesePhpDocument {
@@ -250,11 +273,11 @@ impl Providers for ChinesePhpDocument {
 
     fn code_actions(&mut self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
         if doc.language != "php" { return Vec::new(); }
+        let mut actions = self.deprecated_rename_actions(doc, selection);
         let file = self.cached_scan(doc);
         self.ensure_annotation_index(&doc.path);
         let idx = self.annotations.borrow();
-        if idx.is_empty() { return Vec::new(); }
-        let mut actions = Vec::new();
+        if idx.is_empty() { return actions; }
         for tag in php_scan::all_doc_tags(&file, &doc.text) {
             let inner = byte_range(&doc.text, tag.start, tag.end);
             if !touches(selection, inner) {
@@ -679,6 +702,24 @@ mod tests {
             text: "<?php\n$x->greet();\n".into(),
         };
         assert!(app.diagnostics(&doc).is_empty(), "接收者解析不出时不应误报");
+    }
+
+    #[test]
+    fn deprecated_rename_quickfix_rewrites_call_name() {
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\njoin($glue, $parts);\neach($x);\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        // join 有一键改名；each 需要改结构，不提供
+        assert_eq!(actions.len(), 1, "{:?}", actions.iter().map(|a| &a.title).collect::<Vec<_>>());
+        assert!(actions[0].title.contains("implode"), "{}", actions[0].title);
+        let out = apply_edits(text, &actions[0].edits[0].1);
+        assert_eq!(out, "<?php\nimplode($glue, $parts);\neach($x);\n");
+
+        // 选区不覆盖调用时不给动作
+        let far = byte_range(text, text.len() - 1, text.len());
+        assert!(app.code_actions(&doc, far).is_empty(), "选区外不该给 quickfix");
     }
 }
 

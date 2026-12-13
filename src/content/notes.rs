@@ -4,7 +4,7 @@
 //! 只记手册正文常不突出、但对写代码有直接影响的事实（安全陷阱、跨版本行为差异、
 //! 每次都要另查的参数写法），与弃用表（`deprecated`）互补。
 
-/// 陷阱提示：`(函数名, 提示)`，安全/易错用法。
+/// 陷阱提示：`(名称, 提示)`，安全/易错用法（函数与常量同表，名字不冲突）。
 pub const CAUTIONS: &[(&str, &str)] = &[
     ("assert", "勿传字符串参数（7.2 起废弃代码执行语义），只断言布尔表达式"),
     ("crypt", "勿用于新代码的密码存储，用 password_hash()"),
@@ -14,6 +14,8 @@ pub const CAUTIONS: &[(&str, &str)] = &[
     ("md5", "勿用于密码哈希，用 password_hash()"),
     ("mt_rand", "勿用于令牌/密钥等安全场景，用 random_int() / random_bytes()"),
     ("parse_str", "不传第二参数会注册变量（变量覆盖），务必 parse_str($s, $out)"),
+    ("php_eol", "平台相关换行；HTTP 头/协议输出写死 \\r\\n，别依赖它"),
+    ("php_int_max", "32 位平台为 2^31-1；整数溢出静默变 float，大数运算用 GMP/BCMath"),
     ("preg_match", "用户输入进模式串注意 ReDoS 与定界符注入，动态片段用 preg_quote()"),
     ("preg_match_all", "用户输入进模式串注意 ReDoS 与定界符注入，动态片段用 preg_quote()"),
     ("preg_replace", "用户输入进模式串注意 ReDoS 与定界符注入，动态片段用 preg_quote()"),
@@ -21,6 +23,7 @@ pub const CAUTIONS: &[(&str, &str)] = &[
     ("serialize", "勿序列化不可信数据后回传反序列化（对象注入），跨边界用 json_encode()"),
     ("setcookie", "须在任何输出之前调用，否则 headers already sent"),
     ("sha1", "勿用于密码哈希，用 password_hash()"),
+    ("sort_string", "按字符串比较数值会错序（'10' 排在 '9' 前），数值数组用 SORT_NUMERIC"),
     ("unserialize", "勿反序列化不可信数据（对象注入），必须时限定 allowed_classes"),
 ];
 
@@ -37,11 +40,13 @@ pub const VERSION_NOTES: &[(&str, &str)] = &[
     ("substr", "8.0 起越界或长度不足返回空字符串（此前返回 false）"),
 ];
 
-/// 参数速查：`(函数名, 速查行)`，省掉每次另开网页查的参数写法。
+/// 参数速查：`(名称, 速查行)`，省掉每次另开网页查的参数写法。
 pub const CHEATSHEETS: &[(&str, &str)] = &[
     ("date", "格式串：`Y-m-d` · `H:i:s` · `Y-m-d H:i:s` · `u`（毫秒）· `e`（时区）· `D`/`l`（星期）"),
     ("gmdate", "格式串同 date()：`Y-m-d` · `H:i:s` · `u`（毫秒）· `e`（时区）"),
+    ("json_throw_on_error", "json_decode 传它：失败抛 JsonException，替代 json_last_error() 判断"),
     ("number_format", "参数序：number_format($n, 小数位, 小数点, 千分位)"),
+    ("php_version_id", "整数版本号：8.4 → 80400，比字符串 version_compare 可靠"),
     ("preg_match", "模式：`\\d` `\\w` `\\s` · `^`/`$` · `(?:…)` · `(?P<name>…)` · `{2,}`"),
     ("preg_replace", "模式同 preg_match()；定界符 `/…/`，含 `/` 时改用 `#…#`"),
     ("printf", "占位符：`%s` · `%d` · `%.2f` · `%x` · `%%`（字面百分号）"),
@@ -67,6 +72,8 @@ pub const RELATED_GROUPS: &[&[&str]] = &[
     &["sprintf", "printf", "vsprintf", "sscanf"],
     &["header", "setcookie", "setrawcookie", "http_response_code"],
     &["count", "sizeof", "array_count_values"],
+    &["sort_regular", "sort_numeric", "sort_string", "sort_locale_string", "sort_natural"],
+    &["php_int_max", "php_int_min"],
 ];
 
 fn lookup(table: &'static [(&'static str, &'static str)], name: &str) -> Option<&'static str> {

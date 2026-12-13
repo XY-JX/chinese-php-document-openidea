@@ -69,6 +69,12 @@ fn with_notes(name: &str, body: &str, usages: Option<&str>) -> String {
     out
 }
 
+/// PHP 官方手册入口行（函数名连字符化，常量名小写连字符化）。
+fn manual_line(name: &str, kind: &str) -> String {
+    let slug = name.replace('_', "-").to_ascii_lowercase();
+    format!("\n\n[PHP 官方手册](https://www.php.net/manual/zh/{kind}.{slug}.php)")
+}
+
 /// 内置函数/常量的正文选择：优先中文，开关开启时未翻译的显示英文原文。
 ///
 /// `hide_lsp` 为 true 时未译条目也出卡（英文原文/手册入口）；`builtin` 为内置函数时给出手册兜底；
@@ -82,23 +88,41 @@ pub fn pick_content(
     usages: Option<&str>,
 ) -> Option<String> {
     if let Some(translated) = zh {
-        return Some(format!("{}{ATTRIBUTION_ZH}", with_notes(name, translated, usages)));
+        return Some(format!(
+            "{}{}{ATTRIBUTION_ZH}",
+            with_notes(name, translated, usages),
+            manual_line(name, "function")
+        ));
     }
     if !hide_lsp { return None; }
     if let Some(original) = en {
-        return Some(format!("{}{ATTRIBUTION_EN}", with_notes(name, original, usages)));
+        return Some(format!(
+            "{}{}{ATTRIBUTION_EN}",
+            with_notes(name, original, usages),
+            manual_line(name, "function")
+        ));
     }
     if builtin { return Some(with_notes(name, &fallback_markdown(name), usages)); }
     None
 }
 
-/// 内置常量卡片：优先中文，开关开启时未翻译的显示英文原文。
+/// 内置常量卡片：优先中文，开关开启时未翻译的显示英文原文（含提示段与手册入口）。
 pub fn constant_content(name: &str, hide_lsp: bool) -> Option<String> {
     if let Some(translated) = constant_for(name) {
-        return Some(format!("{translated}{ATTRIBUTION_ZH}"));
+        return Some(format!(
+            "{}{}{ATTRIBUTION_ZH}",
+            with_notes(name, translated, None),
+            manual_line(name, "constant")
+        ));
     }
     if !hide_lsp { return None; }
-    constant_original_for(name).map(|original| format!("{original}{ATTRIBUTION_EN}"))
+    constant_original_for(name).map(|original| {
+        format!(
+            "{}{}{ATTRIBUTION_EN}",
+            with_notes(name, original, None),
+            manual_line(name, "constant")
+        )
+    })
 }
 
 /// 兜底：内置函数既无译文也无原文时，给出官方中文手册入口。
@@ -212,5 +236,15 @@ mod tests {
         let plain = pick_content("strval", Some("正文"), None, false, true, None).unwrap();
         assert!(!plain.contains("### 提示"), "无注记函数不加提示段：{plain}");
         assert!(!plain.contains("相关："), "{plain}");
+    }
+
+    #[test]
+    fn cards_carry_manual_links_and_constant_notes() {
+        let card = pick_content("md5", Some("正文"), None, false, true, None).unwrap();
+        assert!(card.contains("[PHP 官方手册](https://www.php.net/manual/zh/function.md5.php)"), "{card}");
+        let const_card = constant_content("SORT_STRING", true).expect("SORT_STRING 应出常量卡");
+        assert!(const_card.contains("**陷阱**：按字符串比较数值会错序"), "{const_card}");
+        assert!(const_card.contains("constant.sort-string.php"), "{const_card}");
+        assert!(const_card.contains("相关："), "常量也接相关组：{const_card}");
     }
 }
