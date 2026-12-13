@@ -803,6 +803,23 @@ pub fn unquote(s: &str) -> Option<String> {
     None
 }
 
+/// 廉价判定光标是否在 docblock 内（不全文扫描，供悬浮热路径前置过滤）。
+///
+/// 向前找最近的 /** 与 */ ：/** 在 */ 之后（或没有 */）则在 docblock 内。
+/// 字符串里的伪 docblock 可能误判为「在内」，但不会漏判——误判只多走一次
+/// 完整解析，不影响正确性；漏判才会丢功能。
+pub fn cursor_in_docblock(text: &str, cursor: usize) -> bool {
+    let end = cursor.min(text.len());
+    let before = &text[..end];
+    let open = before.rfind("/**");
+    let close = before.rfind("*/");
+    match (open, close) {
+        (Some(o), Some(c)) => o > c,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,6 +1014,20 @@ mod tests {
         let text = "<?php\nnamespace App;\nuse Vendor\\Pkg\\Route;\n$o = new class { use SomeTrait; };\nclass F {}\n";
         let s = scan(text);
         assert!(!s.imports.iter().any(|im| im.fqn.contains("SomeTrait")), "{:?}", s.imports);
+    }
+
+    #[test]
+    fn edge_cursor_in_docblock_detection() {
+        let text = "<?php\n/** @Route */\nclass Demo {}\n";
+        assert!(cursor_in_docblock(text, text.find("@Route").unwrap()));
+        assert!(!cursor_in_docblock(text, text.find("class").unwrap()));
+        assert!(!cursor_in_docblock("<?php\n$x = 1;\n", 7));
+    }
+
+    #[test]
+    fn edge_cursor_in_docblock_after_close() {
+        let text = "<?php\n/** doc */\n$x = each(1);\n";
+        assert!(!cursor_in_docblock(text, text.find("each").unwrap()));
     }
 
     #[test]

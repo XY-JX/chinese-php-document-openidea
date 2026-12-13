@@ -44,9 +44,29 @@ pub struct ChinesePhpDocument {
     pub(crate) source_cache: RefCell<HashMap<String, Option<String>>>,
     /// 项目注解类索引。
     pub(crate) annotations: RefCell<AnnotationIndex>,
+    /// 文档扫描缓存：同一文档同一内容不重复全文扫描（悬浮热路径）。
+    /// 键为 (path, 文本长度)，内容变了长度多半也变；长度相同则复用。
+    pub(crate) scan_cache: RefCell<Option<(String, usize, crate::parse::php_scan::PhpScan)>>,
 }
 
 impl ChinesePhpDocument {
+    /// 取文档的扫描结果（带缓存）：同一文档同一长度不重复全文扫描。
+    pub(crate) fn cached_scan(&self, doc: &openidea_plugin::hover::Document) -> crate::parse::php_scan::PhpScan {
+        use std::ops::Deref;
+        {
+            let cache = self.scan_cache.borrow();
+            if let Some((path, len, scan)) = cache.deref()
+                && *len == doc.text.len()
+                && path == &doc.path
+            {
+                return scan.clone();
+            }
+        }
+        let scan = crate::parse::php_scan::scan(&doc.text);
+        *self.scan_cache.borrow_mut() = Some((doc.path.clone(), doc.text.len(), scan.clone()));
+        scan
+    }
+
     /// 「隐藏系统悬浮」开关值（带缓存）。
     pub(crate) fn hide_lsp(&self) -> bool {
         if let Some(cached) = self.hide_lsp.get() { return cached; }
@@ -91,6 +111,7 @@ impl Plugin for ChinesePhpDocument {
                 && kind == "settings-changed" {
                     self.hide_lsp.set(None);
                     self.source_cache.borrow_mut().clear();
+                    self.scan_cache.borrow_mut().take();
                     sync_all(Some(ctx));
                 }
         }

@@ -14,7 +14,11 @@ impl ChinesePhpDocument {
     /// 注解悬停卡片：FQN、所在文件与 docblock 摘要。
     pub(crate) fn annotation_hover(&self, doc: &Document, at: Position) -> Option<Hover> {
         let cursor = text::offset(&doc.text, at)?;
-        let file = php_scan::scan(&doc.text);
+        // 廉价前置：不在 docblock 内就跳过全文扫描（常量/方法热路径）
+        if !php_scan::cursor_in_docblock(&doc.text, cursor) {
+            return None;
+        }
+        let file = self.cached_scan(doc);
         let (annotation, arg) = php_scan::tag_and_arg_at(&file, &doc.text, cursor)?;
         self.ensure_annotation_index(&doc.path);
         if let Some(arg) = arg {

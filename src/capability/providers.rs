@@ -143,7 +143,7 @@ impl Providers for ChinesePhpDocument {
     fn completion(&mut self, doc: &Document, at: openidea_plugin::Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
         if doc.language != "php" { return Vec::new(); }
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
-        let file = php_scan::scan(&doc.text);
+        let file = self.cached_scan(doc);
         let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else {
             // 代码区：内置函数 + 项目符号补全（中文说明）
             let mut items = builtin_completions(&doc.text, cursor);
@@ -190,7 +190,7 @@ impl Providers for ChinesePhpDocument {
     fn definition(&mut self, doc: &Document, at: openidea_plugin::Position) -> Vec<Location> {
         if doc.language != "php" { return Vec::new(); }
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
-        let file = php_scan::scan(&doc.text);
+        let file = self.cached_scan(doc);
         let Some((annotation_tag, arg)) = php_scan::tag_and_arg_at(&file, &doc.text, cursor) else { return Vec::new() };
         self.ensure_annotation_index(&doc.path);
         if let Some(arg) = arg {
@@ -209,7 +209,7 @@ impl Providers for ChinesePhpDocument {
 
     fn code_actions(&mut self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
         if doc.language != "php" { return Vec::new(); }
-        let file = php_scan::scan(&doc.text);
+        let file = self.cached_scan(doc);
         self.ensure_annotation_index(&doc.path);
         let idx = self.annotations.borrow();
         if idx.is_empty() { return Vec::new(); }
@@ -244,7 +244,7 @@ impl Providers for ChinesePhpDocument {
 impl DiagnosticsProvider for ChinesePhpDocument {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
         if doc.language != "php" { return Vec::new(); }
-        let file = php_scan::scan(&doc.text);
+        let file = self.cached_scan(doc);
         let mut out = Vec::new();
         // 弃用/移除函数警告（与注解无关，总在跑）
         out.extend(deprecated_diagnostics(doc));
