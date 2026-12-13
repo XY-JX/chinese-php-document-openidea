@@ -272,8 +272,22 @@ pub fn scan(text: &str) -> PhpScan {
 }
 
 /// 解析 `use` 子句，返回新位置。
+///
+/// 三种形态：`use function/const X;`（不入类导入表，只推进插入点）、
+/// 分组 `use A\{B, C as D};`、多名字 `use A\B as C, D\E;`。
 fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
     i = skip_ws(b, i);
+    // use function xxx / use const xxx：函数/常量导入，不是类导入——只推进插入点。
+    for kw in ["function", "const"] {
+        if text[i..].starts_with(kw) {
+            let after = i + kw.len();
+            if after >= b.len() || b[after].is_ascii_whitespace() {
+                i = skip_to_semicolon(b, i);
+                out.import_at = Some(i);
+                return i;
+            }
+        }
+    }
     // 分组 use：use A\{B, C as D};
     let ns_start = i;
     while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
@@ -292,7 +306,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
             if i == item_start {
                 break;
             }
-            let mut fqn = text[item_start..i].to_string();
+            let mut fqn = text[item_start..i].trim_start_matches('\\').to_string();
             if !prefix.is_empty() {
                 fqn = format!("{prefix}\\{fqn}");
             }
@@ -317,7 +331,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
             }
             break;
         }
-        // 跳到 `}` 后
+        // 跳到组的右花括号后
         while i < b.len() && b[i] != b'}' {
             i += 1;
         }
@@ -326,29 +340,59 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
         out.import_at = Some(i);
         return i;
     }
-    // 单条 use：use A\B as C;
-    let fqn = prefix;
-    let mut alias = fqn.rsplit('\\').next().unwrap_or(&fqn).to_string();
-    if text[i..].starts_with("as") {
-        i += 2;
-        i = skip_ws(b, i);
-        let alias_start = i;
-        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+    // 多名字 use：use A\B [as C], D\E [as F];
+    if !prefix.is_empty() {
+        let first = prefix.trim_start_matches('\\').to_string();
+        let mut alias = first.rsplit('\\').next().unwrap_or(&first).to_string();
+        if text[i..].starts_with("as") {
+            i += 2;
+            i = skip_ws(b, i);
+            let alias_start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if i > alias_start {
+                alias = text[alias_start..i].to_string();
+            }
+        }
+        out.imports.push(Import { fqn: first, alias });
+        // 后续逗号分隔的名字
+        loop {
+            i = skip_ws(b, i);
+            if i >= b.len() || b[i] != b',' {
+                break;
+            }
             i += 1;
+            i = skip_ws(b, i);
+            let item_start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+                i += 1;
+            }
+            if i == item_start {
+                break;
+            }
+            let fqn = text[item_start..i].trim_start_matches('\\').trim_end_matches('\\').to_string();
+            i = skip_ws(b, i);
+            let mut alias = fqn.rsplit('\\').next().unwrap_or(&fqn).to_string();
+            if text[i..].starts_with("as") {
+                i += 2;
+                i = skip_ws(b, i);
+                let alias_start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if i > alias_start {
+                    alias = text[alias_start..i].to_string();
+                }
+            }
+            out.imports.push(Import { fqn, alias });
         }
-        if i > alias_start {
-            alias = text[alias_start..i].to_string();
-        }
-    }
-    if !fqn.is_empty() {
-        out.imports.push(Import { fqn, alias });
     }
     i = skip_to_semicolon(b, i);
     out.import_at = Some(i);
     i
 }
 
-/// 跳过非导入的 use 语句：trait 组合（可带 { ... }）或闭包捕获 use (...)。
 fn skip_non_import_use(b: &[u8], mut i: usize) -> usize {
     i = skip_ws(b, i);
     // 闭包捕获 use ($a, $b)：跳过括号组后停，后续 { 由主循环处理。
@@ -660,7 +704,8 @@ pub fn resolve(name: &str, scan: &PhpScan) -> Option<String> {
 
 /// 该全限定名是否已被导入。
 pub fn is_imported(scan: &PhpScan, fqn: &str) -> bool {
-    scan.imports.iter().any(|im| im.fqn.eq_ignore_ascii_case(fqn))
+    let want = fqn.trim_start_matches('\\');
+    scan.imports.iter().any(|im| im.fqn.trim_start_matches('\\').eq_ignore_ascii_case(want))
 }
 
 /// 导入计划：插入名与可选 `use` 语句。
@@ -852,6 +897,104 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert_eq!(args[0].value, "\"/x\"");
         assert_eq!(args[1].key.as_deref(), Some("name"));
+    }
+
+    /// 对抗性边界：use 语句的各种合法/半合法形态。
+    #[test]
+    fn edge_multi_import_records_every_name() {
+        // PHP 允许 use A\B, C\D; 一条语句多个导入
+        let text = "<?php\nnamespace App;\nuse Vendor\\Pkg\\Route, Other\\Pkg\\Get;\nclass F {}\n";
+        let s = scan(text);
+        assert!(
+            s.imports.iter().any(|im| im.fqn == "Vendor\\Pkg\\Route"),
+            "第一个名字应入表：{:?}",
+            s.imports
+        );
+        assert!(
+            s.imports.iter().any(|im| im.fqn == "Other\\Pkg\\Get"),
+            "第二个名字也应入表：{:?}",
+            s.imports
+        );
+    }
+
+    #[test]
+    fn edge_use_function_const_do_not_pollute_class_imports() {
+        // use function / use const 是命名空间级导入（应推进插入点），但不是类导入
+        let text = "<?php\nuse function Vendor\\helper;\nuse const Vendor\\FLAG;\nuse Vendor\\Pkg\\Route;\nclass F {}\n";
+        let s = scan(text);
+        assert!(
+            !s.imports.iter().any(|im| im.fqn == "function" || im.fqn == "const"),
+            "use function/const 不应以关键字为名入表：{:?}",
+            s.imports
+        );
+        assert!(
+            s.imports.iter().any(|im| im.fqn == "Vendor\\Pkg\\Route"),
+            "真正的类导入仍应入表"
+        );
+    }
+
+    #[test]
+    fn edge_method_named_use_is_not_import() {
+        // PHP 7+ 保留字可作方法名：$obj->use() / Foo::use 不是导入
+        let text = "<?php\nnamespace App;\nuse Vendor\\Pkg\\Route;\n$x->use(1);\nFoo::use(2);\nclass F {}\n";
+        let s = scan(text);
+        assert!(
+            !s.imports.iter().any(|im| im.alias == "use" || im.fqn == "use"),
+            "->use()/::use() 不应进导入表：{:?}",
+            s.imports
+        );
+        assert_eq!(s.imports.len(), 1, "应只有那条真正的 use：{:?}", s.imports);
+    }
+
+    #[test]
+    fn edge_group_use_records_all_members() {
+        let text = "<?php\nnamespace App;\nuse Vendor\\Pkg\\{Route, Get as Getter};\nclass F {}\n";
+        let s = scan(text);
+        assert!(s.imports.iter().any(|im| im.fqn == "Vendor\\Pkg\\Route"), "{:?}", s.imports);
+        assert!(s.imports.iter().any(|im| im.fqn == "Vendor\\Pkg\\Get" && im.alias == "Getter"), "{:?}", s.imports);
+    }
+
+    #[test]
+    fn edge_leading_backslash_import_is_recognized() {
+        // use \Vendor\Pkg\Route; 与 use Vendor\Pkg\Route; 等价，不得重复导入
+        let text = "<?php\nnamespace App;\nuse \\Vendor\\Pkg\\Route;\nclass F {}\n";
+        let s = scan(text);
+        assert!(
+            s.imports.iter().any(|im| im.fqn.trim_start_matches('\\').eq_ignore_ascii_case("Vendor\\Pkg\\Route")
+                || im.alias.eq_ignore_ascii_case("Route")),
+            "前导反斜杠导入应可识别：{:?}",
+            s.imports
+        );
+        // needs_import 不应要求再导一次
+        assert!(
+            !crate::support::annotation::needs_import(&s, "Route", "Vendor\\Pkg\\Route"),
+            "已导入（前导反斜杠）不应要求重复导入"
+        );
+    }
+
+    #[test]
+    fn edge_import_alias_collision_with_keyword_like_names() {
+        // use function 之后不应残留 "function" 别名占用
+        let text = "<?php\nuse function Vendor\\helper;\nuse Vendor\\Pkg\\function;\nclass F {}\n";
+        let s = scan(text);
+        assert!(
+            !s.imports.iter().any(|im| im.fqn == "function"),
+            "use function 关键字不应以 'function' 为名入表：{:?}",
+            s.imports
+        );
+        // 名为 function 的类导入是合法的，应保留
+        assert!(
+            s.imports.iter().any(|im| im.fqn == "Vendor\\Pkg\\function"),
+            "类 Vendor\\Pkg\\function 应正常入表：{:?}",
+            s.imports
+        );
+    }
+
+    #[test]
+    fn edge_anonymous_class_trait_use_not_anchor() {
+        let text = "<?php\nnamespace App;\nuse Vendor\\Pkg\\Route;\n$o = new class { use SomeTrait; };\nclass F {}\n";
+        let s = scan(text);
+        assert!(!s.imports.iter().any(|im| im.fqn.contains("SomeTrait")), "{:?}", s.imports);
     }
 
     #[test]
