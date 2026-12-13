@@ -1,0 +1,176 @@
+//! 项目内调用样例：悬浮卡片附带本项目对目标函数/方法的真实调用。
+//!
+//! 经 IDE 的项目全文搜索（`search_text`）取少量调用行；定义行（`function foo(`
+//! 之类）不算用法。结果由调用方按名字缓存（TTL），悬浮热路径不重复搜索。
+
+use openidea_plugin::host;
+use openidea_plugin::{TextQuery, TextSearch};
+
+use crate::content::source::locate_project;
+use crate::support::text::file_uri;
+
+/// 最多展示的调用样例数。
+pub const MAX_SAMPLES: usize = 3;
+/// 搜索最多取多少行（先过滤定义行，再截断展示）。
+const SEARCH_LIMIT: u32 = 16;
+
+/// 一处调用样例：相对路径、绝对路径、1 起行号、行文本（已截断与转义）。
+pub struct Usage {
+    pub relative: String,
+    pub absolute: String,
+    pub line_no: u32,
+    pub line: String,
+}
+
+/// 项目中对 `name` 的调用样例（最多 [`MAX_SAMPLES`] 条）。
+pub fn find_usages(doc_path: &str, name: &str) -> Vec<Usage> {
+    if name.is_empty() || name.len() > 128 {
+        return Vec::new();
+    }
+    let Some(projects) = host::projects().ok() else { return Vec::new() };
+    let Some(project) = locate_project(&projects, doc_path) else { return Vec::new() };
+    let root = project.root().unwrap_or_default();
+    let query = TextQuery {
+        pattern: format!(r"\b{}\s*\(", regex_escape(name)),
+        regex: true,
+        case_sensitive: false,
+        whole_word: false,
+        exclude: vec!["**/vendor/**".into(), "**/node_modules/**".into(), "**/.git/**".into()],
+        ..TextQuery::default()
+    };
+    let Ok(TextSearch { matches, .. }) = project.search_text(&query, SEARCH_LIMIT) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in matches {
+        let line = m.line.trim();
+        if is_definition_line(line, name) {
+            continue;
+        }
+        let relative = m
+            .location
+            .path
+            .strip_prefix(&root)
+            .unwrap_or(&m.location.path)
+            .trim_start_matches(['/', '\\'])
+            .to_string();
+        out.push(Usage {
+            relative,
+            absolute: m.location.path.clone(),
+            line_no: m.location.range.start.line + 1,
+            line: truncate(line, 120).replace('`', "'"),
+        });
+        if out.len() >= MAX_SAMPLES {
+            break;
+        }
+    }
+    out
+}
+
+/// 卡片「项目内用法」段：`name` 在项目中的调用行（无样例时 `None`）。
+pub fn usages_block(doc_path: &str, name: &str) -> Option<String> {
+    let usages = find_usages(doc_path, name);
+    if usages.is_empty() {
+        return None;
+    }
+    let rows: Vec<String> = usages
+        .iter()
+        .map(|u| {
+            format!(
+                "- [`{}:{}`]({}#L{}) `{}`",
+                u.relative,
+                u.line_no,
+                file_uri(&u.absolute),
+                u.line_no,
+                u.line
+            )
+        })
+        .collect();
+    Some(format!("### 项目内用法\n\n{}", rows.join("\n")))
+}
+
+/// 该行是否是 `name` 的定义（`function foo(` / `def foo(` 之类），而非调用。
+fn is_definition_line(line: &str, name: &str) -> bool {
+    for marker in ["function ", "function&", "def ", "fn ", "func "] {
+        let Some(at) = line.find(marker) else { continue };
+        let rest = line[at + marker.len()..].trim_start_matches(['&', ' ']);
+        if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+            let after = &rest[name.len()..];
+            if !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 正则元字符转义（调用名可能含 `\` 等）。
+fn regex_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 按字符截断（UTF-8 安全）。
+fn truncate(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{Location, Position, Range, TextMatch, TextSearch};
+
+    #[test]
+    fn filters_definition_lines_and_escapes_regex() {
+        assert!(is_definition_line("function legacySend() {}", "legacySend"));
+        assert!(is_definition_line("    public static function isBanned(string $id): bool {}", "isBanned"));
+        assert!(is_definition_line("export function foo() {", "foo"));
+        assert!(!is_definition_line("$banned = $this->limit->isBanned($id);", "isBanned"));
+        assert!(!is_definition_line("factory($x);", "factory"));
+        assert_eq!(regex_escape("a\\b.c"), "a\\\\b\\.c");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn usage_block_lists_call_sites_not_definitions() {
+        let _mock = MockHost::install();
+        _mock.on_search(|_q, _l| {
+            Ok(TextSearch {
+                matches: vec![
+                    TextMatch {
+                        location: Location {
+                            path: "/project/app/Http/LimitController.php".into(),
+                            range: Range::new(Position::new(41, 4), Position::new(41, 20)),
+                        },
+                        line: "        $banned = $this->limit->isBanned($id);".into(),
+                    },
+                    TextMatch {
+                        location: Location {
+                            path: "/project/app/service/LimitService.php".into(),
+                            range: Range::new(Position::new(9, 0), Position::new(9, 40)),
+                        },
+                        line: "    public static function isBanned(string $id): bool {}".into(),
+                    },
+                ],
+                limit_hit: false,
+            })
+        });
+        let block = usages_block("/project/app/Http/LimitController.php", "isBanned").expect("应有用法样例");
+        assert!(block.starts_with("### 项目内用法"), "{block}");
+        assert!(block.contains("`app/Http/LimitController.php:42`"), "{block}");
+        assert!(block.contains("$this->limit->isBanned($id)"), "{block}");
+        assert!(block.contains("#L42"), "{block}");
+        assert!(!block.contains("LimitService.php"), "定义行不算用法：{block}");
+    }
+}
