@@ -144,7 +144,9 @@ impl Providers for ChinesePhpDocument {
         if doc.language != "php" { return Vec::new(); }
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = php_scan::scan(&doc.text);
-        let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else { return Vec::new() };
+        let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else {
+            return builtin_completions(&doc.text, cursor);
+        };
         self.ensure_annotation_index(&doc.path);
         let idx = self.annotations.borrow();
         if idx.is_empty() { return Vec::new(); }
@@ -240,12 +242,14 @@ impl DiagnosticsProvider for ChinesePhpDocument {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
         if doc.language != "php" { return Vec::new(); }
         let file = php_scan::scan(&doc.text);
-        self.ensure_annotation_index(&doc.path);
-        // 项目里一个注解类都没有，说明不用注解，别刷警告。
-        if self.annotations.borrow().is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::new();
+        // 弃用/移除函数警告（与注解无关，总在跑）
+        out.extend(deprecated_diagnostics(doc));
+        self.ensure_annotation_index(&doc.path);
+        // 项目里一个注解类都没有，说明不用注解，别刷注解警告。
+        if self.annotations.borrow().is_empty() {
+            return out;
+        }
         for tag in php_scan::all_doc_tags(&file, &doc.text) {
             let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
             if self.annotations.borrow().find(&fqn).is_some() {
@@ -268,3 +272,76 @@ impl DiagnosticsProvider for ChinesePhpDocument {
     }
 }
 
+/// PHP 内置函数补全：按已输入前缀匹配内置名，给出中文一句话说明。
+fn builtin_completions(text: &str, cursor: usize) -> Vec<CompletionItem> {
+    let b = text.as_bytes();
+    let mut start = cursor.min(b.len());
+    while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+        start -= 1;
+    }
+    let typed = &text[start..cursor.min(b.len())];
+    if typed.is_empty() { return Vec::new(); }
+    let lower = typed.to_ascii_lowercase();
+    let mut items = Vec::new();
+    for name in crate::content::docs::BUILTIN_NAMES.iter() {
+        if !name.starts_with(&lower) { continue; }
+        let doc = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name));
+        let summary = doc.and_then(first_line_summary);
+        let mut item = CompletionItem::new(name, CompletionKind::Function);
+        item.detail = Some(format!("{name}()"));
+        if let Some(s) = summary {
+            item.documentation = Some(s);
+        }
+        item.sort_text = Some(format!("{}{}", if *name == lower { 0 } else { 1 }, name));
+        items.push(item);
+        if items.len() >= 100 { break; }
+    }
+    items
+}
+
+/// 文档 Markdown 的一句话摘要（首个非签名的正文行）。
+fn first_line_summary(markdown: &str) -> Option<String> {
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("\u{60}\u{60}\u{60}") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || trimmed == "---" { continue; }
+        let clean = trimmed.trim_start_matches('*').trim();
+        if clean.is_empty() || clean.starts_with('[') { continue; }
+        return Some(clean.to_string());
+    }
+    None
+}
+
+/// 扫描调用点，对弃用/移除的 PHP 内置函数给出中文警告。
+fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let bytes = doc.text.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut name_end = i;
+            while name_end > 0 && (bytes[name_end - 1].is_ascii_alphanumeric() || bytes[name_end - 1] == b'_') {
+                name_end -= 1;
+            }
+            if name_end < i {
+                let name = &doc.text[name_end..i];
+                if let Some(info) = crate::content::deprecated::deprecated_function(name) {
+                    out.push(
+                        Diagnostic::new(
+                            byte_range(&doc.text, name_end, i),
+                            Severity::Warning,
+                            format!("{} \u{60}{}\u{60}：{}", info.since, name, info.replacement),
+                        )
+                        .code("deprecated-function"),
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}

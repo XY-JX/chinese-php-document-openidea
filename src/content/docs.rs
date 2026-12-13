@@ -41,6 +41,11 @@ fn constant_original_for(name: &str) -> Option<&'static str> {
     Some(CONSTANTS_EN[at].1)
 }
 
+/// 已翻译为中文的内置函数数量。
+pub fn translated_count() -> usize {
+    DOCUMENTS.len()
+}
+
 /// 是否为 PHP 内置函数名。
 pub fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.binary_search(&name).is_ok()

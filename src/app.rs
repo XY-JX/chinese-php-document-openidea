@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use openidea_plugin::host::Project;
 use openidea_plugin::{
-    Context, Error, Event, EventKind, Invocation, NotificationLevel, Plugin, host,
+    Context, Error, Event, EventKind, Invocation, NotificationLevel, Plugin, StatusItem, host,
 };
 
 use crate::support::annotation::AnnotationIndex;
@@ -80,6 +80,7 @@ impl Plugin for ChinesePhpDocument {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         host::subscribe(EventKind::SettingsChanged)?;
         sync_all(None);
+        set_coverage_status();
         Ok(())
     }
 
@@ -176,6 +177,21 @@ fn sync_all(ctx: Option<&Invocation>) {
             sync_project(&project, hide);
         }
     }
+}
+
+/// 状态栏显示内置函数文档翻译覆盖率。
+fn set_coverage_status() {
+    let total = crate::content::docs::BUILTIN_NAMES.len();
+    let translated = crate::content::docs::translated_count();
+    let pct = translated.saturating_mul(100).checked_div(total).unwrap_or(0);
+    host::set_status_item(
+        "php-doc-coverage",
+        &StatusItem {
+            text: format!("中译 {pct}%"),
+            tooltip: Some(format!("PHP 内置函数文档：{translated}/{total} 已翻译为中文")),
+            command: None,
+        },
+    );
 }
 
 #[cfg(test)]

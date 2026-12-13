@@ -57,7 +57,7 @@ function run(cmd, opts = {}) {
 
 // 4. openidea-plugin check
 {
-  const cli = path.join(process.env.USERPROFILE || '', '.cargo', 'bin', 'openidea-plugin.exe');
+  const cli = path.join(process.env.HOME || process.env.USERPROFILE || '', '.cargo', 'bin', process.platform === 'win32' ? 'openidea-plugin.exe' : 'openidea-plugin');
   const out = existsSync(cli) ? run(`"${cli}" check "${root}"`) : null;
   if (out && /ok\s*$/.test(out.trim())) ok('openidea-plugin check');
   else if (!out) ok('openidea-plugin check（CLI 不在本机，跳过）');

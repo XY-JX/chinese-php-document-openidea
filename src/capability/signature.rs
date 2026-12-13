@@ -1,0 +1,82 @@
+//! 签名帮助：内置函数调用时给出中文参数说明。
+
+use openidea_plugin::language_features::{LanguageFeatures, Parameter, ParameterLabel, Signature, SignatureHelp};
+use openidea_plugin::providers::Document;
+use openidea_plugin::{Position, text};
+
+use crate::content::signature::{self, SignatureInfo};
+
+/// 从文档 Markdown 构造签名帮助。
+pub fn signature_help_for(markdown: &str) -> Option<SignatureHelp> {
+    let info = signature::parse_signature(markdown)?;
+    Some(build_help(&info))
+}
+
+fn build_help(info: &SignatureInfo) -> SignatureHelp {
+    let mut label = format!("{}(", info.name);
+    let mut params = Vec::new();
+    for (i, p) in info.params.iter().enumerate() {
+        if i > 0 { label.push_str(", "); }
+        let start = label.len() as u32;
+        let text = if p.type_hint.is_empty() {
+            format!("${}", p.name)
+        } else {
+            format!("{} ${}", p.type_hint, p.name)
+        };
+        label.push_str(&text);
+        let end = label.len() as u32;
+        let doc = if let Some(d) = &p.default {
+            format!("默认值：{d}")
+        } else if p.optional {
+            "可选参数".to_string()
+        } else {
+            String::new()
+        };
+        params.push(Parameter {
+            label: ParameterLabel::Offsets((start, end)),
+            documentation: if doc.is_empty() { None } else { Some(doc) },
+        });
+    }
+    label.push(')');
+    if !info.return_type.is_empty() {
+        label.push_str(": ");
+        label.push_str(&info.return_type);
+    }
+    SignatureHelp {
+        signatures: vec![Signature {
+            label,
+            documentation: Some(format!("PHP 内置函数 `{}`", info.name)),
+            parameters: params,
+        }],
+        active_signature: 0,
+        active_parameter: 0,
+    }
+}
+
+/// 在光标处算出当前激活的参数下标，写入 SignatureHelp。
+pub fn with_active_param(mut help: SignatureHelp, arg_index: u32) -> SignatureHelp {
+    if let Some(sig) = help.signatures.first_mut() {
+        let n = sig.parameters.len() as u32;
+        help.active_parameter = if n == 0 { 0 } else { arg_index.min(n - 1) };
+    }
+    help
+}
+
+/// 内置函数的签名帮助入口。
+pub fn builtin_signature_help(doc: &Document, at: Position) -> Option<SignatureHelp> {
+    let cursor = text::offset(&doc.text, at)?;
+    let (name_start, _paren, arg_idx) = signature::active_call_arg(&doc.text, cursor)?;
+    let name = &doc.text[name_start..doc.text[name_start..].find('(').map(|r| name_start + r)?];
+    let name = name.trim();
+    let markdown = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name))?;
+    let help = signature_help_for(markdown)?;
+    Some(with_active_param(help, arg_idx as u32))
+}
+
+impl LanguageFeatures for crate::app::ChinesePhpDocument {
+    fn signature_help(&mut self, doc: &Document, at: Position) -> Option<SignatureHelp> {
+        if doc.language != "php" { return None; }
+        if doc.text.len() > crate::app::MAX_DOCUMENT { return None; }
+        builtin_signature_help(doc, at)
+    }
+}

@@ -1,10 +1,15 @@
-# PHP 中文文档 · OpenIDEA 原生适配
+# PHP 中文助手 · OpenIDEA 插件
 
-为 **OpenIDEA 0.1.55** 准备的离线 PHP 内置函数中文悬浮文档插件。原版 JetBrains Chinese PHP Document 的 `.jar` 依赖 IntelliJ / PHP 插件接口，不能直接在 OpenIDEA 中安装；本项目使用 OpenIDEA 原生 WebAssembly 插件接口重新实现文档展示。
+PHP 开发中文助手：内置函数中文文档、补全与签名帮助、注解支持、弃用函数提示、行内参数名提示、项目源码卡片。原版 JetBrains Chinese PHP Document 的 `.jar` 依赖 IntelliJ / PHP 插件接口，不能直接在 OpenIDEA 中安装；本项目使用 OpenIDEA 原生 WebAssembly 插件接口重新实现文档展示。
 
 **当前状态：文档来源已换基为 PHP 手册官方中文译本（php/doc-zh），本地全量构建通过：1,554 个函数页归并为 1,552 个函数（跳过 2 个方法页），33 处共享引用已解析；npm 23 项与 Rust 53 项测试全绿。建议在真实 OpenIDEA 中安装后按 §4 验证 Hover 效果。**
 
 ## 功能范围
+
+- **内置函数补全与签名帮助**：str_ 补全出带中文说明的 strpos(haystack, needle)；调用时给中文参数提示。
+- **弃用函数诊断**：each()/mysql_query() 等给出中文弃用警告与替代建议。
+- **行内参数名提示**：调用处显示 →haystack: 形式的参数名（可在设置关闭）。
+- **PHPDoc 模板片段**：phpdoc/phpdocm/cls 等片段快速生成中文占位注释。
 
 - 在 PHP 内置函数调用名称上悬浮，追加离线中文文档，保留语言服务原有内容。
 - **速览布局**：悬浮统一为「签名置顶 → 分隔线 → 一句话标题 → 参数速览 → 详情章节 → 来源」——一眼可见签名与参数。内置函数正文沿用官方中文章节（说明 / 参数 / 返回值 / 示例 / 注释 / 参见）；框架/自定义符号的源码悬浮同布局，完整保留方法注释：docblock 摘要、参数速览、参数说明（含描述）、返回值、`@see` 等标注、来源路径。

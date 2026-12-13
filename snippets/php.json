@@ -1,0 +1,91 @@
+{
+  "phpdoc-function": {
+    "prefix": "phpdoc",
+    "body": [
+      "/**",
+      " * ${1:一句话说明函数用途}",
+      " *",
+      " * @param ${2:类型} \\$${3:参数名} ${4:参数说明}",
+      " * @return ${5:类型} ${6:返回值说明}",
+      " */"
+    ],
+    "description": "PHPDoc 函数注释模板（中文占位）"
+  },
+  "phpdoc-method": {
+    "prefix": "phpdocm",
+    "body": [
+      "/**",
+      " * ${1:一句话说明方法用途}",
+      " *",
+      " * @param ${2:类型} \\$${3:参数名} ${4:参数说明}",
+      " * @return ${5:类型} ${6:返回值说明}",
+      " * @throws ${7:异常类} ${8:抛出条件}",
+      " */"
+    ],
+    "description": "PHPDoc 方法注释模板（含 @throws）"
+  },
+  "phpdoc-class": {
+    "prefix": "phpdocc",
+    "body": [
+      "/**",
+      " * ${1:一句话说明类职责}",
+      " */"
+    ],
+    "description": "PHPDoc 类注释模板"
+  },
+  "phpdoc-property": {
+    "prefix": "phpdocp",
+    "body": [
+      "/**",
+      " * @var ${1:类型} ${2:属性说明}",
+      " */"
+    ],
+    "description": "PHPDoc 属性注释模板"
+  },
+  "php-try-catch": {
+    "prefix": "tryc",
+    "body": [
+      "try {",
+      "    ${1:// 正常逻辑}",
+      "} catch (\\${2:Exception} \\$e) {",
+      "    ${3:// 异常处理}",
+      "}"
+    ],
+    "description": "try/catch 模板（中文占位）"
+  },
+  "php-foreach": {
+    "prefix": "fore",
+    "body": [
+      "foreach (\\$${1:items} as \\$${2:item}) {",
+      "    ${3:// 循环体}",
+      "}"
+    ],
+    "description": "foreach 模板"
+  },
+  "php-function": {
+    "prefix": "fn",
+    "body": [
+      "/**",
+      " * ${1:一句话说明}",
+      " */",
+      "function ${2:name}(${3:参数}): ${4:void}",
+      "{",
+      "    ${5:// 实现}",
+      "}"
+    ],
+    "description": "函数声明 + PHPDoc 模板"
+  },
+  "php-class": {
+    "prefix": "cls",
+    "body": [
+      "/**",
+      " * ${1:一句话说明类职责}",
+      " */",
+      "class ${2:Name}",
+      "{",
+      "    ${3:// 类体}",
+      "}"
+    ],
+    "description": "类声明 + PHPDoc 模板"
+  }
+}

@@ -1,0 +1,128 @@
+//! 行内提示：内置函数调用处显示中文参数名。
+//!
+//! `strpos($a, $b)` → `strpos(→haystack: $a, →needle: $b)`
+
+use openidea_plugin::inlay_hints::{InlayHint, InlayKind, InlayHints};
+use openidea_plugin::providers::Document;
+#[allow(unused_imports)]
+use openidea_plugin::{Position, Range, text};
+
+use crate::content::signature;
+
+impl InlayHints for crate::app::ChinesePhpDocument {
+    fn inlay_hints(&mut self, doc: &Document, range: Range) -> Vec<InlayHint> {
+        if doc.language != "php" { return Vec::new(); }
+        if doc.text.len() > crate::app::MAX_DOCUMENT { return Vec::new(); }
+        let start = text::offset(&doc.text, range.start).unwrap_or(0);
+        let end = text::offset(&doc.text, range.end).unwrap_or(doc.text.len());
+        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+
+        let mut hints = Vec::new();
+        let bytes = doc.text.as_bytes();
+        let mut i = lo;
+        while i < hi.min(bytes.len()) {
+            if bytes[i] == b'(' {
+                let mut name_end = i;
+                while name_end > 0 && (bytes[name_end - 1].is_ascii_alphanumeric() || bytes[name_end - 1] == b'_') {
+                    name_end -= 1;
+                }
+                if name_end < i {
+                    let name = &doc.text[name_end..i];
+                    if let Some(h) = hints_for_call(doc, name, i) {
+                        hints.extend(h);
+                    }
+                }
+            }
+            i += 1;
+        }
+        hints
+    }
+}
+
+/// 为单个调用点生成参数名提示。
+fn hints_for_call(doc: &Document, name: &str, open_paren: usize) -> Option<Vec<InlayHint>> {
+    let markdown = crate::content::docs::document_for(name).or_else(|| crate::content::docs::original_for(name));
+    eprintln!("hints_for_call name={name} has_md={}", markdown.is_some());
+    let markdown = markdown?;
+    let info = signature::parse_signature(markdown);
+    eprintln!("hints_for_call parsed={:?}", info.as_ref().map(|i| (i.name.clone(), i.params.len())));
+    let info = info?;
+    if info.params.is_empty() { return None; }
+    let offsets = signature::arg_start_offsets(&doc.text, open_paren);
+    if offsets.is_empty() { return None; }
+    let mut hints = Vec::new();
+    for (idx, &off) in offsets.iter().enumerate() {
+        if idx >= info.params.len() { break; }
+        // 空参数（调用点没传）不提示
+        let next = offsets.get(idx + 1).copied().unwrap_or_else(|| {
+            doc.text[off..].find(')').map(|r| off + r).unwrap_or(off)
+        });
+        if next <= off { continue; }
+        let arg = doc.text[off..next].trim();
+        if arg.is_empty() { continue; }
+        let param = &info.params[idx];
+        // 提示放在参数起始处：→name:
+        let pos = text::position(&doc.text, off);
+        hints.push(
+            InlayHint::new(pos, format!("{}:", param.name))
+                .kind(InlayKind::Parameter)
+                .tooltip(format!(
+                    "{} {}",
+                    if param.type_hint.is_empty() { "(无类型)".to_string() } else { param.type_hint.clone() },
+                    param.name
+                ))
+                .padding_right(),
+        );
+    }
+    if hints.is_empty() { None } else { Some(hints) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    fn document(source: &str) -> Document {
+        Document { language: "php".into(), text: source.into(), ..Document::default() }
+    }
+
+    #[test]
+    fn hints_for_call_direct() {
+        let _mock = MockHost::install();
+        let src = "<?php\n$result = strpos($a, $b);\n";
+        let doc = document(src);
+        let open = doc.text.find('(').unwrap();
+        eprintln!("open={} name_before={:?}", open, &doc.text[open.saturating_sub(6)..open]);
+        let h = hints_for_call(&doc, "strpos", open);
+        eprintln!("hints={:?}", h.as_ref().map(|v| v.len()));
+        assert!(h.is_some(), "hints_for_call 应返回提示");
+        assert_eq!(h.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn shows_param_names_for_builtin_call() {
+        let _mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\n$result = strpos($a, $b);\n");
+        let full = Range {
+            start: Position { line: 0, character: 0 },
+            end: Position { line: 2, character: 0 },
+        };
+        let hints = plugin.inlay_hints(&doc, full);
+        let labels: Vec<&str> = hints.iter().map(|h| h.label.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("haystack")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("needle")), "{labels:?}");
+    }
+
+    #[test]
+    fn no_hints_for_unknown_function() {
+        let _mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\nunknown_fn($a, $b);\n");
+        let full = Range {
+            start: Position { line: 0, character: 0 },
+            end: Position { line: 2, character: 0 },
+        };
+        assert!(plugin.inlay_hints(&doc, full).is_empty());
+    }
+}
