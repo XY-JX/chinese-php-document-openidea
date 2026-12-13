@@ -5,6 +5,7 @@
  *   node scripts/prerelease.mjs
  *
  * 检查项（对应 DEVELOPMENT.md §5.2 检查清单）：
+ *   0. 数据演练：取最新上游译文并建表（测的 == 发的，含条目连续性护栏）
  *   1. cargo test（含导入边角矩阵）
  *   2. npm test（工作流约束）
  *   3. cargo clippy --all-targets 零告警
@@ -14,7 +15,8 @@
  *   7. 清单引用文件齐全（schema / icon / wasm）
  */
 import { execSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,6 +31,33 @@ function run(cmd, opts = {}) {
   } catch (e) {
     return null;
   }
+}
+
+// 0. 数据演练：打 tag 前用最新上游译文完整跑一遍数据管线（取数 → 建表），
+// 保证「测的 == 发的」；上游布局漂移、条目骤降、网络故障在此暴露而不是 tag 之后的 CI。
+// 需要网络（git ls-remote + 下载归档）；走代理的机器设 HTTPS_PROXY，Node 侧自动启用（NODE_USE_ENV_PROXY）。
+{
+  const emit = path.join(os.tmpdir(), `prerelease-data-${process.pid}.txt`);
+  process.env.GITHUB_OUTPUT = emit;
+  process.env.NODE_USE_ENV_PROXY = '1';
+  const fetched = run('node scripts/fetch-manual.mjs');
+  const outputs = existsSync(emit) ? readFileSync(emit, 'utf8') : '';
+  const pick = (key) => outputs.match(new RegExp(`^${key}=(.*)$`, 'm'))?.[1]?.trim();
+  const source = pick('source');
+  const enSource = pick('en_source');
+  if (source && enSource) {
+    const built = run(`node scripts/build-docs.mjs --source "${source}" --en-source "${enSource}" --en-entities "${pick('en_entities')}" --out data`);
+    if (built && existsSync(path.join(root, 'data', 'coverage.json'))) {
+      const cov = JSON.parse(readFileSync(path.join(root, 'data', 'coverage.json'), 'utf8'));
+      ok(`数据演练（最新译文）：doc-zh@${(pick('zh_rev') || '').slice(0, 7)}，译文 ${cov.functions} / 条目 ${cov.builtinNames}`);
+    } else {
+      fail('数据演练：建表', (built || '').slice(-400));
+    }
+  } else {
+    fail('数据演练：取最新译文', (fetched || '').slice(-400));
+  }
+  delete process.env.GITHUB_OUTPUT;
+  rmSync(emit, { force: true });
 }
 
 // 1. cargo test

@@ -15,8 +15,8 @@ import path from 'node:path';
 
 const run = promisify(execFile);
 
-const DOC_ZH = { repository: 'php/doc-zh', prefix: 'doc-zh' };
-const DOC_EN = { repository: 'php/doc-en', prefix: 'doc-en' };
+const DOC_ZH = { repository: 'php/doc-zh', prefix: 'doc-zh', env: 'DOC_ZH_REV' };
+const DOC_EN = { repository: 'php/doc-en', prefix: 'doc-en', env: 'DOC_EN_REV' };
 const LEGACY_ZH = {
   repository: 'php/doc-zh',
   prefix: 'doc-zh-legacy',
@@ -53,7 +53,14 @@ async function download(url) {
 }
 
 /// 默认分支 HEAD 的提交号：下载按它内容寻址，溯源也记它。
-async function resolveHead(repository) {
+/// 应急兼容阀：`DOC_ZH_REV` / `DOC_EN_REV` 可钉回指定提交（上游故障时保发布）。
+async function resolveHead(repository, envName) {
+  const pinned = (envName && process.env[envName] ? process.env[envName] : '').trim();
+  if (pinned) {
+    if (!/^[0-9a-f]{7,40}$/.test(pinned)) throw new Error(`${envName} 不是提交号：${pinned}`);
+    console.log(`${repository} 经 ${envName} 钉回提交：${pinned}`);
+    return pinned;
+  }
   const { stdout } = await run('git', ['ls-remote', `https://github.com/${repository}`, 'HEAD']);
   const sha = stdout.trim().split(/\s+/)[0] ?? '';
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`${repository} HEAD 解析失败：${sha || '(空)'}`);
@@ -67,7 +74,7 @@ function verify(bytes, expected, label) {
 
 /// 取数解包：`spec.revision` 给定则用固定快照（哈希校验），否则解析默认分支 HEAD。
 async function fetchArchive(spec) {
-  const revision = spec.revision ?? await resolveHead(spec.repository);
+  const revision = spec.revision ?? await resolveHead(spec.repository, spec.env);
   const bytes = await download(`https://codeload.github.com/${spec.repository}/tar.gz/${revision}`);
   if (spec.archiveSha256) verify(bytes, spec.archiveSha256, `${spec.repository} 归档`);
   const archivePath = path.join(directory, `${spec.prefix}.tar.gz`);

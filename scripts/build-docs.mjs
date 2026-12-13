@@ -1,8 +1,10 @@
 // 从 php/doc-zh 官方中文译本构建静态文档表：展开实体、解析 refentry、渲染 Markdown。
 import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { readFileSync as readSync } from 'node:fs';
+import { existsSync, readFileSync as readSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { checkBaseline } from './baseline.mjs';
 import { collectEntities, expandEntities } from './entities.mjs';
 import { collectIds, parseXml, renderConstant, renderEntry, resolveIncludes, rustTable } from './refentry.mjs';
 
@@ -278,6 +280,23 @@ const sortedConstEn = [...constantsEn.keys()].sort();
 // 内置函数名单：doc-en 函数页文件名 ∪ 已收录函数名，供兜底判断。
 const builtins = [...new Set([...sorted, ...enPageNames])].sort();
 if (builtins.length < 1000) throw new Error(`内置函数名单数量异常：${builtins.length}`);
+// 新旧连续性护栏：条目骤降说明上游重组且迁移期兜底没接住；有意重组时确认后更新基线。
+{
+  const baselinePath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'data-baseline.json');
+  if (existsSync(baselinePath)) {
+    const baseline = JSON.parse(await readFile(baselinePath, 'utf8'));
+    const problems = checkBaseline(
+      { builtinNames: builtins.length, functions: sorted.length, constantsTotal: sortedConst.length + sortedConstEn.length },
+      baseline,
+    );
+    if (problems.length) {
+      throw new Error(
+        `条目数较 scripts/data-baseline.json 骤降：${problems.join('；')}。`
+        + '若为上游有意重组（如扩展迁出），确认迁移期兜底后更新该基线文件再发布。',
+      );
+    }
+  }
+}
 const out = path.resolve(values.out);
 await mkdir(out, { recursive: true });
 await writeFile(path.join(out, 'functions.json'),
