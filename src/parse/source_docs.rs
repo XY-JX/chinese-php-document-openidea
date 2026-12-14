@@ -1,6 +1,7 @@
 //! 从项目源码文本中提取函数/类定义行与紧邻的 docblock，供悬浮开关开启时
 //! 为框架、自定义符号提供“来自源码”的悬浮内容。docblock 解析为结构化摘要/参数/返回。
 
+#[derive(Clone)]
 pub struct Definition {
     pub signature: String,
     pub doc: Option<DocComment>,
@@ -9,6 +10,7 @@ pub struct Definition {
 }
 
 /// 结构化 docblock：一句话标题 + 参数列表 + 返回 + 其余标注。
+#[derive(Clone)]
 pub struct DocComment {
     pub summary: String,
     pub params: Vec<(String, String)>,

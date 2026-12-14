@@ -811,8 +811,9 @@ pub fn unquote(s: &str) -> Option<String> {
 /// 字符串里的伪 docblock 可能误判为「在内」，但不会漏判——误判只多走一次
 /// 完整解析，不影响正确性；漏判才会丢功能（超大 docblock >4KiB 时）。
 pub fn cursor_in_docblock(text: &str, cursor: usize) -> bool {
-    let end = cursor.min(text.len());
-    let start = end.saturating_sub(4096);
+    // 窗口边界都落字符边界：按字节截窗会切穿多字节字符直接 panic（0.5.10 崩溃报告）。
+    let end = text.floor_char_boundary(cursor.min(text.len()));
+    let start = text.floor_char_boundary(end.saturating_sub(4096));
     let before = &text[start..end];
     let open = before.rfind("/**");
     let close = before.rfind("*/");
@@ -826,6 +827,15 @@ pub fn cursor_in_docblock(text: &str, cursor: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_in_docblock_window_never_splits_chars() {
+        // 0.5.10 崩溃报告：窗口起点按字节算（end-4096）落在汉字中间直接 panic。
+        let code = format!("<?php\n{}", "态".repeat(3000));
+        assert!(!cursor_in_docblock(&code, code.len()), "代码区光标不在 docblock 内");
+        let in_doc = format!("<?php\n/**\n * {}\n */\nfoo();\n", "语".repeat(100));
+        assert!(cursor_in_docblock(&in_doc, 12), "docblock 内光标应判定在内");
+    }
 
     #[test]
     fn parses_namespace_and_imports() {

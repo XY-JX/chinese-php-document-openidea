@@ -55,12 +55,18 @@ pub struct ChinesePhpDocument {
     pub(crate) usage_cache: RefCell<TtlCache>,
     /// 用法搜索预算窗口：(窗口起点, 已用新搜索次数)。
     pub(crate) usage_budget: Cell<Option<(std::time::Instant, u32)>>,
+    /// 项目符号定义缓存：`(路径\0类\0名)` → (构建时间, 定义)。
+    pub(crate) definition_cache: RefCell<DefinitionCache>,
+    /// 弃用解析预算窗口（同用法预算：限次新 find_hits，缓存命中不计）。
+    pub(crate) deprecated_budget: Cell<Option<(std::time::Instant, u32)>>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
 type TokensCache = Option<(String, u64, u64, Vec<crate::parse::call::Token>)>;
 /// TTL 字符串缓存槽：键 → (构建时间, 值)。
 type TtlCache = HashMap<String, (std::time::Instant, Option<String>)>;
+/// 定义缓存槽：键 → (构建时间, 结构化定义)。
+type DefinitionCache = HashMap<String, (std::time::Instant, Option<crate::parse::source_docs::Definition>)>;
 
 /// 文本指纹（FNV-1a 64）：文档缓存键的一部分，文本一变（哪怕同字节数）必变。
 fn text_fingerprint(text: &str) -> u64 {
@@ -129,6 +135,15 @@ impl ChinesePhpDocument {
                 return value.clone();
             }
         }
+        // 预算护栏：每窗口限次新 find_hits（读文件+全文抽定义），缓存命中不受影响。
+        let (since, used) = match self.deprecated_budget.get() {
+            Some((since, used)) if since.elapsed() <= crate::support::annotation::INDEX_TTL => (since, used),
+            _ => (std::time::Instant::now(), 0),
+        };
+        if used >= crate::content::usages::SEARCH_BUDGET {
+            return None;
+        }
+        self.deprecated_budget.set(Some((since, used + 1)));
         let chosen = source::find_hits(doc_path, name, preferred, "php").into_iter().find(|hit| {
             match preferred {
                 Some(preferred) => hit
@@ -168,6 +183,36 @@ impl ChinesePhpDocument {
         self.usage_budget.set(Some((since, used + 1)));
         let value = crate::content::usages::usages_block(doc_path, name);
         let mut cache = self.usage_cache.borrow_mut();
+        if cache.len() >= 512 { cache.clear(); }
+        cache.insert(key, (std::time::Instant::now(), value.clone()));
+        value
+    }
+
+    /// 项目符号的结构化定义（带 TTL 缓存）：签名帮助与行内提示**逐键触发**，
+    /// 不缓存就每次按键都走「查符号 → 读文件 → 全文抽定义」（0.5.10 慢报告）。
+    pub(crate) fn definition_cached(
+        &self,
+        doc_path: &str,
+        name: &str,
+        preferred: Option<&str>,
+    ) -> Option<crate::parse::source_docs::Definition> {
+        use std::ops::Deref;
+        let key = format!(
+            "{}\u{1}{}\u{1}{}",
+            doc_path,
+            preferred.unwrap_or_default().to_ascii_lowercase(),
+            name.to_ascii_lowercase()
+        );
+        {
+            let cache = self.definition_cache.borrow();
+            if let Some((at, value)) = cache.deref().get(&key)
+                && at.elapsed() <= crate::support::annotation::INDEX_TTL
+            {
+                return value.clone();
+            }
+        }
+        let value = source::find_definition(doc_path, name, preferred, "php");
+        let mut cache = self.definition_cache.borrow_mut();
         if cache.len() >= 512 { cache.clear(); }
         cache.insert(key, (std::time::Instant::now(), value.clone()));
         value

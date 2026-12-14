@@ -135,7 +135,11 @@ fn pick_active(infos: &[SignatureInfo], arg_index: u32) -> u32 {
 }
 
 /// 签名帮助入口：内置函数 → 项目自定义函数。
-pub fn builtin_signature_help(doc: &Document, at: Position) -> Option<SignatureHelp> {
+pub fn builtin_signature_help(
+    app: &crate::app::ChinesePhpDocument,
+    doc: &Document,
+    at: Position,
+) -> Option<SignatureHelp> {
     let cursor = text::offset(&doc.text, at)?;
     let (name_start, _paren, arg_idx, named) = signature::active_call_arg(&doc.text, cursor)?;
     let name = &doc.text[name_start..doc.text[name_start..].find('(').map(|r| name_start + r)?];
@@ -161,7 +165,7 @@ pub fn builtin_signature_help(doc: &Document, at: Position) -> Option<SignatureH
     }
     // 2. 项目自定义函数（当前文档或符号索引）
     if let Some(def) = source_docs::extract_definition_for(&doc.text, name, "php")
-        .or_else(|| crate::content::source::find_definition(&doc.path, name, None, "php"))
+        .or_else(|| app.definition_cached(&doc.path, name, None))
         && let Some(info) = signature::parse_signature_line(&def.signature)
         && let Some(help) = signature_help_for_info(&info) {
             // 用 docblock 的参数说明充实提示
@@ -180,7 +184,7 @@ impl LanguageFeatures for crate::app::ChinesePhpDocument {
     fn signature_help(&mut self, doc: &Document, at: Position) -> Option<SignatureHelp> {
         if doc.language != "php" { return None; }
         if doc.text.len() > crate::app::MAX_DOCUMENT { return None; }
-        builtin_signature_help(doc, at)
+        builtin_signature_help(self, doc, at)
     }
 }
 
@@ -198,7 +202,7 @@ mod tests {
         let doc = document("<?php\nfunction greet(string $name, int $times = 1): string {}\ngreet($x, $y);\n");
         // 光标在 greet($x, |$y)
         let at = Position { line: 2, character: 11 };
-        let help = builtin_signature_help(&doc, at).expect("自定义函数应有签名帮助");
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).expect("自定义函数应有签名帮助");
         let sig = &help.signatures[0];
         assert!(sig.label.contains("greet"), "{}", sig.label);
         assert_eq!(sig.parameters.len(), 2);
@@ -209,7 +213,7 @@ mod tests {
     fn custom_fn_signature_help_carries_doc_params() {
         let doc = document("<?php\n/**\n * 打招呼\n * @param string $name 人名\n * @param int $times 次数\n * @return string\n */\nfunction greet(string $name, int $times = 1): string {}\ngreet($x, $y);\n");
         let at = Position { line: 8, character: 11 };
-        let help = builtin_signature_help(&doc, at).expect("自定义函数应有签名帮助");
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).expect("自定义函数应有签名帮助");
         let p0 = &help.signatures[0].parameters[0];
         assert_eq!(p0.documentation.as_deref(), Some("人名"), "{:?}", p0);
         let p1 = &help.signatures[0].parameters[1];
@@ -220,7 +224,7 @@ mod tests {
     fn signature_help_doc_includes_return_and_summary() {
         let doc = document("<?php\nstrpos($a, $b);\n");
         let at = Position { line: 1, character: 8 };
-        let help = builtin_signature_help(&doc, at).unwrap();
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).unwrap();
         let d = help.signatures[0].documentation.clone().unwrap_or_default();
         assert!(d.contains("返回"), "说明应含返回类型：{d}");
         assert!(d.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)), "说明应含中文摘要：{d}");
@@ -231,7 +235,7 @@ mod tests {
         // 同名时内置表优先（文档更全）
         let doc = document("<?php\nfunction strlen(string $s): int {}\nstrlen($x);\n");
         let at = Position { line: 2, character: 8 };
-        let help = builtin_signature_help(&doc, at).expect("内置函数应有签名帮助");
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).expect("内置函数应有签名帮助");
         assert!(help.signatures[0].label.contains("string $string"), "应是内置 strlen 的签名：{}", help.signatures[0].label);
     }
 
@@ -240,7 +244,7 @@ mod tests {
         // strtr：两参形态（映射表）是备选；光标在第 2 个实参上恰好是它的末位 → 激活备选
         let doc = document("<?php\nstrtr($s, $x);\n");
         let at = Position { line: 1, character: 12 };
-        let help = builtin_signature_help(&doc, at).expect("strtr 应有签名帮助");
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).expect("strtr 应有签名帮助");
         assert_eq!(help.signatures.len(), 2, "{:?}", help.signatures.iter().map(|s| &s.label).collect::<Vec<_>>());
         assert!(help.signatures[0].label.contains("string $from"), "{}", help.signatures[0].label);
         assert!(help.signatures[1].label.contains("array $replace_pairs"), "{}", help.signatures[1].label);
@@ -249,13 +253,13 @@ mod tests {
         // strtok：单参续用形态 vs 双参初始化形态
         let doc = document("<?php\nstrtok($next);\n");
         let at = Position { line: 1, character: 12 };
-        let help = builtin_signature_help(&doc, at).unwrap();
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).unwrap();
         assert_eq!(help.signatures.len(), 2);
         assert_eq!(help.active_signature, 1, "单参调用 → 一参续用形态");
 
         let doc = document("<?php\nstrtok($s, $tok);\n");
         let at = Position { line: 1, character: 15 };
-        let help = builtin_signature_help(&doc, at).unwrap();
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).unwrap();
         assert_eq!(help.active_signature, 0, "双参调用 → 主形态");
     }
 
@@ -264,7 +268,7 @@ mod tests {
         // max(…$values) 变参形态总能容纳；数组形态只接 1 个实参
         let doc = document("<?php\nmax(1, 2);\n");
         let at = Position { line: 1, character: 8 };
-        let help = builtin_signature_help(&doc, at).unwrap();
+        let help = builtin_signature_help(&crate::app::ChinesePhpDocument::default(), &doc, at).unwrap();
         assert_eq!(help.signatures.len(), 2);
         assert_eq!(help.active_signature, 0, "第二个实参上仍是变参主形态");
     }

@@ -36,7 +36,7 @@ impl InlayHints for crate::app::ChinesePhpDocument {
             }
             if name_end < paren {
                 let name = &doc.text[name_end..paren];
-                if let Some(h) = hints_for_call(doc, name, paren) {
+                if let Some(h) = hints_for_call(self, doc, name, paren) {
                     hints.extend(h);
                 }
             }
@@ -47,14 +47,19 @@ impl InlayHints for crate::app::ChinesePhpDocument {
 }
 
 /// 为单个调用点生成参数名提示。
-fn hints_for_call(doc: &Document, name: &str, open_paren: usize) -> Option<Vec<InlayHint>> {
-    // 1. 内置函数文档表；2. 项目自定义函数定义
+fn hints_for_call(
+    app: &crate::app::ChinesePhpDocument,
+    doc: &Document,
+    name: &str,
+    open_paren: usize,
+) -> Option<Vec<InlayHint>> {
+    // 1. 内置函数文档表；2. 项目自定义函数定义（带缓存：逐键触发的热路径）
     let info = crate::content::docs::document_for(name)
         .or_else(|| crate::content::docs::original_for(name))
         .and_then(signature::parse_signature)
         .or_else(|| {
             crate::parse::source_docs::extract_definition_for(&doc.text, name, "php")
-                .or_else(|| crate::content::source::find_definition(&doc.path, name, None, "php"))
+                .or_else(|| app.definition_cached(&doc.path, name, None))
                 .and_then(|d| signature::parse_signature_line(&d.signature))
         })?;
     if info.params.is_empty() { return None; }
@@ -110,7 +115,7 @@ mod tests {
         let src = "<?php\n$result = strpos($a, $b);\n";
         let doc = document(src);
         let open = doc.text.find('(').unwrap();
-        let h = hints_for_call(&doc, "strpos", open);
+        let h = hints_for_call(&crate::app::ChinesePhpDocument::default(), &doc, "strpos", open);
         assert!(h.is_some(), "hints_for_call 应返回提示");
         assert_eq!(h.unwrap().len(), 2);
     }
