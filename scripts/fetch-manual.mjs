@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const run = promisify(execFile);
@@ -30,7 +30,12 @@ const LEGACY_EN = {
   archiveSha256: '7cc4284e6fa20fda92901fbe233517b607bfd8be8197c579470c7b60c4965dfb',
 };
 
-const directory = await mkdtemp(path.join(tmpdir(), 'php-manual-'));
+// 工作目录放项目同级 `work\`（不写 C 盘 %TEMP%）：归档 + 解包可达数百 MB。
+// 目录名带随机后缀互不覆盖；用完整体删除（prerelease 的数据演练会自动清）。
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const workBase = path.join(projectRoot, '..', 'work');
+await mkdir(workBase, { recursive: true });
+const directory = await mkdtemp(path.join(workBase, 'php-manual-'));
 
 async function download(url) {
   let failure;

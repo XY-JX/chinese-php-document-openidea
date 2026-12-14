@@ -338,7 +338,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | **工作流测试断言过严** | `tests/release-workflow.test.mjs` 用正则锁死 staging 拷贝行；新增清单引用文件（如 icon）会挂 tag 构建。对策：断言「关键文件都在」而非「行完全一致」，新增引用文件时同步放宽断言 |
 | **CodeRabbit 看 diff 不看仓库** | 只审 PR 改动文件，会误报「缺 publisher 注册」（其实早于前序 PR 合并进 main）。对策：回复贴 main 上的文件直链 + 前序 PR 链接澄清，不必改代码 |
 | **重构丢测试** | 按目录重组模块时，原 `lib.rs` 内的 `mod tests` 会被整体替换掉。对策：重构前后比对 `cargo test -- --list` 数量，丢失的集成测试就近迁入新模块 |
-| **PowerShell 引号地狱** | 含反引号/中文/多行的文本替换别用 `String.Replace` 一行流；**内联 `node -e "…"` 同样必坏**（`\"`、`[]`、正则、模板串都会被 PS 拆散，一次会话踩了 5 次）：一律写 `%TEMP%\*.cjs` 跑完即删。同环境连带坑：`rg -n ""` 空模式参数被 PS 吞掉、路径被当正则（报 unrecognized escape sequence），正则参数用单引号；读 UTF-8 源码用 read/rg 或 `Get-Content -Encoding UTF8`（默认 ANSI 乱码、行数对不上）；`npm` 被执行策略拦（npm.ps1）改用 `npm.cmd` |
+| **PowerShell 引号地狱** | 含反引号/中文/多行的文本替换别用 `String.Replace` 一行流；**内联 `node -e "…"` 同样必坏**（`\"`、`[]`、正则、模板串都会被 PS 拆散，一次会话踩了 5 次）：一律写项目同级 `work\*.cjs`（不落 C 盘）跑完即删。同环境连带坑：`rg -n ""` 空模式参数被 PS 吞掉、路径被当正则（报 unrecognized escape sequence），正则参数用单引号；读 UTF-8 源码用 read/rg 或 `Get-Content -Encoding UTF8`（默认 ANSI 乱码、行数对不上）；`npm` 被执行策略拦（npm.ps1）改用 `npm.cmd` |
 | **批量外发脚本误伤自身** | 自动化批处理（关 PR/评论/推送）的对象必须写**显式 ID 清单**，禁止按标题/名字模糊匹配——本次先给 #661 改名含「0.5.7」再按标题批量关 PR，把 #661 自己误关。对策：ID 写死进脚本，执行前打印将作用的对象人工核对，事后核对终态；误伤补救=重开 + 删误发评论 |
 | **registry 自动 PR 积压** | 每打一个 tag，`registry-pr` 就自动向登记仓库开一条 `release-vX.Y.Z` PR；与手工汇总 PR 叠加会积压（本次 #661+#683–#687+#691 共 7 条开放，维护者翻了 3 条才审完）。对策：收敛 listing 后**立即关闭被取代的 PR**（每条留言写清去向），任何时刻只留一条待审 listing；给维护者的整合回复发在保留的那条上 |
 | **`git commit -- <路径>` 漏未跟踪文件** | pathspec 提交只带**已跟踪**文件，新建的 `.rs`/`.mjs` 会静默漏掉（一次会话踩 2 次，build-docs 的 import 直接断）。对策：提交后必看 `git status` 是否还有 `??`；新建文件先 `git add` 再提交；或统一 `git add -A && git commit` |
@@ -366,7 +366,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 2. **每处行为改动带测试**；跑 `npm test` + `cargo test`（含数据构建）全绿才算完成；不许“构建通过就当功能可用”。
 3. **版本/标签**：不擅自打 tag 或发布；版本变更必须四源同步（含 `Cargo.lock`）。push/tag/Release 属于外发动作，先征得用户确认。
 4. **数据管线**：上游随发布自动取最新（`scripts/fetch-manual.mjs` 解析默认分支 HEAD，按提交号内容寻址下载，提交号记入 `toolchain.txt` 溯源）；应急钉回用 `DOC_ZH_REV`/`DOC_EN_REV` 环境变量（上游故障时保发布）；条目连续性由 `scripts/data-baseline.json` 护栏（骤降即拦，有意重组后更新基线）；发布前 `prerelease.mjs` 先跑数据演练，本地验证与发布产物同源。改动管线后必须重新核对 `NOTICE.md` 的署名与许可，CC BY 署名（译者名单每次构建写入 `data/coverage.json`）不可删。
-5. **不删用户数据**：`settings_sync` 只动带标记的行；项目外文件、用户配置一律不碰；临时文件放 `%TEMP%` 用完清理。
+5. **不删用户数据**：`settings_sync` 只动带标记的行；项目外文件、用户配置一律不碰；临时文件放**项目同级 `..\work\`**（不写 C 盘 `%TEMP%`）用完清理——取数归档/解包（数百 MB）、脚本、克隆都在那里。
 6. **改动边界**：生成物（`data/`、`dist/`、`target/`）不入库；不引入原生编译依赖（npm 只用纯 JS）；不猜 URL，官方手册链接按 `manual/zh|en/<id>.php` 规则生成。
 7. **数据表与逻辑分离**：静态查表数据（弃用函数、超全局、关键字、服务器列表等）一律声明为模块级 `const XXX: &[(&str, …)]`，查找函数只做 lookup；**禁止在 `match`/`if` 里嵌字面量数据表**。新增项只改表不改逻辑，表头注释写清分组与排序约定。
 8. **失败时**：优先给出可复现的本地命令与最小用例；CI 失败先对照 §6 表格，再看 `release-version`/`check` 的报错文本。

@@ -15,8 +15,7 @@
  *   7. 清单引用文件齐全（schema / icon / wasm）
  */
 import { execSync } from 'node:child_process';
-import { readFileSync, existsSync, rmSync } from 'node:fs';
-import os from 'node:os';
+import { readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -37,7 +36,10 @@ function run(cmd, opts = {}) {
 // 保证「测的 == 发的」；上游布局漂移、条目骤降、网络故障在此暴露而不是 tag 之后的 CI。
 // 需要网络（git ls-remote + 下载归档）；走代理的机器设 HTTPS_PROXY，Node 侧自动启用（NODE_USE_ENV_PROXY）。
 {
-  const emit = path.join(os.tmpdir(), `prerelease-data-${process.pid}.txt`);
+  // 工作文件落项目同级 work\（不写 C 盘）；取数产物数百 MB，演练完即清。
+  const work = path.join(root, '..', 'work');
+  mkdirSync(work, { recursive: true });
+  const emit = path.join(work, `prerelease-data-${process.pid}.txt`);
   process.env.GITHUB_OUTPUT = emit;
   process.env.NODE_USE_ENV_PROXY = '1';
   const fetched = run('node scripts/fetch-manual.mjs');
@@ -56,6 +58,8 @@ function run(cmd, opts = {}) {
   } else {
     fail('数据演练：取最新译文', (fetched || '').slice(-400));
   }
+  // 取数产物（归档 + 解包，数百 MB）演练完即清
+  if (source) rmSync(path.dirname(source), { recursive: true, force: true });
   delete process.env.GITHUB_OUTPUT;
   rmSync(emit, { force: true });
 }
