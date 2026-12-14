@@ -185,8 +185,11 @@ impl ChinesePhpDocument {
         crate::support::text::for_each_call_paren(&doc.text, |paren| {
             if let Some((name_end, name)) = callee_name(&doc.text, paren)
                 && let Some((_, replacement)) = crate::content::deprecated::rename_target(name)
-                // 只对全局函数调用给改名：`$query->join()` 这类方法调用不碰（审核 P2）。
-                && crate::parse::receiver::receiver_before(&doc.text, name_end).is_none()
+                // 语法形态必须是全局函数调用（声明/成员/静态/构造都不算，审核 P2）：
+                // `function mbereg(` 是声明、`parent::mbereg(` 是父类静态调用。
+                && is_global_call(&doc.text, name_end)
+                // 只有确认是全局内置才给改名：项目里有同名定义就不是它。
+                && self.definition_cached(&doc.path, name, None).is_none()
             {
                 let inner = byte_range(&doc.text, name_end, paren);
                 if touches(selection, inner) {
@@ -398,15 +401,39 @@ fn callee_name(text: &str, paren: usize) -> Option<(usize, &str)> {
     (name_end < paren).then_some((name_end, &text[name_end..paren]))
 }
 
+/// 该名字是否是**全局函数调用**（而非声明或成员/静态/构造调用）。
+///
+/// 按语法形态判定、不靠接收者解析（审核 P2）：`parent::mbereg(` 的接收者解析
+/// 返回 None，曾被误判为裸全局调用；`function mbereg(` 是声明——两者都不能
+/// 当全局内置函数改名或报警。
+fn is_global_call(text: &str, name_start: usize) -> bool {
+    let head = text[..name_start].trim_end();
+    // 成员/静态调用：`->name` / `?->name` / `::name`（含 parent::、self::）。
+    if head.ends_with("->") || head.ends_with("?->") || head.ends_with("::") {
+        return false;
+    }
+    let word_head = head.trim_end_matches('&').trim_end();
+    // 声明：`function name(` / `function &name(`（修饰符在更前面，不影响后缀判定）。
+    if word_head.ends_with("function") {
+        return false;
+    }
+    // 构造调用 `new name(`：名字是类名，不是全局函数。
+    let before = word_head
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()))
+        .next()
+        .unwrap_or("");
+    !before.eq_ignore_ascii_case("new")
+}
+
 fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     // 只扫代码区，跳过字符串/注释/heredoc，避免误报
     crate::support::text::for_each_call_paren(&doc.text, |paren| {
         if let Some((name_end, name)) = callee_name(&doc.text, paren)
             && let Some(info) = crate::content::deprecated::deprecated_function(name)
-            // 只对全局函数调用报警：`->`/`::` 同名方法不等于全局函数
+            // 只对全局函数调用报警：声明、`->`/`::` 同名方法（含 parent::）都不算
             // （`$collection->each()` 不是已移除的全局 each()，审核 P2）。
-            && crate::parse::receiver::receiver_before(&doc.text, name_end).is_none()
+            && is_global_call(&doc.text, name_end)
         {
             out.push(
                 Diagnostic::new(
@@ -754,6 +781,19 @@ mod tests {
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         assert!(app.code_actions(&doc, byte_range(text, 0, text.len())).is_empty(), "方法调用不得给改名 quickfix");
         assert!(app.diagnostics(&doc).is_empty(), "同名方法不得报全局弃用");
+    }
+
+    #[test]
+    fn deprecated_edits_skip_declarations_and_parent_static() {
+        // 审核 P2 夹具（0.5.10 复测）：`function mbereg(` 是声明、`parent::mbereg(`
+        // 是父类静态调用、`new mbereg(` 是构造——都不是全局内置调用；
+        // 声明与 parent:: 同样不得触发内置弃用警告。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\nclass B extends A {\n    function mbereg($p) {}\n    public function f($p) {\n        parent::mbereg($p);\n        new mbereg($p);\n    }\n}\nfunction each($x) {}\nparent::each($x);\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        assert!(app.code_actions(&doc, byte_range(text, 0, text.len())).is_empty(), "声明/parent::/构造都不得给改名");
+        assert!(app.diagnostics(&doc).is_empty(), "声明与 parent:: 不得报全局弃用");
     }
 }
 
