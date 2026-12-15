@@ -10,45 +10,24 @@ use crate::parse::php_scan;
 use crate::support::text::{byte_range, touches};
 
 impl ChinesePhpDocument {
-    /// 注解索引过期或换了项目就重建。新鲜且同项目时跳过宿主调用。
-    pub(crate) fn ensure_annotation_index(&self, path: &str) {
-        {
-            let idx = self.annotations.borrow();
-            let fresh = idx.built.is_some_and(|at| at.elapsed() <= annotation::INDEX_TTL);
-            if fresh && (idx.root.is_empty() || path.starts_with(&idx.root)) {
-                return;
-            }
+    /// 注解类定义位置：项目符号索引按需解析，PSR-4 / vendor 布局兜底。
+    pub(crate) fn annotation_class_location(&self, doc_path: &str, fqn: &str) -> Option<Location> {
+        let short = php_scan::short_name(fqn);
+        if let Some(info) = self.class_info_cached(doc_path, short, Some(fqn)) {
+            return Some(Location { path: info.path.clone(), range: info.range });
         }
-        let Some(project) = host::project_of(path) else { return };
-        let root = project.root().unwrap_or_default();
-        let mut idx = self.annotations.borrow_mut();
-        let stale = idx.built.is_none_or(|at| at.elapsed() > annotation::INDEX_TTL);
-        if stale || idx.root != root {
-            *idx = annotation::build(&project);
-        }
-    }
-
-    /// 注解类定义位置：先查索引，再按 PSR-4 / vendor 布局兜底。
-    pub(crate) fn annotation_class_location(&self, project: Option<&openidea_plugin::host::Project>, fqn: &str) -> Option<Location> {
-        if let Some(class) = self.annotations.borrow().find(fqn) {
-            return Some(Location { path: class.path.clone(), range: class.range });
-        }
-        let (path, text) = self.read_class_file(project, fqn)?;
-        let short = php_scan::short_name(fqn).to_string();
-        let at = php_scan::class_at(&text, &short)?;
+        let (path, text) = self.read_class_file(doc_path, fqn)?;
+        let at = php_scan::class_at(&text, short)?;
         Some(Location { path, range: byte_range(&text, at, at + short.len()) })
     }
 
-    /// 读出类所在文件：索引命中路径 → `app/` `src/` 根 → vendor 布局。
-    pub(crate) fn read_class_file(&self, project: Option<&openidea_plugin::host::Project>, fqn: &str) -> Option<(String, String)> {
-        
-        let project = project?;
-        if let Some(class) = self.annotations.borrow().find(fqn) {
-            let path = class.path.clone();
-            if let Ok(text) = project.read_file(&path) {
-                return Some((path, text));
+    /// 读出类所在文件：符号索引命中路径优先，PSR-4 / vendor 布局兜底。
+    pub(crate) fn read_class_file(&self, doc_path: &str, fqn: &str) -> Option<(String, String)> {
+        let project = host::project_of(doc_path)?;
+        if let Some(info) = self.class_info_cached(doc_path, php_scan::short_name(fqn), Some(fqn))
+            && let Ok(text) = project.read_file(&info.path) {
+                return Some((info.path.clone(), text));
             }
-        }
         let root = project.root().unwrap_or_default();
         let rel = fqn.trim_start_matches('\\').replace('\\', "/");
         for prefix in ["app/", "src/", ""] {
@@ -76,7 +55,6 @@ impl ChinesePhpDocument {
     pub(crate) fn annotation_arg_target(&self, doc: &Document, file: &php_scan::PhpScan, arg: &php_scan::DocArg) -> Option<Location> {
         let value = arg.value.trim();
         if value.is_empty() { return None; }
-        let project = host::project_of(&doc.path);
         if value.starts_with('{') {
             let inner = value.trim_start_matches('{').trim_end_matches('}');
             let mut target_class: Option<String> = None;
@@ -95,20 +73,20 @@ impl ChinesePhpDocument {
             if let Some(class_name) = target_class {
                 let fqn = php_scan::resolve(&class_name, file)?;
                 if let Some(name) = method.as_deref()
-                    && let Some(loc) = self.method_location(project.as_ref(), &fqn, name) {
+                    && let Some(loc) = self.method_location(&doc.path, &fqn, name) {
                         return Some(loc);
                     }
-                return self.annotation_class_location(project.as_ref(), &fqn);
+                return self.annotation_class_location(&doc.path, &fqn);
             }
             return self.method_in_document(doc, file, method.as_deref()?);
         }
         if let Some(head) = value.strip_suffix("::class") {
             let fqn = php_scan::resolve(head.trim(), file)?;
-            return self.annotation_class_location(project.as_ref(), &fqn);
+            return self.annotation_class_location(&doc.path, &fqn);
         }
         if value.contains('\\') {
             let fqn = php_scan::resolve(value, file)?;
-            if let Some(loc) = self.annotation_class_location(project.as_ref(), &fqn) {
+            if let Some(loc) = self.annotation_class_location(&doc.path, &fqn) {
                 return Some(loc);
             }
         }
@@ -117,7 +95,7 @@ impl ChinesePhpDocument {
             return Some(loc);
         }
         let fqn = php_scan::resolve(&name, file)?;
-        self.annotation_class_location(project.as_ref(), &fqn)
+        self.annotation_class_location(&doc.path, &fqn)
     }
 
     /// 当前文件里的方法定义；找不到再试父类。复用已扫描结果。
@@ -127,15 +105,84 @@ impl ChinesePhpDocument {
         }
         let parent = file.extends.as_deref()?;
         let fqn = php_scan::resolve(parent, file)?;
-        let project = host::project_of(&doc.path)?;
-        self.method_location(Some(&project), &fqn, name)
+        self.method_location(&doc.path, &fqn, name)
     }
 
     /// 指定类里的方法定义。
-    pub(crate) fn method_location(&self, project: Option<&openidea_plugin::host::Project>, fqn: &str, name: &str) -> Option<Location> {
-        let (path, text) = self.read_class_file(project, fqn)?;
+    pub(crate) fn method_location(&self, doc_path: &str, fqn: &str, name: &str) -> Option<Location> {
+        let (path, text) = self.read_class_file(doc_path, fqn)?;
         let at = php_scan::function_at(&text, name)?;
         Some(Location { path, range: byte_range(&text, at, at + name.len()) })
+    }
+
+    /// `@` 注解补全候选：项目符号索引按前缀查类 + 当前文档已有注解引用，
+    /// 逐个按需解析（FQN/docblock 摘要/注解标记）；见过的注解排序加成。
+    fn annotation_completions(&self, doc: &Document, file: &php_scan::PhpScan, typed: &str) -> Vec<CompletionItem> {
+        use crate::app::ClassInfo;
+        use std::collections::BTreeMap;
+        // 小写 FQN → 类；同名类各自成项，靠 detail=FQN 区分。
+        let mut by_fqn: BTreeMap<String, ClassInfo> = BTreeMap::new();
+        // 1) 项目符号索引（键入前缀即时查；空查询按 API 契约返回空，靠来源 2 兜底）
+        if !typed.is_empty()
+            && let Ok(projects) = host::projects()
+            && let Some(project) = crate::content::source::locate_project(&projects, &doc.path)
+            && let Ok(symbols) = project.symbols(typed, 32) {
+                for s in &symbols {
+                    if !matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum") { continue; }
+                    if !php_scan::name_matches(&s.name, &s.name, typed, file) { continue; }
+                    for info in self.class_infos_cached(&doc.path, &s.name) {
+                        if info.is_annotation {
+                            by_fqn.insert(info.fqn.to_ascii_lowercase(), info);
+                        }
+                    }
+                }
+            }
+        // 2) 当前文档已有注解引用（补「再写一个同类注解」的场景，含空前缀）
+        for tag in php_scan::all_doc_tags(file, &doc.text) {
+            let short = php_scan::short_name(tag.name.trim_start_matches('\\')).to_string();
+            if !php_scan::name_matches(&short, &tag.name, typed, file) { continue; }
+            if let Some(fqn) = php_scan::resolve(&tag.name, file)
+                && let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn))
+                    && info.is_annotation {
+                        by_fqn.insert(info.fqn.to_ascii_lowercase(), info);
+                    }
+        }
+        let seen = self.seen_annotations.borrow();
+        let mut items = Vec::new();
+        for (key, info) in &by_fqn {
+            let short = php_scan::short_name(&info.fqn).to_string();
+            let mut item = CompletionItem::new(&short, CompletionKind::Class);
+            item.detail = Some(info.fqn.clone());
+            item.insert_text = short.clone();
+            item.filter_text = Some(short.clone());
+            item.sort_text = Some(format!(
+                "{}{}{}",
+                if seen.contains(key) { 0 } else { 1 },
+                if typed.eq_ignore_ascii_case(&short) { 0 } else { 1 },
+                short
+            ));
+            if !info.doc.is_empty() {
+                item.documentation = Some(info.doc.clone());
+            }
+            if typed.starts_with('\\') {
+                item.insert_text = format!("\\{}", info.fqn);
+            } else {
+                let plan = php_scan::plan_import(file, &info.fqn);
+                item.insert_text = plan.insert_text;
+                if annotation::needs_import(file, typed, &info.fqn) {
+                    // 无安全插入点时退化为全限定名插入，绝不把 use 写到 PHP 块外。
+                    match plan.statement.and_then(|s| annotation::import_edit(&doc.text, file, &s)) {
+                        Some(edit) => item.additional_edits.push(edit),
+                        None => item.insert_text = format!("\\{}", info.fqn),
+                    }
+                }
+            }
+            items.push(item);
+            if items.len() >= 200 {
+                break;
+            }
+        }
+        items
     }
     /// 用户代码弃用调用：项目符号带 `@deprecated` docblock 或 `#[\Deprecated]` 属性时警告。
     /// 有接收者的方法调用须解析出类名才报；裸调用只认函数，避免同名误报。
@@ -227,41 +274,7 @@ impl Providers for ChinesePhpDocument {
             items.extend(symbol_completions(&doc.path, &doc.text, cursor));
             return items;
         };
-        self.ensure_annotation_index(&doc.path);
-        let idx = self.annotations.borrow();
-        if idx.is_empty() { return Vec::new(); }
-        let mut items = Vec::new();
-        for class in &idx.items {
-            if !php_scan::name_matches(&class.short, &class.fqn, &typed, &file) {
-                continue;
-            }
-            let mut item = CompletionItem::new(&class.short, CompletionKind::Class);
-            item.detail = Some(class.fqn.clone());
-            item.insert_text = class.short.clone();
-            item.filter_text = Some(class.short.clone());
-            item.sort_text = Some(format!("{}{}", if typed.eq_ignore_ascii_case(&class.short) { 0 } else { 1 }, class.short));
-            if !class.doc.is_empty() {
-                item.documentation = Some(class.doc.clone());
-            }
-            if typed.starts_with('\\') {
-                item.insert_text = format!("\\{}", class.fqn);
-            } else {
-                let plan = php_scan::plan_import(&file, &class.fqn);
-                item.insert_text = plan.insert_text;
-                if annotation::needs_import(&file, &typed, &class.fqn) {
-                    // 无安全插入点时退化为全限定名插入，绝不把 use 写到 PHP 块外。
-                    match plan.statement.and_then(|s| annotation::import_edit(&doc.text, &file, &s)) {
-                        Some(edit) => item.additional_edits.push(edit),
-                        None => item.insert_text = format!("\\{}", class.fqn),
-                    }
-                }
-            }
-            items.push(item);
-            if items.len() >= 200 {
-                break;
-            }
-        }
-        items
+        self.annotation_completions(doc, &file, &typed)
     }
 
     fn definition(&mut self, doc: &Document, at: openidea_plugin::Position) -> Vec<Location> {
@@ -269,7 +282,6 @@ impl Providers for ChinesePhpDocument {
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = self.cached_scan(doc);
         let Some((annotation_tag, arg)) = php_scan::tag_and_arg_at(&file, &doc.text, cursor) else { return Vec::new() };
-        self.ensure_annotation_index(&doc.path);
         if let Some(arg) = arg {
             return match self.annotation_arg_target(doc, &file, &arg) {
                 Some(location) => vec![location],
@@ -277,8 +289,7 @@ impl Providers for ChinesePhpDocument {
             };
         }
         let Some(fqn) = php_scan::resolve(&annotation_tag.name, &file) else { return Vec::new() };
-        let project = host::project_of(&doc.path);
-        match self.annotation_class_location(project.as_ref(), &fqn) {
+        match self.annotation_class_location(&doc.path, &fqn) {
             Some(location) => vec![location],
             None => Vec::new(),
         }
@@ -288,20 +299,18 @@ impl Providers for ChinesePhpDocument {
         if doc.language != "php" { return Vec::new(); }
         let file = self.cached_scan(doc);
         let mut actions = self.deprecated_rename_actions(doc, &file, selection);
-        self.ensure_annotation_index(&doc.path);
-        let idx = self.annotations.borrow();
-        if idx.is_empty() { return actions; }
         for tag in php_scan::all_doc_tags(&file, &doc.text) {
             let inner = byte_range(&doc.text, tag.start, tag.end);
             if !touches(selection, inner) {
                 continue;
             }
             let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
-            let Some(class) = idx.find(&fqn) else { continue };
-            if fqn.eq_ignore_ascii_case(&class.fqn) {
+            let short = php_scan::short_name(&fqn).to_string();
+            let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn)) else { continue };
+            if fqn.eq_ignore_ascii_case(&info.fqn) {
                 continue;
             }
-            let class_fqn = class.fqn.clone();
+            let class_fqn = info.fqn.clone();
             let edits = annotation::quickfix_edits(&doc.text, &file, &tag, &class_fqn);
             if edits.is_empty() {
                 continue;
@@ -327,18 +336,14 @@ impl DiagnosticsProvider for ChinesePhpDocument {
         out.extend(deprecated_diagnostics(doc, &file));
         // 用户代码弃用（@deprecated docblock / #[\Deprecated] 属性）
         out.extend(self.userland_deprecated_diagnostics(doc));
-        self.ensure_annotation_index(&doc.path);
-        // 项目里一个注解类都没有，说明不用注解，别刷注解警告。
-        if self.annotations.borrow().is_empty() {
-            return out;
-        }
         for tag in php_scan::all_doc_tags(&file, &doc.text) {
-            let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
-            if self.annotations.borrow().find(&fqn).is_some() {
+            // 只对「像类名的引用」（首字母大写）报未知注解：@fixme 之类的
+            // 口头标记不是类引用，项目不用注解时也不刷警告。
+            if !tag_looks_like_class_ref(&tag.name) {
                 continue;
             }
-            let project = host::project_of(&doc.path);
-            if self.annotation_class_location(project.as_ref(), &fqn).is_some() {
+            let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
+            if self.annotation_class_location(&doc.path, &fqn).is_some() {
                 continue;
             }
             out.push(
@@ -352,6 +357,15 @@ impl DiagnosticsProvider for ChinesePhpDocument {
         }
         out
     }
+}
+
+/// tag 名是否像类引用（短名首字母大写）：`Route` / `Assert\NotBlank` 是，
+/// `fixme` / `noinspection` 之类的口头标记不是。
+fn tag_looks_like_class_ref(name: &str) -> bool {
+    php_scan::short_name(name.trim_start_matches('\\'))
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_uppercase())
 }
 
 /// PHP 内置函数补全：按已输入前缀匹配内置名，给出中文一句话说明。
@@ -615,20 +629,9 @@ mod tests {
     fn same_length_edit_quickfix_uses_fresh_scan() {
         // 审核 P2 复现：同字节数改写后（文档版本 +1）再次请求导入，
         // 不得复用旧扫描锚点，use 必须落在各自文本的正确位置。
-        let _mock = openidea_plugin::mock::MockHost::install();
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
         let mut app = ChinesePhpDocument::default();
-        let mut idx = annotation::AnnotationIndex::default();
-        idx.insert(
-            annotation::AnnotationClass {
-                fqn: "Vendor\\Pkg\\Route".into(),
-                short: "Route".into(),
-                path: "Route.php".into(),
-                range: byte_range("Route", 0, 5),
-                doc: String::new(),
-            },
-            "vendor\\pkg\\route".into(),
-        );
-        app.annotations = std::cell::RefCell::new(idx);
         // 同长度：花括号形态靠去掉尾部 3 字节填充补偿
         let text1 = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n//\n";
         let text2 = "<?php\nnamespace App {\n/** @Route */\nclass Demo {}\n}\n";
@@ -644,6 +647,127 @@ mod tests {
         assert!(out1.contains("namespace App;\nuse Vendor\\Pkg\\Route;"), "v1：use 应在 namespace 之后：\n{out1}");
         assert!(out2.contains("namespace App {\nuse Vendor\\Pkg\\Route;"), "v2：use 应在花括号块内：\n{out2}");
         assert!(!out2.contains("namespace App \nuse"), "v2：use 不得插在 namespace 与左花括号之间：\n{out2}");
+    }
+
+    /// 往 MockHost 种注解类（文件 + 项目符号）：`(项目相对路径, FQN)` 列表。
+    fn seed_annotation_classes(mock: &openidea_plugin::mock::MockHost, classes: &[(&str, &str)]) {
+        let mut symbols = Vec::new();
+        for (rel_path, fqn) in classes {
+            let short = php_scan::short_name(fqn);
+            let ns = fqn.rsplit_once('\\').map(|(ns, _)| ns.to_string());
+            let header = match &ns {
+                Some(ns) => format!("<?php\nnamespace {ns};\n"),
+                None => "<?php\n".to_string(),
+            };
+            mock.add_file(rel_path, &format!("{header}/** @Annotation */\nclass {short} {{}}\n"));
+            let ns_lines = if ns.is_some() { 2 } else { 1 };
+            symbols.push(openidea_plugin::SymbolInfo {
+                name: short.into(),
+                kind: "class".into(),
+                container: None,
+                location: Location {
+                    path: format!("/project/{rel_path}"),
+                    range: openidea_plugin::Range::new(
+                        openidea_plugin::Position::new(ns_lines + 1, 0),
+                        openidea_plugin::Position::new(ns_lines + 1, short.len() as u32),
+                    ),
+                },
+            });
+        }
+        mock.set_symbols("/project", symbols);
+    }
+
+    #[test]
+    fn import_quickfix_skips_ambiguous_short_names() {
+        // 两个同名注解类：短名不唯一时宁可不给导入快修，绝不写错 use。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[
+            ("src/a/Route.php", "Vendor\\Pkg\\Route"),
+            ("src/b/Route.php", "App\\Other\\Route"),
+        ]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert!(actions.is_empty(), "同名歧义时不得给导入快修：{actions:?}");
+    }
+
+    #[test]
+    fn definition_resolves_annotation_class() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\nuse Vendor\\Pkg\\Route;\n/** @Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let hits = app.definition(&doc, openidea_plugin::Position::new(2, 6));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "/project/src/Route.php", "{hits:?}");
+        // 种子文件第 4 行（0 基）`class Route {}` 的名字处
+        assert_eq!(hits[0].range.start.line, 3, "{:?}", hits[0].range);
+    }
+
+    #[test]
+    fn annotation_completion_resolves_from_symbol_index() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** @Ro */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        // `@Ro` 之后（第 2 行 0 基，`@` 在字符 4）
+        let items = app.completion(&doc, openidea_plugin::Position::new(1, 7), None);
+        let route = items.iter().find(|i| i.label == "Route").expect("应补出 Route");
+        assert_eq!(route.detail.as_deref(), Some("Vendor\\Pkg\\Route"), "{route:?}");
+        assert!(!route.additional_edits.is_empty(), "应带 use 导入编辑：{route:?}");
+    }
+
+    #[test]
+    fn annotation_completion_bare_at_uses_document_tags() {
+        // 空前缀 `@` 查不到项目符号（API 空查询契约），靠当前文档已有注解引用兜底。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/**\n * @Route\n * @\n */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let items = app.completion(&doc, openidea_plugin::Position::new(3, 4), None);
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(names.contains(&"Route"), "{names:?}");
+    }
+
+    #[test]
+    fn annotation_completion_puts_seen_annotations_first() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[
+            ("src/Route.php", "Vendor\\Pkg\\Route"),
+            ("src/Router.php", "Vendor\\Pkg\\Router"),
+        ]);
+        let mut app = ChinesePhpDocument::default();
+        // 先解析 Router → 进「见过的注解」，排序应加成
+        assert!(app.class_info_cached("/project/use.php", "Router", Some("Router")).is_some());
+        let text = "<?php\n/** @Ro */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let items = app.completion(&doc, openidea_plugin::Position::new(1, 7), None);
+        let router = items.iter().find(|i| i.label == "Router").expect("应补出 Router");
+        let route = items.iter().find(|i| i.label == "Route").expect("应补出 Route");
+        let (s_router, s_route) = (router.sort_text.as_deref().unwrap_or_default(), route.sort_text.as_deref().unwrap_or_default());
+        assert!(s_router < s_route, "见过的 Router 应排在前面：{s_router:?} vs {s_route:?}");
+    }
+
+    #[test]
+    fn unknown_annotation_warns_only_class_like_tags() {
+        let mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/**\n * @Rout\n * @fixme\n */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let diags = app.diagnostics(&doc);
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        // @Rout 像类名且解析不出 → 警告；@fixme 是口头标记 → 不警告
+        assert_eq!(diags.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("Rout"), "{messages:?}");
+        // 同名类种上后不再警告
+        seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
+        let text2 = "<?php\n/** @Route */\nclass Demo {}\n";
+        let doc2 = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text2.into() };
+        assert!(app.diagnostics(&doc2).is_empty(), "可解析的注解不应警告");
     }
 
     /// 项目符号 fixture：`@deprecated` 的 legacySend、`#[\Deprecated]` 的 oldSend、

@@ -20,7 +20,6 @@ impl ChinesePhpDocument {
         }
         let file = self.cached_scan(doc);
         let (annotation, arg) = php_scan::tag_and_arg_at(&file, &doc.text, cursor)?;
-        self.ensure_annotation_index(&doc.path);
         if let Some(arg) = arg {
             let key = arg.key.clone().unwrap_or_else(|| "argument".to_string());
             let mut md = format!("**PHP 注解** `@{}` — 参数 `{}` = `{}`", annotation.name, key, arg.value);
@@ -35,17 +34,17 @@ impl ChinesePhpDocument {
             return Some(Hover::new(md));
         }
         let fqn = php_scan::resolve(&annotation.name, &file)?;
-        let found = self.annotations.borrow().find(&fqn).map(|c| (c.fqn.clone(), c.path.clone(), c.doc.clone()));
-        match found {
-            Some((fqn, path, doc_text)) => {
-                let mut md = format!("**PHP 注解** `{fqn}`\n\n{path}");
-                if !doc_text.is_empty() {
+        let short = php_scan::short_name(&fqn).to_string();
+        match self.class_info_cached(&doc.path, &short, Some(&fqn)) {
+            Some(info) => {
+                let mut md = format!("**PHP 注解** `{}`\n\n{}", info.fqn, info.path);
+                if !info.doc.is_empty() {
                     md.push_str("\n\n---\n\n");
-                    md.push_str(&doc_text);
+                    md.push_str(&info.doc);
                 }
                 Some(Hover::new(md))
             }
-            None => Some(Hover::new(format!("`@{fqn}`\n\nPHP 注解 — 项目中没有索引到同名注解类。"))),
+            None => Some(Hover::new(format!("`@{fqn}`\n\nPHP 注解 — 项目中没有同名注解类。"))),
         }
     }
 

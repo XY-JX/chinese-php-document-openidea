@@ -126,17 +126,18 @@ function name(params): Type {}
 ### 4.5 注解支持（自研，补全/跳转/悬停/快速修复/诊断 + reindex）
 
 - **扫描器** `parse/php_scan.rs`：单遍词法状态机，跳过字符串/heredoc/注释，抓命名空间、`use`（含分组/别名）、类声明、docblock 里的 `@Name` 引用。非完整 PHP 解析器，只覆盖插件所需最小面。
-- **索引** `support/annotation.rs`：项目里「docblock 带 `@Annotation`，或类上标 `#[Attribute]`」的类。窄 glob（`**/Annotation/*.php` 等 4 个）+ 文件上限 3000；按项目根缓存 60s；新鲜且同项目时跳过宿主调用。
+- **类解析**（0.5.14 起，`app.rs::class_info_cached`）：**废除全量注解索引**，按需走项目符号索引（`project.symbols`，nucleo 模糊、内存索引、覆盖 vendor）挑同名类声明 → 读该文件扫 FQN/`is_annotation`/docblock 摘要。TTL 缓存 60s（`ClassCache`，键=路径\0小写短名）；
+  `expected_fqn` 先精确匹配全限定名，否则**只在唯一候选**时返回（同名歧义宁缺勿错，沿旧索引「唯一短名」语义——导入快修绝不写错 `use`）。补全要全部候选（`class_infos_cached`）。
 - **能力**：
   | provider | 行为 |
   |---|---|
-  | `completion` | `@` 后补全注解类，自动补 `use`（撞名起别名） |
+  | `completion` | `@` 后补全注解类，自动补 `use`（撞名起别名）。来源：项目符号索引按前缀 + 当前文档已有注解引用（空查询契约返回空，靠后者兜底）；见过的注解（`seen_annotations`）排序加成 |
   | `definition` | 注解名/参数值跳转（`Foo::class`、`callback="exec"`） |
   | `hover` | 注解 FQN + 文件 + docblock 摘要（**优先于**函数/符号卡片） |
   | `code-actions` | 未导入注解的 `Import annotation` 快速修复 |
-  | `diagnostics` | 无法解析的注解报 `unknown-annotation` 警告 |
-- **命令** `reindex`：重建索引并清缓存（设置于 `app.rs::run_command`）。
-- **性能**：每个 provider 恰好 1 次 `scan()`，跨层传 `&PhpScan` 复用，不重复全文扫描。
+  | `diagnostics` | 无法解析的注解报 `unknown-annotation` 警告。**只对类名形态**（短名首字母大写）告警：`@fixme` 之类口头标记不报，项目不用注解也不刷屏（旧版靠「索引为空」早退，现以形态判定替代） |
+- **命令** `reindex`：清空类/定义/源码缓存（无全量索引可重建，清完即按需解析；`app.rs::run_command`）。
+- **性能**：每个 provider 恰好 1 次 `scan()`，跨层传 `&PhpScan` 复用，不重复全文扫描；类解析逐候选读单文件（≤8），TTL 内零重复。
 - 标准 PHPDoc 标签（`@param`/`@return`/`@see`/`@phpstan-*` 等）不视为注解引用。
 
 ### 4.6 补全 / 签名帮助 / 行内提示 / 弃用诊断

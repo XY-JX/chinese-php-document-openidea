@@ -1,111 +1,12 @@
-//! 项目注解类索引与导入辅助。
+//! 注解导入辅助。
 //!
-//! 索引「docblock 带 `@Annotation`，或类上标了 `#[Attribute]`」的类，供补全/
-//! 跳转/悬停/诊断复用。索引按项目根缓存，TTL 过期或换项目时重建。
+//! 注解类的定位按需走项目符号索引（见 `app.rs` 的类解析缓存），
+//! 这里只管「导入注解」quick fix 与补全的 `use` 编辑。
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
-
-use openidea_plugin::host::Project;
-use openidea_plugin::{Range, TextEdit};
+use openidea_plugin::TextEdit;
 
 use crate::parse::php_scan;
 use crate::support::text::{byte_range, insert_edit};
-
-/// 每个 glob 最多扫描多少 PHP 文件（provider 有 50ms 预算）。
-pub const MAX_INDEX_FILES: u32 = 3000;
-/// 注解类几乎都在 `Annotation/` 目录或文件名含 `Annotation` / `Attribute`。
-pub const INDEX_GLOBS: [&str; 4] = [
-    "**/Annotation/*.php",
-    "**/Annotation/**/*.php",
-    "**/*Annotation*.php",
-    "**/*Attribute*.php",
-];
-/// 索引多久过期。
-pub const INDEX_TTL: Duration = Duration::from_secs(60);
-
-/// 项目里的一个注解类。
-pub struct AnnotationClass {
-    pub fqn: String,
-    pub short: String,
-    pub path: String,
-    pub range: Range,
-    pub doc: String,
-}
-
-/// 项目注解类索引。
-#[derive(Default)]
-pub struct AnnotationIndex {
-    pub root: String,
-    pub items: Vec<AnnotationClass>,
-    by_short: BTreeMap<String, Vec<usize>>,
-    by_fqn: BTreeMap<String, usize>,
-    pub files: usize,
-    pub built: Option<Instant>,
-}
-
-impl AnnotationIndex {
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    /// 先按全限定名找，找不到再按唯一短名兜底。
-    pub fn find(&self, fqn: &str) -> Option<&AnnotationClass> {
-        if let Some(at) = self.by_fqn.get(&fqn.to_ascii_lowercase()) {
-            return self.items.get(*at);
-        }
-        match self.by_short.get(&php_scan::short_name(fqn).to_ascii_lowercase())?.as_slice() {
-            [only] => self.items.get(*only),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn insert(&mut self, class: AnnotationClass, fqn: String) {
-        let at = self.items.len();
-        self.by_short.entry(class.short.to_ascii_lowercase()).or_default().push(at);
-        self.by_fqn.entry(fqn.to_ascii_lowercase()).or_insert(at);
-        self.items.push(class);
-    }
-}
-
-/// 建项目注解类索引。
-pub fn build(project: &Project) -> AnnotationIndex {
-    let mut index = AnnotationIndex {
-        root: project.root().unwrap_or_default(),
-        built: Some(Instant::now()),
-        ..AnnotationIndex::default()
-    };
-    let mut seen = BTreeSet::new();
-    for glob in INDEX_GLOBS {
-        let Ok(paths) = project.find_files(glob, MAX_INDEX_FILES) else { continue };
-        for path in paths {
-            if !seen.insert(path.clone()) || path.contains("/node_modules/") {
-                continue;
-            }
-            let Ok(text) = project.read_file(&path) else { continue };
-            index.files += 1;
-            let file = php_scan::scan(&text);
-            for class in file.classes.iter().filter(|class| class.is_annotation) {
-                let fqn = match file.namespace.as_deref() {
-                    Some(ns) if !ns.is_empty() => format!("{ns}\\{}", class.name),
-                    _ => class.name.clone(),
-                };
-                let fqn_lower = fqn.clone();
-                index.insert(
-                    AnnotationClass {
-                        fqn,
-                        short: class.name.clone(),
-                        path: path.clone(),
-                        range: byte_range(&text, class.name_at, class.name_at + class.name.len()),
-                        doc: class.doc.clone(),
-                    },
-                    fqn_lower,
-                );
-            }
-        }
-    }
-    index
-}
 
 /// 一条 `use` 文本编辑，插在安全插入点（开放标签/declare/namespace/已有 use 之后）。
 /// 无安全插入点（如文件里没有 PHP 开放标签）时返回 `None`，调用方应拒绝生成该编辑。

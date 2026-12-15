@@ -8,7 +8,7 @@ use openidea_plugin::{
     Context, Error, Event, EventKind, Invocation, NotificationLevel, Plugin, StatusItem, host,
 };
 
-use crate::support::annotation::AnnotationIndex;
+use crate::support::text::byte_range;
 use crate::parse::call;
 use crate::support::settings_sync;
 use crate::content::source;
@@ -42,8 +42,11 @@ pub struct ChinesePhpDocument {
     pub(crate) hide_lsp: Cell<Option<bool>>,
     /// 源码悬浮缓存：同名符号不重复查索引与读文件。
     pub(crate) source_cache: RefCell<HashMap<String, Option<String>>>,
-    /// 项目注解类索引。
-    pub(crate) annotations: RefCell<AnnotationIndex>,
+    /// 类符号解析缓存：(路径\0小写短名) → (构建时间, 同名类候选)。
+    /// 按需从项目符号索引 + 文件扫描得出，不做全量走查（vendor 亦覆盖）。
+    pub(crate) class_cache: RefCell<ClassCache>,
+    /// 见过的注解（小写 FQN）：补全排序加成（自喂缓存，零发现成本）。
+    pub(crate) seen_annotations: RefCell<std::collections::BTreeSet<String>>,
     /// 文档扫描缓存：同一文档同一内容不重复全文扫描（悬浮热路径）。
     /// 键为 (path, 文档版本, 文本指纹)——文本一变即失效，同长度改写也不例外。
     pub(crate) scan_cache: RefCell<Option<(String, u64, u64, crate::parse::php_scan::PhpScan)>>,
@@ -67,6 +70,21 @@ type TokensCache = Option<(String, u64, u64, Vec<crate::parse::call::Token>)>;
 type TtlCache = HashMap<String, (std::time::Instant, Option<String>)>;
 /// 定义缓存槽：键 → (构建时间, 结构化定义)。
 type DefinitionCache = HashMap<String, (std::time::Instant, Option<crate::parse::source_docs::Definition>)>;
+/// 类解析缓存槽：键（路径\0小写短名）→ (构建时间, 同名类候选)。
+type ClassCache = HashMap<String, (std::time::Instant, Vec<ClassInfo>)>;
+
+/// 各类缓存的统一 TTL。
+pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 项目里的一个类：FQN、定义位置、docblock 摘要、是否注解类。
+#[derive(Clone)]
+pub struct ClassInfo {
+    pub fqn: String,
+    pub path: String,
+    pub range: openidea_plugin::Range,
+    pub doc: String,
+    pub is_annotation: bool,
+}
 
 /// 文本指纹（FNV-1a 64）：文档缓存键的一部分，文本一变（哪怕同字节数）必变。
 fn text_fingerprint(text: &str) -> u64 {
@@ -130,14 +148,14 @@ impl ChinesePhpDocument {
         {
             let cache = self.deprecated_cache.borrow();
             if let Some((at, value)) = cache.deref().get(&key)
-                && at.elapsed() <= crate::support::annotation::INDEX_TTL
+                && at.elapsed() <= CACHE_TTL
             {
                 return value.clone();
             }
         }
         // 预算护栏：每窗口限次新 find_hits（读文件+全文抽定义），缓存命中不受影响。
         let (since, used) = match self.deprecated_budget.get() {
-            Some((since, used)) if since.elapsed() <= crate::support::annotation::INDEX_TTL => (since, used),
+            Some((since, used)) if since.elapsed() <= CACHE_TTL => (since, used),
             _ => (std::time::Instant::now(), 0),
         };
         if used >= crate::content::usages::SEARCH_BUDGET {
@@ -167,14 +185,14 @@ impl ChinesePhpDocument {
         {
             let cache = self.usage_cache.borrow();
             if let Some((at, value)) = cache.deref().get(&key)
-                && at.elapsed() <= crate::support::annotation::INDEX_TTL
+                && at.elapsed() <= CACHE_TTL
             {
                 return value.clone();
             }
         }
         // 预算护栏：窗口内限次新搜索（缓存命中不受影响），防连环悬停打爆全文搜索。
         let (since, used) = match self.usage_budget.get() {
-            Some((since, used)) if since.elapsed() <= crate::support::annotation::INDEX_TTL => (since, used),
+            Some((since, used)) if since.elapsed() <= CACHE_TTL => (since, used),
             _ => (std::time::Instant::now(), 0),
         };
         if used >= crate::content::usages::SEARCH_BUDGET {
@@ -206,7 +224,7 @@ impl ChinesePhpDocument {
         {
             let cache = self.definition_cache.borrow();
             if let Some((at, value)) = cache.deref().get(&key)
-                && at.elapsed() <= crate::support::annotation::INDEX_TTL
+                && at.elapsed() <= CACHE_TTL
             {
                 return value.clone();
             }
@@ -216,6 +234,80 @@ impl ChinesePhpDocument {
         if cache.len() >= 512 { cache.clear(); }
         cache.insert(key, (std::time::Instant::now(), value.clone()));
         value
+    }
+
+    /// 项目里的类/注解类解析（带 TTL 缓存）：项目符号索引定位 + 单文件扫描。
+    /// `expected_fqn` 给定时先按全限定名精确匹配；否则只在唯一候选时返回——
+    /// 同名歧义宁缺勿错，避免把导入快修写到错误的类上（旧索引「唯一短名」语义）。
+    pub(crate) fn class_info_cached(&self, doc_path: &str, name: &str, expected_fqn: Option<&str>) -> Option<ClassInfo> {
+        let list = self.class_infos_cached(doc_path, name);
+        let want = expected_fqn.map(|fqn| fqn.trim_start_matches('\\'));
+        let chosen = want
+            .and_then(|want| list.iter().find(|c| c.fqn.trim_start_matches('\\').eq_ignore_ascii_case(want)))
+            .or_else(|| if list.len() == 1 { list.first() } else { None })
+            .cloned();
+        if let Some(info) = &chosen
+            && info.is_annotation {
+                let mut seen = self.seen_annotations.borrow_mut();
+                if seen.len() >= 512 { seen.clear(); }
+                seen.insert(info.fqn.to_ascii_lowercase());
+            }
+        chosen
+    }
+
+    /// 同名类候选列表（带 TTL 缓存）：补全要全部候选，定义/快修按 FQN 挑一个。
+    pub(crate) fn class_infos_cached(&self, doc_path: &str, name: &str) -> Vec<ClassInfo> {
+        use std::ops::Deref;
+        let key = format!("{doc_path}\u{1}{}", name.to_ascii_lowercase());
+        {
+            let cache = self.class_cache.borrow();
+            if let Some((at, value)) = cache.deref().get(&key)
+                && at.elapsed() <= CACHE_TTL
+            {
+                return value.clone();
+            }
+        }
+        let value = self.resolve_classes(doc_path, name);
+        let mut cache = self.class_cache.borrow_mut();
+        if cache.len() >= 512 { cache.clear(); }
+        cache.insert(key, (std::time::Instant::now(), value.clone()));
+        value
+    }
+
+    /// 按需解析一次：符号索引挑同名类声明 → 读文件抽 FQN/注解标记/docblock。
+    fn resolve_classes(&self, doc_path: &str, name: &str) -> Vec<ClassInfo> {
+        let mut out = Vec::new();
+        let Ok(projects) = host::projects() else { return out };
+        let Some(project) = source::locate_project(&projects, doc_path) else { return out };
+        let root = project.root().unwrap_or_default();
+        let Ok(symbols) = project.symbols(name, 8) else { return out };
+        for hit in symbols.iter().filter(|s| {
+            s.name.eq_ignore_ascii_case(name)
+                && matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum")
+        }) {
+            if out.len() >= 8 { break; }
+            let relative = hit.location.path.strip_prefix(&root).unwrap_or(&hit.location.path);
+            let relative = relative.trim_start_matches(['/', '\\']);
+            let Ok(text) = project.read_file(relative) else { continue };
+            let scan = crate::parse::php_scan::scan(&text);
+            let Some(class) = scan.classes.iter().find(|c| c.name.eq_ignore_ascii_case(name)) else { continue };
+            let fqn = match scan.namespace.as_deref().filter(|ns| !ns.is_empty()) {
+                Some(ns) => format!("{ns}\\{}", class.name),
+                None => class.name.clone(),
+            };
+            let doc = crate::parse::source_docs::extract_definition_for(&text, name, "php")
+                .and_then(|d| d.doc)
+                .map(|d| d.summary)
+                .unwrap_or_default();
+            out.push(ClassInfo {
+                fqn,
+                path: hit.location.path.clone(),
+                range: byte_range(&text, class.name_at, class.name_at + class.name.len()),
+                doc,
+                is_annotation: class.is_annotation,
+            });
+        }
+        out
     }
 
     /// 「隐藏系统悬浮」开关值（带缓存）。
@@ -278,11 +370,14 @@ impl Plugin for ChinesePhpDocument {
             "reindex" => {
                 let editor = ctx.editor().ok_or_else(|| Error::Failed("请先打开一个 PHP 文件".into()))?;
                 let path = editor.path();
-                let project = host::project_of(&path).ok_or_else(|| Error::Failed("文件不在项目中".into()))?;
-                let index = crate::support::annotation::build(&project);
-                let message = format!("已重建索引：{} 个注解类（扫描 {} 个 PHP 文件）", index.items.len(), index.files);
-                *self.annotations.borrow_mut() = index;
+                if host::project_of(&path).is_none() {
+                    return Err(Error::Failed("文件不在项目中".into()));
+                }
+                self.class_cache.borrow_mut().clear();
+                self.seen_annotations.borrow_mut().clear();
+                self.definition_cache.borrow_mut().clear();
                 self.source_cache.borrow_mut().clear();
+                let message = "已清理解析缓存（注解/类信息按需从项目索引重建）".to_string();
                 host::notify(NotificationLevel::Info, "PHP 中文文档", &message);
                 Ok(Some(message))
             }
