@@ -131,11 +131,11 @@ function name(params): Type {}
 - **能力**：
   | provider | 行为 |
   |---|---|
-  | `completion` | `@` 后补全注解类，自动补 `use`（撞名起别名）。来源：项目符号索引按前缀 + 当前文档已有注解引用（空查询契约返回空，靠后者兜底）；见过的注解（`seen_annotations`）排序加成 |
+  | `completion` | `@` 后补全注解类，自动补 `use`（撞名起别名）。来源：项目符号索引按前缀（短名尾巴查询 + 真实 FQN 前缀过滤，**限定名输入** `@Vendor\X\Rou` 同样命中）+ 当前文档已有注解引用（空查询契约返回空，靠后者兜底）；见过的注解（`seen_annotations`）排序加成；解析预算 ≤20 个名字 |
   | `definition` | 注解名/参数值跳转（`Foo::class`、`callback="exec"`） |
   | `hover` | 注解 FQN + 文件 + docblock 摘要（**优先于**函数/符号卡片） |
   | `code-actions` | 未导入注解的 `Import annotation` 快速修复 |
-  | `diagnostics` | 无法解析的注解报 `unknown-annotation` 警告。**只对类名形态**（短名首字母大写）告警：`@fixme` 之类口头标记不报，项目不用注解也不刷屏（旧版靠「索引为空」早退，现以形态判定替代） |
+  | `diagnostics` | 无法解析的注解报 `unknown-annotation` 警告。三重门控：① 只对**类名形态**（短名首字母大写）告警——`@fixme` 等口头标记不报；② **文档级信号**（文档里有真注解类）或 **项目落点探测**（`ANNOTATION_GLOBS` 限深扫描到 `@Annotation`/`#[Attribute` 类，含现代 `Attribute/` 目录，TTL 缓存）——不用注解的项目不刷屏（旧索引 `is_empty()` 早退的等价物，0.5.14 曾漏掉此门控） |
 - **命令** `reindex`：清空类/定义/源码缓存（无全量索引可重建，清完即按需解析；`app.rs::run_command`）。
 - **性能**：每个 provider 恰好 1 次 `scan()`，跨层传 `&PhpScan` 复用，不重复全文扫描；类解析逐候选读单文件（≤8），TTL 内零重复。
 - 标准 PHPDoc 标签（`@param`/`@return`/`@see`/`@phpstan-*` 等）不视为注解引用。

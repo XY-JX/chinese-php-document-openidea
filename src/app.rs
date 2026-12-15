@@ -47,6 +47,8 @@ pub struct ChinesePhpDocument {
     pub(crate) class_cache: RefCell<ClassCache>,
     /// 见过的注解（小写 FQN）：补全排序加成（自喂缓存，零发现成本）。
     pub(crate) seen_annotations: RefCell<std::collections::BTreeSet<String>>,
+    /// 「项目在用注解」探测缓存：项目根 → (构建时间, 是否)。
+    pub(crate) annotation_probe: RefCell<HashMap<String, (std::time::Instant, bool)>>,
     /// 文档扫描缓存：同一文档同一内容不重复全文扫描（悬浮热路径）。
     /// 键为 (path, 文档版本, 文本指纹)——文本一变即失效，同长度改写也不例外。
     pub(crate) scan_cache: RefCell<Option<(String, u64, u64, crate::parse::php_scan::PhpScan)>>,
@@ -75,6 +77,17 @@ type ClassCache = HashMap<String, (std::time::Instant, Vec<ClassInfo>)>;
 
 /// 各类缓存的统一 TTL。
 pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 注解类常见落点（旧全量索引同一套 glob + 现代 `Attribute/` 目录）：
+/// 只做「项目是否在用注解」的存在性探测，不建索引。
+const ANNOTATION_GLOBS: [&str; 6] = [
+    "**/Annotation/*.php",
+    "**/Annotation/**/*.php",
+    "**/*Annotation*.php",
+    "**/*Attribute*.php",
+    "**/Attribute/*.php",
+    "**/Attributes/*.php",
+];
 
 /// 项目里的一个类：FQN、定义位置、docblock 摘要、是否注解类。
 #[derive(Clone)]
@@ -275,8 +288,10 @@ impl ChinesePhpDocument {
     }
 
     /// 按需解析一次：符号索引挑同名类声明 → 读文件抽 FQN/注解标记/docblock。
+    /// 同一 (FQN, 路径) 的重复符号条目（索引重建期可能出现）按一个候选算。
     fn resolve_classes(&self, doc_path: &str, name: &str) -> Vec<ClassInfo> {
         let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         let Ok(projects) = host::projects() else { return out };
         let Some(project) = source::locate_project(&projects, doc_path) else { return out };
         let root = project.root().unwrap_or_default();
@@ -295,6 +310,9 @@ impl ChinesePhpDocument {
                 Some(ns) => format!("{ns}\\{}", class.name),
                 None => class.name.clone(),
             };
+            if !seen.insert((fqn.to_ascii_lowercase(), hit.location.path.clone())) {
+                continue;
+            }
             let doc = crate::parse::source_docs::extract_definition_for(&text, name, "php")
                 .and_then(|d| d.doc)
                 .map(|d| d.summary)
@@ -308,6 +326,45 @@ impl ChinesePhpDocument {
             });
         }
         out
+    }
+
+    /// 项目是否在用注解（旧索引 `is_empty()` 的等价判定）：任一 glob 命中的文件里
+    /// 真有 `@Annotation`/`#[Attribute]` 类即真。TTL 缓存——不用注解的项目不刷注解警告。
+    pub(crate) fn project_uses_annotations(&self, doc_path: &str) -> bool {
+        use std::ops::Deref;
+        let Ok(projects) = host::projects() else { return false };
+        let Some(project) = source::locate_project(&projects, doc_path) else { return false };
+        let root = project.root().unwrap_or_default();
+        {
+            let cache = self.annotation_probe.borrow();
+            if let Some((at, value)) = cache.deref().get(&root)
+                && at.elapsed() <= CACHE_TTL
+            {
+                return *value;
+            }
+        }
+        let mut found = false;
+        let mut reads = 0u32;
+        'probe: for glob in ANNOTATION_GLOBS {
+            let Ok(paths) = project.find_files(glob, 8) else { continue };
+            for path in &paths {
+                if reads >= 12 { break 'probe; }
+                if path.contains("/node_modules/") { continue; }
+                let relative = path.strip_prefix(&root).unwrap_or(path);
+                let relative = relative.trim_start_matches(['/', '\\']);
+                let Ok(text) = project.read_file(relative) else { continue };
+                reads += 1;
+                let scan = crate::parse::php_scan::scan(&text);
+                if scan.classes.iter().any(|c| c.is_annotation) {
+                    found = true;
+                    break 'probe;
+                }
+            }
+        }
+        let mut cache = self.annotation_probe.borrow_mut();
+        if cache.len() >= 64 { cache.clear(); }
+        cache.insert(root, (std::time::Instant::now(), found));
+        found
     }
 
     /// 「隐藏系统悬浮」开关值（带缓存）。

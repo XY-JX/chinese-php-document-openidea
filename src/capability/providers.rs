@@ -119,19 +119,27 @@ impl ChinesePhpDocument {
     /// 逐个按需解析（FQN/docblock 摘要/注解标记）；见过的注解排序加成。
     fn annotation_completions(&self, doc: &Document, file: &php_scan::PhpScan, typed: &str) -> Vec<CompletionItem> {
         use crate::app::ClassInfo;
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
         // 小写 FQN → 类；同名类各自成项，靠 detail=FQN 区分。
         let mut by_fqn: BTreeMap<String, ClassInfo> = BTreeMap::new();
-        // 1) 项目符号索引（键入前缀即时查；空查询按 API 契约返回空，靠来源 2 兜底）
+        // 1) 项目符号索引：用 typed 的短名尾巴查（`Vendor\Pkg\Rou` → `Rou`），
+        //    再按真实 FQN/短名前缀过滤——限定名输入与旧索引的 FQN 前缀匹配等价。
+        //    空查询按 API 契约返回空，靠来源 2 兜底。
         if !typed.is_empty()
             && let Ok(projects) = host::projects()
-            && let Some(project) = crate::content::source::locate_project(&projects, &doc.path)
-            && let Ok(symbols) = project.symbols(typed, 32) {
-                for s in &symbols {
-                    if !matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum") { continue; }
-                    if !php_scan::name_matches(&s.name, &s.name, typed, file) { continue; }
-                    for info in self.class_infos_cached(&doc.path, &s.name) {
-                        if info.is_annotation {
+            && let Some(project) = crate::content::source::locate_project(&projects, &doc.path) {
+                let tail = php_scan::short_name(typed.trim_start_matches('\\'));
+                if let Ok(symbols) = project.symbols(tail, 32) {
+                    let mut asked = BTreeSet::new();
+                    for s in &symbols {
+                        if asked.len() >= 20 { break; }
+                        if !matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum") { continue; }
+                        if !php_scan::name_matches(&s.name, &s.name, tail, file) { continue; }
+                        if !asked.insert(s.name.to_ascii_lowercase()) { continue; }
+                        for info in self.class_infos_cached(&doc.path, &s.name) {
+                            let short = php_scan::short_name(&info.fqn).to_string();
+                            if !info.is_annotation { continue; }
+                            if !php_scan::name_matches(&short, &info.fqn, typed, file) { continue; }
                             by_fqn.insert(info.fqn.to_ascii_lowercase(), info);
                         }
                     }
@@ -336,24 +344,42 @@ impl DiagnosticsProvider for ChinesePhpDocument {
         out.extend(deprecated_diagnostics(doc, &file));
         // 用户代码弃用（@deprecated docblock / #[\Deprecated] 属性）
         out.extend(self.userland_deprecated_diagnostics(doc));
-        for tag in php_scan::all_doc_tags(&file, &doc.text) {
-            // 只对「像类名的引用」（首字母大写）报未知注解：@fixme 之类的
-            // 口头标记不是类引用，项目不用注解时也不刷警告。
+        // 未知注解只在「文档或项目在用注解」时才报：
+        // 只对类名形态（首字母大写）告警（@fixme 等口头标记不报）；再看
+        // 文档里有真注解类，或项目存在注解类落点（旧索引 is_empty 早退的
+        // 等价探测）——不用注解的项目绝不刷屏。
+        let mut unresolved: Vec<&php_scan::DocTag> = Vec::new();
+        let mut doc_uses_annotations = false;
+        let tags = php_scan::all_doc_tags(&file, &doc.text);
+        for tag in &tags {
             if !tag_looks_like_class_ref(&tag.name) {
                 continue;
             }
             let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
-            if self.annotation_class_location(&doc.path, &fqn).is_some() {
+            let short = php_scan::short_name(&fqn).to_string();
+            if let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn)) {
+                doc_uses_annotations |= info.is_annotation;
                 continue;
             }
-            out.push(
-                Diagnostic::new(
-                    byte_range(&doc.text, tag.start, tag.end),
-                    Severity::Warning,
-                    format!("无法解析注解 `{}`", tag.name),
-                )
-                .code("unknown-annotation"),
-            );
+            let resolved = self
+                .read_class_file(&doc.path, &fqn)
+                .is_some_and(|(_path, text)| php_scan::class_at(&text, &short).is_some());
+            if resolved {
+                continue;
+            }
+            unresolved.push(tag);
+        }
+        if !unresolved.is_empty() && (doc_uses_annotations || self.project_uses_annotations(&doc.path)) {
+            for tag in unresolved {
+                out.push(
+                    Diagnostic::new(
+                        byte_range(&doc.text, tag.start, tag.end),
+                        Severity::Warning,
+                        format!("无法解析注解 `{}`", tag.name),
+                    )
+                    .code("unknown-annotation"),
+                );
+            }
         }
         out
     }
@@ -753,21 +779,103 @@ mod tests {
     }
 
     #[test]
-    fn unknown_annotation_warns_only_class_like_tags() {
+    fn unknown_annotation_stays_silent_without_annotation_project() {
+        // 0.5.13 的「项目不用注解就不刷警告」回归：@fixme 不报，@Rout 也不报。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/**\n * @Rout\n * @fixme\n */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let diags = app.diagnostics(&doc);
+        assert!(diags.is_empty(), "不用注解的项目不应有任何注解警告：{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn unknown_annotation_warns_class_like_tags_in_annotation_project() {
+        // 项目里有注解类落点（旧索引 glob）→ 类名形态的未知 tag 报警，口头标记不报。
         let mock = openidea_plugin::mock::MockHost::install();
+        mock.add_file("src/MyAnnotation.php", "<?php\n/** @Annotation */\nclass MyAnnotation {}\n");
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\n/**\n * @Rout\n * @fixme\n */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         let diags = app.diagnostics(&doc);
         let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
-        // @Rout 像类名且解析不出 → 警告；@fixme 是口头标记 → 不警告
         assert_eq!(diags.len(), 1, "{messages:?}");
         assert!(messages[0].contains("Rout"), "{messages:?}");
-        // 同名类种上后不再警告
+    }
+
+    #[test]
+    fn unknown_annotation_warns_when_doc_uses_annotations() {
+        // 现代布局（类不在注解 glob 落点）靠文档信号：@Route 是真注解类 → @Typo 报警。
+        let mock = openidea_plugin::mock::MockHost::install();
+        mock.add_file("src/Routing/Route.php", "<?php\nnamespace Vendor\\Pkg;\n#[Attribute]\nclass Route {}\n");
+        mock.set_symbols(
+            "/project",
+            vec![openidea_plugin::SymbolInfo {
+                name: "Route".into(),
+                kind: "class".into(),
+                container: None,
+                location: Location {
+                    path: "/project/src/Routing/Route.php".into(),
+                    range: openidea_plugin::Range::new(
+                        openidea_plugin::Position::new(3, 0),
+                        openidea_plugin::Position::new(3, 5),
+                    ),
+                },
+            }],
+        );
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/**\n * @Route\n * @Typo\n */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let diags = app.diagnostics(&doc);
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(diags.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("Typo"), "{messages:?}");
+    }
+
+    #[test]
+    fn completion_matches_qualified_name_prefix() {
+        // 限定名输入（旧索引按 FQN 前缀匹配）：`@Vendor\Pkg\Rou` 仍应补出 Route。
+        let mock = openidea_plugin::mock::MockHost::install();
         seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
-        let text2 = "<?php\n/** @Route */\nclass Demo {}\n";
-        let doc2 = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text2.into() };
-        assert!(app.diagnostics(&doc2).is_empty(), "可解析的注解不应警告");
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** @Vendor\\Pkg\\Rou */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        // `@Vendor\Pkg\Rou` 之后（第 2 行 0 基，`@` 在字符 4，输入到字符 19）
+        let items = app.completion(&doc, openidea_plugin::Position::new(1, 19), None);
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(names.contains(&"Route"), "{names:?}");
+    }
+
+    #[test]
+    fn duplicate_symbol_entries_are_one_class() {
+        // 索引重建期同一类可能出两条符号：不得误判「同名歧义」而丢掉导入快修。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
+        let mut dup = vec![];
+        // set_symbols 会整体替换——手动塞两条同名同路径
+        {
+            let loc = Location {
+                path: "/project/src/Route.php".into(),
+                range: openidea_plugin::Range::new(
+                    openidea_plugin::Position::new(3, 0),
+                    openidea_plugin::Position::new(3, 5),
+                ),
+            };
+            for _ in 0..2 {
+                dup.push(openidea_plugin::SymbolInfo {
+                    name: "Route".into(),
+                    kind: "class".into(),
+                    container: None,
+                    location: loc.clone(),
+                });
+            }
+        }
+        mock.set_symbols("/project", dup);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert_eq!(actions.len(), 1, "重复符号条目不得吃掉导入快修：{actions:?}");
     }
 
     /// 项目符号 fixture：`@deprecated` 的 legacySend、`#[\Deprecated]` 的 oldSend、
