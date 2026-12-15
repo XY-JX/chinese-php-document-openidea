@@ -69,6 +69,9 @@ pub struct PhpScan {
     pub namespace: Option<String>,
     /// 导入表：alias（小写）→ 完整名。
     pub imports: Vec<Import>,
+    /// 函数/常量导入登记（`use function`/`use const`）：不进类导入表（0.5.3 约定），
+    /// 但改名 quickfix/弃用诊断要据此排除导入别名（`use function X\y as mbereg`）。
+    pub fn_imports: Vec<Import>,
     /// 新 `use` 的安全插入点（开放标签 / `declare` / `namespace` / 已有 `use` 之后）。
     /// `None` = 找不到安全点，应拒绝生成导入编辑。
     pub import_at: Option<usize>,
@@ -279,11 +282,29 @@ pub fn scan(text: &str) -> PhpScan {
 /// 分组 `use A\{B, C as D};`、多名字 `use A\B as C, D\E;`。
 fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
     i = skip_ws(b, i);
-    // use function xxx / use const xxx：函数/常量导入，不是类导入——只推进插入点。
+    // use function xxx / use const xxx：函数/常量导入，不是类导入——只登记名字/别名。
     for kw in ["function", "const"] {
         if text[i..].starts_with(kw) {
             let after = i + kw.len();
             if after >= b.len() || b[after].is_ascii_whitespace() {
+                let end = text[i..].find(';').map(|p| i + p).unwrap_or(b.len());
+                // 改名 quickfix/弃用诊断靠别名登记排除「导入别名当全局调用」（审核 P2）。
+                for item in text[after..end].split(',') {
+                    let item = item.replace('{', "");
+                    let item = item.trim().trim_end_matches('}').trim();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    let (fqn, alias) = match item.rsplit_once(" as ") {
+                        Some((fqn, alias)) => (fqn.trim().to_string(), alias.trim().to_string()),
+                        None => {
+                            let fqn = item.trim_start_matches('\\').to_string();
+                            let alias = fqn.rsplit('\\').next().unwrap_or(&fqn).to_string();
+                            (fqn, alias)
+                        }
+                    };
+                    out.fn_imports.push(Import { fqn, alias });
+                }
                 i = skip_to_semicolon(b, i);
                 out.import_at = Some(i);
                 return i;
@@ -835,6 +856,16 @@ mod tests {
         assert!(!cursor_in_docblock(&code, code.len()), "代码区光标不在 docblock 内");
         let in_doc = format!("<?php\n/**\n * {}\n */\nfoo();\n", "语".repeat(100));
         assert!(cursor_in_docblock(&in_doc, 12), "docblock 内光标应判定在内");
+    }
+
+    #[test]
+    fn registers_function_and_const_imports() {
+        // use function/use const 不进类导入表，但别名要登记（改名 quickfix 排蔽用）。
+        let text = "<?php\nuse function Vendor\\Lib\\tool as mbereg;\nuse function A\\{b, c as d};\nuse const Vendor\\FLAG as mbereg_c;\n";
+        let s = scan(text);
+        let aliases: Vec<&str> = s.fn_imports.iter().map(|im| im.alias.as_str()).collect();
+        assert_eq!(aliases, ["mbereg", "b", "d", "mbereg_c"], "{:?}", s.fn_imports);
+        assert!(s.imports.is_empty(), "函数/常量导入不进类导入表");
     }
 
     #[test]

@@ -178,17 +178,25 @@ impl ChinesePhpDocument {
         });
         out
     }
-    /// 弃用函数的 1:1 改名 quickfix（`join(` → `implode(` 等）：只改名字，
+    /// 弃用函数的 1:1 改名 quickfix（`mbereg(` → `mb_ereg(` 等）：只改名字，
     /// 调用形态不动；参数形态有变的弃用项不提供一键改名。
-    pub(crate) fn deprecated_rename_actions(&self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
+    /// 只有**确认是全局内置**才给编辑（审核 P2×3）：语法形态 + 非导入别名 +
+    /// 项目无同名定义。
+    pub(crate) fn deprecated_rename_actions(
+        &self,
+        doc: &Document,
+        file: &crate::parse::php_scan::PhpScan,
+        selection: openidea_plugin::Range,
+    ) -> Vec<CodeAction> {
         let mut out = Vec::new();
         crate::support::text::for_each_call_paren(&doc.text, |paren| {
             if let Some((name_end, name)) = callee_name(&doc.text, paren)
                 && let Some((_, replacement)) = crate::content::deprecated::rename_target(name)
-                // 语法形态必须是全局函数调用（声明/成员/静态/构造都不算，审核 P2）：
-                // `function mbereg(` 是声明、`parent::mbereg(` 是父类静态调用。
                 && is_global_call(&doc.text, name_end)
-                // 只有确认是全局内置才给改名：项目里有同名定义就不是它。
+                // 导入别名（`use function X\y as mbereg`）与项目同名定义都说明
+                // 调用的不是全局内置。
+                && !file.imports.iter().any(|im| im.alias.eq_ignore_ascii_case(name))
+                && !file.fn_imports.iter().any(|im| im.alias.eq_ignore_ascii_case(name))
                 && self.definition_cached(&doc.path, name, None).is_none()
             {
                 let inner = byte_range(&doc.text, name_end, paren);
@@ -278,8 +286,8 @@ impl Providers for ChinesePhpDocument {
 
     fn code_actions(&mut self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
         if doc.language != "php" { return Vec::new(); }
-        let mut actions = self.deprecated_rename_actions(doc, selection);
         let file = self.cached_scan(doc);
+        let mut actions = self.deprecated_rename_actions(doc, &file, selection);
         self.ensure_annotation_index(&doc.path);
         let idx = self.annotations.borrow();
         if idx.is_empty() { return actions; }
@@ -316,7 +324,7 @@ impl DiagnosticsProvider for ChinesePhpDocument {
         let file = self.cached_scan(doc);
         let mut out = Vec::new();
         // 弃用/移除函数警告（与注解无关，总在跑）
-        out.extend(deprecated_diagnostics(doc));
+        out.extend(deprecated_diagnostics(doc, &file));
         // 用户代码弃用（@deprecated docblock / #[\Deprecated] 属性）
         out.extend(self.userland_deprecated_diagnostics(doc));
         self.ensure_annotation_index(&doc.path);
@@ -401,16 +409,28 @@ fn callee_name(text: &str, paren: usize) -> Option<(usize, &str)> {
     (name_end < paren).then_some((name_end, &text[name_end..paren]))
 }
 
-/// 该名字是否是**全局函数调用**（而非声明或成员/静态/构造调用）。
+/// 该名字是否是**全局函数调用**（而非声明、成员/静态/构造/变量可调用、限定名调用）。
 ///
-/// 按语法形态判定、不靠接收者解析（审核 P2）：`parent::mbereg(` 的接收者解析
-/// 返回 None，曾被误判为裸全局调用；`function mbereg(` 是声明——两者都不能
-/// 当全局内置函数改名或报警。
+/// 按语法形态判定、不靠接收者解析（审核 P2×3）：`parent::mbereg(` 的接收者解析
+/// 返回 None 曾被误判为裸全局调用，`function mbereg(` 是声明，`$mbereg(` 是
+/// 变量可调用——三者都不能当全局内置函数改名或报警。
 fn is_global_call(text: &str, name_start: usize) -> bool {
     let head = text[..name_start].trim_end();
-    // 成员/静态调用：`->name` / `?->name` / `::name`（含 parent::、self::）。
+    // 成员/静态调用：`->name` / `?->name` / `::name`（含 parent::、self::、static::）。
     if head.ends_with("->") || head.ends_with("?->") || head.ends_with("::") {
         return false;
+    }
+    // 变量可调用：`$name(` / `$$name(`——名字是变量，不是全局函数（审核 P2）。
+    if head.ends_with('$') {
+        return false;
+    }
+    // 限定名调用 `Foo\name(` / `Foo\Bar\name(`：不是全局内置；只有前导 `\name(`
+    // （全限定全局，紧邻的前一字符非标识符）放行。
+    if let Some(before) = head.strip_suffix('\\') {
+        let c = before.as_bytes().last().copied();
+        if c.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 128 || b == b'\\') {
+            return false;
+        }
     }
     let word_head = head.trim_end_matches('&').trim_end();
     // 声明：`function name(` / `function &name(`（修饰符在更前面，不影响后缀判定）。
@@ -425,15 +445,17 @@ fn is_global_call(text: &str, name_start: usize) -> bool {
     !before.eq_ignore_ascii_case("new")
 }
 
-fn deprecated_diagnostics(doc: &Document) -> Vec<Diagnostic> {
+fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     // 只扫代码区，跳过字符串/注释/heredoc，避免误报
     crate::support::text::for_each_call_paren(&doc.text, |paren| {
         if let Some((name_end, name)) = callee_name(&doc.text, paren)
             && let Some(info) = crate::content::deprecated::deprecated_function(name)
-            // 只对全局函数调用报警：声明、`->`/`::` 同名方法（含 parent::）都不算
-            // （`$collection->each()` 不是已移除的全局 each()，审核 P2）。
+            // 只对全局函数调用报警：声明、`->`/`::` 同名方法（含 parent::）、
+            // 变量可调用 `$name(`、导入别名都不算（审核 P2）。
             && is_global_call(&doc.text, name_end)
+            && !file.imports.iter().any(|im| im.alias.eq_ignore_ascii_case(name))
+            && !file.fn_imports.iter().any(|im| im.alias.eq_ignore_ascii_case(name))
         {
             out.push(
                 Diagnostic::new(
@@ -522,14 +544,14 @@ mod tests {
     fn edge_deprecated_skips_strings_and_comments() {
         // 字符串/注释里的调用不得误报
         let doc = Document { language: "php".into(), text: "<?php\n// each($x);\n$a = \"mysql_query($sql)\";\n/* ereg($p) */\nstrlen($s);\n".into(), ..Document::default() };
-        let diags = deprecated_diagnostics(&doc);
+        let diags = deprecated_diagnostics(&doc, &crate::parse::php_scan::scan(&doc.text));
         assert!(diags.is_empty(), "字符串/注释内不应误报：{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
     }
 
     #[test]
     fn edge_deprecated_still_finds_real_calls() {
         let doc = Document { language: "php".into(), text: "<?php\n$x = each($arr);\n".into(), ..Document::default() };
-        let diags = deprecated_diagnostics(&doc);
+        let diags = deprecated_diagnostics(&doc, &crate::parse::php_scan::scan(&doc.text));
         assert_eq!(diags.len(), 1);
     }
 
@@ -554,7 +576,7 @@ mod tests {
     #[test]
     fn edge_deprecated_diagnostics_finds_calls() {
         let doc = Document { language: "php".into(), text: "<?php\n$x = each($arr);\nmysql_query($sql);\nstrlen($s);\n".into(), ..Document::default() };
-        let diags = deprecated_diagnostics(&doc);
+        let diags = deprecated_diagnostics(&doc, &crate::parse::php_scan::scan(&doc.text));
         assert_eq!(diags.len(), 2, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
         assert!(diags.iter().any(|d| d.message.contains("each")));
         assert!(diags.iter().any(|d| d.message.contains("mysql_query")));
@@ -570,7 +592,7 @@ mod tests {
             text: "<?php\n// each($items);\n$example = 'mysql_query($sql)';\neach($items);\n".into(),
             ..Document::default()
         };
-        let diags = deprecated_diagnostics(&doc);
+        let diags = deprecated_diagnostics(&doc, &crate::parse::php_scan::scan(&doc.text));
         assert_eq!(
             diags.len(),
             1,
@@ -794,6 +816,42 @@ mod tests {
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         assert!(app.code_actions(&doc, byte_range(text, 0, text.len())).is_empty(), "声明/parent::/构造都不得给改名");
         assert!(app.diagnostics(&doc).is_empty(), "声明与 parent:: 不得报全局弃用");
+    }
+
+    #[test]
+    fn deprecated_rename_only_offers_for_plain_global_calls() {
+        // 审核三轮 P2 的形态全集：只有「裸全局调用」与前导 \ 的全限定全局才给改名。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+
+        // 负例：同名的每一种非全局形态（含第三轮的变量可调用 `$mbereg(` 与导入别名）
+        let neg = "<?php\n\
+use function Vendor\\Lib\\tool as mbereg;\n\
+$mbereg = fn($v) => $v;\n\
+class B extends A {\n\
+    function mbereg($p) {}\n\
+    public function f($p) {\n\
+        parent::mbereg($p);\n\
+        $this->mbereg($p);\n\
+        self::mbereg($p);\n\
+        static::mbereg($p);\n\
+        B::mbereg($p);\n\
+        new mbereg($p);\n\
+        Foo\\mbereg($p);\n\
+        Foo\\Bar\\mbereg($p);\n\
+    }\n\
+}\n\
+$$mbereg($p);\n\
+mbereg($p);\n";
+        let doc = Document { path: "/project/neg.php".into(), language: "php".into(), version: 1, text: neg.into() };
+        let actions = app.code_actions(&doc, byte_range(neg, 0, neg.len()));
+        assert!(actions.is_empty(), "非全局形态不得给改名：{:?}", actions.iter().map(|a| &a.title).collect::<Vec<_>>());
+
+        // 正例：裸调用与前导 \ 的全限定全局调用
+        let pos = "<?php\nmbereg($p, $s);\n\\mbereg($p, $s);\n";
+        let doc = Document { path: "/project/pos.php".into(), language: "php".into(), version: 1, text: pos.into() };
+        let actions = app.code_actions(&doc, byte_range(pos, 0, pos.len()));
+        assert_eq!(actions.len(), 2, "{:?}", actions.iter().map(|a| &a.title).collect::<Vec<_>>());
     }
 }
 
