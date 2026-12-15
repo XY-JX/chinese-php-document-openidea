@@ -331,7 +331,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | `--locked` 构建失败 | 版本号变更后忘记同步 `Cargo.lock` 根包版本；`release-version.mjs` 已四源校验 |
 | 打包被 `check` 拒绝 | manifest 引用的文件（如 `settings.schema.json`）没拷进 staging；引用即必须入包 |
 | 市场审核要 README 理由 | 规则要求 README 说明「做什么 + 为何需要每项高风险能力」；能力表单独成节（「能力声明」），不要只埋在功能描述里。README 里不得写与能力矛盾的承诺（如「不读取项目文件」） |
-| Rust UTF-8 切片 panic | `text[..n]` 按字节切中文会崩，用 `text.get(..n)` / `floor_char_boundary`；比较用 `eq_ignore_ascii_case`。**已复发 3 次**（0.5.8 usages.rs、0.5.10 `php_scan.rs` 的 `cursor_in_docblock` 窗口 `end-4096`——悬浮热路径反复崩溃）：**发版前必跑 §5.2 第 12 项的字节切片扫描**，多字节文本 + 窗口/长度算术是标准夹具 |
+| Rust UTF-8 切片 panic | `text[..n]` 按字节切中文会崩，用 `text.get(..n)` / `floor_char_boundary`；比较用 `eq_ignore_ascii_case`。**已复发 3 次**（0.5.8 usages.rs、0.5.10 `php_scan.rs` 的 `cursor_in_docblock` 窗口 `end-4096`——悬浮热路径反复崩溃）：**发版前必跑 §5.2 第 12 项的字节切片扫描**，多字节文本 + 窗口/长度算术是标准夹具。同族：批量往含 BOM 的 `.rs` 前插行会把 BOM 挤到第 2 行（Rust 报 unknown start of token），改完剥行首 BOM |
 | `?->` 后缀识别 | `strip_suffix("->")` 会截断 `?->`，先匹配 `?->` |
 | 实体解析漏定义 | doc-zh 用 DTD `<!ENTITY>`，doc-en 用 `<entity name>` XML 风格，扩展级 `reference/*/entities.ent` 也要收；两种都要解析 |
 | xi:include 解析 | 语料里有 7 种 xpointer：裸 ID、`id()/refsect1[@role=…]`（`/*`、`/.` 后缀）、谓词 `//db:elem[db:sub[text()='v']]`、位置 `…/descendant::db:elem[N]`、同名后代；跨页目标需全树登记 `xml:id` 后按需补解析 |
@@ -350,9 +350,10 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | **重构丢测试** | 按目录重组模块时，原 `lib.rs` 内的 `mod tests` 会被整体替换掉。对策：重构前后比对 `cargo test -- --list` 数量，丢失的集成测试就近迁入新模块 |
 | **PowerShell 引号地狱** | 含反引号/中文/多行的文本替换别用 `String.Replace` 一行流；**内联 `node -e "…"` 同样必坏**（`\"`、`[]`、正则、模板串都会被 PS 拆散，一次会话踩了 5 次）：一律写项目同级 `work\*.cjs`（不落 C 盘）跑完即删。同环境连带坑：`rg -n ""` 空模式参数被 PS 吞掉、路径被当正则（报 unrecognized escape sequence），正则参数用单引号；读 UTF-8 源码用 read/rg 或 `Get-Content -Encoding UTF8`（默认 ANSI 乱码、行数对不上）；`npm` 被执行策略拦（npm.ps1）改用 `npm.cmd` |
 | **批量外发脚本误伤自身** | 自动化批处理（关 PR/评论/推送）的对象必须写**显式 ID 清单**，禁止按标题/名字模糊匹配——本次先给 #661 改名含「0.5.7」再按标题批量关 PR，把 #661 自己误关。对策：ID 写死进脚本，执行前打印将作用的对象人工核对，事后核对终态；误伤补救=重开 + 删误发评论；**清理/收尾放最后且 try/finally**（一次 `rmSync` 抛错把回复+折叠主流程中断，被迫重跑） |
-| **调用形态判定不能反着来** | 「接收者解析不出」≠ 裸全局调用：`parent::mbereg(` 的 parent 解析返回 `None` 曾被当全局调用给改名，`function mbereg(` **声明**的括号也曾被当调用——只改一边直接改坏代码（审核 P2）。对策：函数表类特性按**语法形态**判定（名字前缀非 `->`/`?->`/`::`、前一词非 `function`/`new`），改名编辑再加「项目无同名定义」确认 |
+| **调用形态判定不能反着来** | 「接收者解析不出」≠ 裸全局调用：`parent::mbereg(` 的 parent 解析返回 `None` 曾被当全局调用给改名，`function mbereg(` **声明**的括号也曾被当调用——只改一边直接改坏代码（审核 P2）。对策：函数表类特性按**语法形态**判定（名字前缀非 `->`/`?->`/`::`/`$`、限定名 `Foo\` 排除、前一词非 `function`/`new`），改名编辑再加「项目无同名定义 + 非导入别名（`fn_imports`）」确认。**白名单式确认是终局**——黑名单枚举形态永远有下一个（`->`/声明/`parent::`/`$var` 连续三轮被打出） |
 | **逐键热路径裸查重活** | 签名帮助/行内提示**每次按键**触发 `find_definition`（查符号→读文件→全文抽定义）且无缓存，真实项目「常量方法很慢」+ 500ms 超时（用户实测：41 次调用 17 次错误、12 次编辑器结果超时）。对策：逐键/逐悬停的 provider 查询一律 TTL 缓存（`definition_cached`）+ 预算护栏；新增热路径先问「谁会逐键调它」 |
 | **registry 自动 PR 积压** | 每打一个 tag，`registry-pr` 就自动向登记仓库开一条 `release-vX.Y.Z` PR；与手工汇总 PR 叠加会积压（本次 #661+#683–#687+#691 共 7 条开放，维护者翻了 3 条才审完）。对策：收敛 listing 后**立即关闭被取代的 PR**（每条留言写清去向），任何时刻只留一条待审 listing；给维护者的整合回复发在保留的那条上 |
+| **折叠/合并时序** | 把新版本条目推到**已被合并**的 PR 分支 = 孤儿提交，列表不生效（0.5.13 折叠比 #695 合并晚 20 分钟，白推一次还得补开 #754）。对策：折叠前查 PR `merged` 状态；已合并就基于合并后的 main **重建分支开新 PR**，并在旧线程留指引 |
 | **`git commit -- <路径>` 漏未跟踪文件** | pathspec 提交只带**已跟踪**文件，新建的 `.rs`/`.mjs` 会静默漏掉（一次会话踩 2 次，build-docs 的 import 直接断）。对策：提交后必看 `git status` 是否还有 `??`；新建文件先 `git add` 再提交；或统一 `git add -A && git commit` |
 | **事实表凭记忆写错** | `join` 被当弃用写进表（手册实为 implode 的**受支持别名**），连带误报弃用 + 错误改名 quickfix，审核 P2。对策：弃用/改名/速查/版本注记每条**对照 php.net 手册原文核实**再入表；`join` 之后不进任何弃用类表 |
 | **全局函数表误伤同名方法** | 内置函数特性（弃用诊断/改名 quickfix）不区分调用形态时，`$query->join()`、`$collection->each()` 会被当全局函数处理——改名改坏代码或误报弃用。对策：函数表类特性**只对裸调用生效**（`receiver_before(...).is_none()` 才动作），`->`/`::` 一律跳过；宁可漏报不误报 |
