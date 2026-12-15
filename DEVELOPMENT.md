@@ -196,6 +196,11 @@ node scripts/prerelease.mjs    # 全绿才放行打 tag；有 ❌ 就先修
    审核者最先打的就是这些点。导入边角矩阵见 `parse/php_scan` 与 `support/annotation` 的 edge 测试。
 - **对抗夹具先行**（新能力上线前）：误用形态（同名方法/别名）、Unicode 边界、调用形态混淆
   三类夹具按 §5.2 第 11 项写进功能提交，别等审核者来补。
+- **对抗资产与编译期保证**（0.5.13 起）：审核复现一律沉淀到 `tests/fixtures/adversarial/*.php`
+  （头部 `// expect-code-actions/-diagnostics: N` 声明预期，跑公共 provider 校验）；固定种子
+  多字节 fuzz 覆盖扫描/调用分类/定义过滤（300+ 轮不 panic）。crate 级
+  `deny(clippy::indexing_slicing)`：手写游标模块显式 `allow` 并注明理由，新代码一律
+  `get()`/`floor_char_boundary`——UTF-8 切片类错误从"测得出"变"编不过"。
 8. **产出会写文件的，验“写完还能读”**：settings 改写、导入编辑，写出后用真解析器/真编辑器
    语义再读一遍，非法即拒（参考 `settings_sync` 的写前校验）。
 9. **CI 自身也要被测**：改 `.github/workflows/` 后跑 `npm test`（含工作流约束用例）；涉及
