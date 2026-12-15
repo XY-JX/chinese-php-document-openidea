@@ -52,10 +52,10 @@ impl AnnotationIndex {
     /// 先按全限定名找，找不到再按唯一短名兜底。
     pub fn find(&self, fqn: &str) -> Option<&AnnotationClass> {
         if let Some(at) = self.by_fqn.get(&fqn.to_ascii_lowercase()) {
-            return Some(&self.items[*at]);
+            return self.items.get(*at);
         }
         match self.by_short.get(&php_scan::short_name(fqn).to_ascii_lowercase())?.as_slice() {
-            [only] => Some(&self.items[*only]),
+            [only] => self.items.get(*only),
             _ => None,
         }
     }

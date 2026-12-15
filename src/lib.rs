@@ -7,6 +7,11 @@
 //! - `parse`：PHP 源码解析（扫描 / 调用 / 接收者 / docblock）
 //! - `support`：项目注解索引、设置同步、位置工具
 
+// 字节切片/索引 panic 是本项目复发 3 次的事故源（0.5.8/0.5.10 两次热路径崩溃）。
+// 默认全 crate 禁用无界索引/切片；手写扫描器的有界字节游标与历史模块以
+// `#![allow]` 显式豁免并注明理由——新代码必须用 `get()`/`floor_char_boundary`。
+#![deny(clippy::indexing_slicing)]
+
 mod app;
 mod capability;
 mod content;

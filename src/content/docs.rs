@@ -20,25 +20,25 @@ const ATTRIBUTION_EN: &str = "\n\n---\nPHP Manual · PHP Documentation Group（C
 /// 内置函数中文文档。
 pub fn document_for(name: &str) -> Option<&'static str> {
     let at = DOCUMENTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    Some(DOCUMENTS[at].1)
+    DOCUMENTS.get(at).map(|e| e.1)
 }
 
 /// 内置函数英文原文。
 pub fn original_for(name: &str) -> Option<&'static str> {
     let at = DOCUMENTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    Some(DOCUMENTS_EN[at].1)
+    DOCUMENTS_EN.get(at).map(|e| e.1)
 }
 
 /// 内置常量中文文档。
 pub fn constant_for(name: &str) -> Option<&'static str> {
     let at = CONSTANTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    Some(CONSTANTS[at].1)
+    CONSTANTS.get(at).map(|e| e.1)
 }
 
 /// 内置常量英文原文。
 fn constant_original_for(name: &str) -> Option<&'static str> {
     let at = CONSTANTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    Some(CONSTANTS_EN[at].1)
+    CONSTANTS_EN.get(at).map(|e| e.1)
 }
 
 /// 已翻译为中文的内置函数数量。
@@ -161,6 +161,7 @@ pub fn superglobal_card(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)] // 测试断言的固定下标（表相邻项 pair[0]/pair[1]）
     use super::*;
 
 

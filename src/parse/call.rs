@@ -1,4 +1,5 @@
-﻿//! 仅做保守的调用位置识别，不替代 PHP 语言服务的符号解析。
+#![allow(clippy::indexing_slicing)] // 手写字节游标/行索引：越界由扫描器与有界循环排除（豁免政策见 lib.rs）
+//! 仅做保守的调用位置识别，不替代 PHP 语言服务的符号解析。
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {

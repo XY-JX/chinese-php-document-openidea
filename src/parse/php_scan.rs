@@ -1,3 +1,4 @@
+#![allow(clippy::indexing_slicing)] // 手写字节游标/行索引：越界由扫描器与有界循环排除（豁免政策见 lib.rs）
 //! PHP 源码的轻量词法扫描（只服务本插件的注解支持）。
 //!
 //! 自研单遍状态机：跳过字符串 / heredoc / 注释（docblock 除外），抽出

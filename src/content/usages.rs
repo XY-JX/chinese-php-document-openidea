@@ -131,6 +131,7 @@ fn truncate(line: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)] // fuzz 片段表的固定下标（种子确定）
     use super::*;
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::{Location, Position, Range, TextMatch, TextSearch};
@@ -209,5 +210,27 @@ mod tests {
         let block = usages_block("/project/app/helpers.php", "trim").expect("该行是 trim 的调用样例");
         assert!(block.contains("trim($x)"), "{block}");
         assert!(block.contains("helpers.php:4"), "{block}");
+    }
+
+    /// 确定性多字节 fuzz：定义过滤/截断/正则转义对任意混合输入不 panic（UTF-8 切片兜底）。
+    #[test]
+    fn multibyte_fuzz_never_panics_in_usage_filter() {
+        let pieces: [&str; 12] = ["态", "中", "文名", "trim", "function ", "def ", "$", "_x", "(", ")", "\n", "\\"];
+        let mut seed = 0x1319_8A2E_0370_7344u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for _ in 0..500u32 {
+            let n = (next() % 16) as usize + 1;
+            let mut text = String::new();
+            for _ in 0..n {
+                text.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            let _ = is_definition_line(&text, "trim");
+            let _ = is_definition_line(&text, "中文名");
+            let _ = truncate(&text, 120);
+            let _ = regex_escape(&text);
+        }
     }
 }

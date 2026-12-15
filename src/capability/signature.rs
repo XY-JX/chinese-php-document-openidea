@@ -191,6 +191,7 @@ impl LanguageFeatures for crate::app::ChinesePhpDocument {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)] // 测试断言的固定下标（签名取 [0]/[1]）
     use super::*;
 
     fn document(source: &str) -> Document {

@@ -25,17 +25,14 @@ impl InlayHints for crate::app::ChinesePhpDocument {
 
         let mut hints = Vec::new();
         // 只扫代码区，跳过字符串/注释/heredoc，避免误报
-        crate::support::text::for_each_call_paren(&doc.text[..hi.min(doc.text.len())], |paren| {
+        crate::support::text::for_each_call_paren(doc.text.get(..hi.min(doc.text.len())).unwrap_or_default(), |paren| {
             if paren < lo {
                 return true;
             }
             let b = doc.text.as_bytes();
-            let mut name_end = paren;
-            while name_end > 0 && (b[name_end - 1].is_ascii_alphanumeric() || b[name_end - 1] == b'_') {
-                name_end -= 1;
-            }
+            let name_end = crate::support::text::word_start_before(b, paren);
             if name_end < paren {
-                let name = &doc.text[name_end..paren];
+                let name = doc.text.get(name_end..paren).unwrap_or_default();
                 if let Some(h) = hints_for_call(self, doc, name, paren) {
                     hints.extend(h);
                 }
@@ -70,12 +67,12 @@ fn hints_for_call(
         if idx >= info.params.len() { break; }
         // 空参数（调用点没传）不提示
         let next = offsets.get(idx + 1).copied().unwrap_or_else(|| {
-            doc.text[off..].find(')').map(|r| off + r).unwrap_or(off)
+            doc.text.get(off..).and_then(|s| s.find(')')).map(|r| off + r).unwrap_or(off)
         });
         if next <= off { continue; }
-        let arg = doc.text[off..next].trim();
+        let arg = doc.text.get(off..next).unwrap_or_default().trim();
         if arg.is_empty() { continue; }
-        let param = &info.params[idx];
+        let Some(param) = info.params.get(idx) else { break };
         // 提示放在参数起始处：→name:
         let pos = text::position(&doc.text, off);
         hints.push(
@@ -102,6 +99,7 @@ fn hints_for_call(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)] // 测试断言的固定下标（提示取 [0]）
     use super::*;
     use openidea_plugin::mock::MockHost;
 

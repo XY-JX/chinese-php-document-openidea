@@ -1,3 +1,4 @@
+#![allow(clippy::indexing_slicing)] // 手写字节游标/行索引：越界由扫描器与有界循环排除（豁免政策见 lib.rs）
 //! 管理项目 `.openidea/settings.toml` 中 PHP 语言服务器的 `features` 覆盖：
 //! 开关打开时从列表中去掉 `hover`（隐藏系统悬浮），关闭时只撤回本插件写入的行。
 //! 改写以「完整 TOML 值/表」为单位：多行数组整体替换并在注释中备份，写入前校验结果合法。

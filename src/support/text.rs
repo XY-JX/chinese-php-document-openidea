@@ -1,3 +1,4 @@
+#![allow(clippy::indexing_slicing)] // 手写字节游标/行索引：越界由扫描器与有界循环排除（豁免政策见 lib.rs）
 //! 位置与编辑工具：字节偏移 ↔ 编辑器 Range/Position 的共用转换。
 
 use openidea_plugin::{Position, Range, TextEdit, text};
@@ -5,6 +6,17 @@ use openidea_plugin::{Position, Range, TextEdit, text};
 /// 字节偏移区间 → 编辑器 Range。
 pub fn byte_range(text: &str, start: usize, end: usize) -> Range {
     Range { start: text::position(text, start), end: text::position(text, end) }
+}
+
+/// 从 `at` 向前回溯标识符字符（词首），索引越界安全（`get`，非字节切片）。
+pub fn word_start_before(bytes: &[u8], mut at: usize) -> usize {
+    while at > 0 {
+        match bytes.get(at - 1) {
+            Some(&c) if c.is_ascii_alphanumeric() || c == b'_' => at -= 1,
+            _ => break,
+        }
+    }
+    at
 }
 
 /// 在 `at` 处插入空编辑（用于插入 `use` 等）。

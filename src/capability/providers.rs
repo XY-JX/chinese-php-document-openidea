@@ -357,11 +357,8 @@ impl DiagnosticsProvider for ChinesePhpDocument {
 /// PHP 内置函数补全：按已输入前缀匹配内置名，给出中文一句话说明。
 fn builtin_completions(text: &str, cursor: usize) -> Vec<CompletionItem> {
     let b = text.as_bytes();
-    let mut start = cursor.min(b.len());
-    while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
-        start -= 1;
-    }
-    let typed = &text[start..cursor.min(b.len())];
+    let start = crate::support::text::word_start_before(b, cursor.min(b.len()));
+    let typed = text.get(start..cursor.min(b.len())).unwrap_or_default();
     if typed.is_empty() { return Vec::new(); }
     let lower = typed.to_ascii_lowercase();
     let mut items = Vec::new();
@@ -402,11 +399,12 @@ fn first_line_summary(markdown: &str) -> Option<String> {
 /// 调用括号前的被调名（`(` 前连续标识符字符）：(名字起始偏移, 名字)。
 fn callee_name(text: &str, paren: usize) -> Option<(usize, &str)> {
     let b = text.as_bytes();
-    let mut name_end = paren;
-    while name_end > 0 && (b[name_end - 1].is_ascii_alphanumeric() || b[name_end - 1] == b'_') {
-        name_end -= 1;
+    let name_end = crate::support::text::word_start_before(b, paren);
+    if name_end < paren {
+        Some((name_end, text.get(name_end..paren)?))
+    } else {
+        None
     }
-    (name_end < paren).then_some((name_end, &text[name_end..paren]))
 }
 
 /// 该名字是否是**全局函数调用**（而非声明、成员/静态/构造/变量可调用、限定名调用）。
@@ -476,11 +474,8 @@ fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan
 fn symbol_completions(doc_path: &str, text: &str, cursor: usize) -> Vec<CompletionItem> {
     use openidea_plugin::host;
     let b = text.as_bytes();
-    let mut start = cursor.min(b.len());
-    while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
-        start -= 1;
-    }
-    let typed = &text[start..cursor.min(b.len())];
+    let start = crate::support::text::word_start_before(b, cursor.min(b.len()));
+    let typed = text.get(start..cursor.min(b.len())).unwrap_or_default();
     if typed.is_empty() { return Vec::new(); }
     let lower = typed.to_ascii_lowercase();
     let mut items = Vec::new();
@@ -517,6 +512,7 @@ fn symbol_completions(doc_path: &str, text: &str, cursor: usize) -> Vec<Completi
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)] // 测试断言的固定下标（结果数组取 [0]）
     use super::*;
 
     #[test]
@@ -852,6 +848,94 @@ mbereg($p);\n";
         let doc = Document { path: "/project/pos.php".into(), language: "php".into(), version: 1, text: pos.into() };
         let actions = app.code_actions(&doc, byte_range(pos, 0, pos.len()));
         assert_eq!(actions.len(), 2, "{:?}", actions.iter().map(|a| &a.title).collect::<Vec<_>>());
+    }
+
+    /// 对抗夹具库：tests/fixtures/adversarial/*.php 每个文件头部以
+    /// `// expect-code-actions: N` / `// expect-diagnostics: N` 声明预期。
+    /// 审核者的复现夹具一律沉淀到这里（§5.2 第 11 项）。
+    #[test]
+    fn adversarial_fixtures_hold_the_line() {
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let dir = format!("{}/tests/fixtures/adversarial", env!("CARGO_MANIFEST_DIR"));
+        let mut seen = 0u32;
+        for entry in std::fs::read_dir(&dir).expect("对抗夹具目录缺失") {
+            let path = entry.expect("读取夹具失败").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("php") {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&path).expect("读取夹具失败");
+            let expect = |key: &str| -> usize {
+                text.lines()
+                    .find_map(|line| line.trim().strip_prefix(&format!("// {key}: ")))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0)
+            };
+            let doc = Document {
+                path: format!("/project/{}", path.file_name().unwrap().to_string_lossy()),
+                language: "php".into(),
+                version: 1,
+                text: text.clone(),
+            };
+            let actions = app.code_actions(&doc, byte_range(&text, 0, text.len()));
+            assert_eq!(
+                actions.len(),
+                expect("expect-code-actions"),
+                "{} 代码动作数不符：{:?}",
+                path.display(),
+                actions.iter().map(|a| &a.title).collect::<Vec<_>>()
+            );
+            let diags = app.diagnostics(&doc);
+            assert_eq!(
+                diags.len(),
+                expect("expect-diagnostics"),
+                "{} 诊断数不符：{:?}",
+                path.display(),
+                diags.iter().map(|d| &d.message).collect::<Vec<_>>()
+            );
+        }
+        assert!(seen >= 6, "对抗夹具至少 6 个，当前 {seen}");
+    }
+
+    /// 确定性多字节 fuzz：CJK/语法片段混合喂扫描器与调用分类（UTF-8 切片
+    /// panic 的行为级回归——已复发 3 次，lint 之外的兜底）。
+    #[test]
+    fn multibyte_fuzz_never_panics_in_call_paths() {
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let pieces: [&str; 18] = [
+            "态", "中", "文名", "a", "_x", "$", "\\", "function ", "mbereg", "each(",
+            ")", ";", "\n", "<?php", "/**", "*/", "->", "::",
+        ];
+        let mut seed = 0x243F_6A88_85A3_08D3u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for round in 0..300u32 {
+            let n = (next() % 20) as usize + 1;
+            let mut text = String::new();
+            for _ in 0..n {
+                text.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            let _ = crate::parse::php_scan::scan(&text);
+            let _ = crate::parse::php_scan::cursor_in_docblock(&text, (next() % (text.len() as u64 + 1)) as usize);
+            for (i, _) in text.match_indices('(') {
+                if let Some((start, name)) = callee_name(&text, i) {
+                    let _ = is_global_call(&text, start);
+                    let _ = crate::content::deprecated::deprecated_function(name);
+                }
+            }
+            let doc = Document {
+                path: "/project/fuzz.php".into(),
+                language: "php".into(),
+                version: round as u64,
+                text: text.clone(),
+            };
+            let _ = app.code_actions(&doc, byte_range(&text, 0, text.len()));
+            let _ = app.diagnostics(&doc);
+        }
     }
 }
 
