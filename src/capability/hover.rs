@@ -35,7 +35,8 @@ impl ChinesePhpDocument {
         }
         let fqn = php_scan::resolve(&annotation.name, &file)?;
         let short = php_scan::short_name(&fqn).to_string();
-        match self.class_info_cached(&doc.path, &short, Some(&fqn)) {
+        let fallback = crate::app::short_fallback_allowed(&annotation.name, &file);
+        match self.class_info_cached(&doc.path, &short, Some(&fqn), fallback) {
             Some(info) => {
                 let mut md = format!("**PHP 注解** `{}`\n\n{}", info.fqn, info.path);
                 if !info.doc.is_empty() {

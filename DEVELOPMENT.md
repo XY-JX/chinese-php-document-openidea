@@ -126,8 +126,9 @@ function name(params): Type {}
 ### 4.5 注解支持（自研，补全/跳转/悬停/快速修复/诊断 + reindex）
 
 - **扫描器** `parse/php_scan.rs`：单遍词法状态机，跳过字符串/heredoc/注释，抓命名空间、`use`（含分组/别名）、类声明、docblock 里的 `@Name` 引用。非完整 PHP 解析器，只覆盖插件所需最小面。
-- **类解析**（0.5.14 起，`app.rs::class_info_cached`）：**废除全量注解索引**，按需走项目符号索引（`project.symbols`，nucleo 模糊、内存索引、覆盖 vendor）挑同名类声明 → 读该文件扫 FQN/`is_annotation`/docblock 摘要。TTL 缓存 60s（`ClassCache`，键=路径\0小写短名）；
-  `expected_fqn` 先精确匹配全限定名，否则**只在唯一候选**时返回（同名歧义宁缺勿错，沿旧索引「唯一短名」语义——导入快修绝不写错 `use`）。补全要全部候选（`class_infos_cached`）。
+- **类解析**（0.5.14 起，`app.rs::class_info_cached`）：**废除全量注解索引**，按需走项目符号索引（`project.symbols`，nucleo 模糊、内存索引、覆盖 vendor）挑同名类声明 → 读该文件扫 FQN/`is_annotation`/docblock 摘要。TTL 缓存 60s（`ClassCache`，键=路径\0小写短名）。
+  挑选规则（0.5.16 审核 P2 后收紧）：`expected_fqn` **精确命中**始终可用（显式限定引用的唯一出路）；**唯一短名兜底**只在 `short_fallback`（原名非限定且未 `use` 导入，`app::short_fallback_allowed`）时启用，且只指向注解类（`@Annotation`/`#[Attribute]`，旧索引 `find()` 的真实范围）——
+  `@\Vendor\Route` **绝不**改写/跳转到同短名的 `Local\Route`（曾同时毁掉定义与导入快修：丢命名空间 + 伪装已解析）。补全要全部候选（`class_infos_cached`）。
 - **能力**：
   | provider | 行为 |
   |---|---|
@@ -360,6 +361,7 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | **全局函数表误伤同名方法** | 内置函数特性（弃用诊断/改名 quickfix）不区分调用形态时，`$query->join()`、`$collection->each()` 会被当全局函数处理——改名改坏代码或误报弃用。对策：函数表类特性**只对裸调用生效**（`receiver_before(...).is_none()` 才动作），`->`/`::` 一律跳过；宁可漏报不误报 |
 | **来源链接 Windows 点不开** | 卡片「来源」发的是规范 `file:///D:/…`，但 IDE hover 的 `sourceLink` 把 `URL.pathname` 当路径——盘符 URL 的 pathname 按规范必带前导 `/`，实际打开 `/D:/…`（IDE 自家 agents `fileHref` 有剥斜杠一行、`IpcPath` 契约入参是 `C:/a/b`）。**插件端无绕行**（`sourceLink` 两个分支都产不出合法盘符路径）；已提 [l0ng-ai/openidea#9952](https://github.com/l0ng-ai/openidea/pull/9952)，IDE 合并更新后生效。macOS/Linux 与跳转定义（走 Location）不受影响 |
 | **重新扫描报 `index: expected value at line 8 column 1`** | 与代理无关：`plugins\state.json` 的 `market_url` 被填成 GitHub 发布**页**（`releases/tag/…`）而非索引 JSON，GitHub HTML 前 7 行空白、第 8 行才是 `<!DOCTYPE html>`，serde_json 恰在 8:1 报 expected value。对策：`market_url` 置 `null` 回退官方索引，或填 `…/releases/latest/download/plugins-index.json` 这类**索引资产**地址（自建市场须发布 `plugins-index.json` 资产，发布页不行）。注意：IDE 仅在设置变更时写 state.json，运行中改文件需重启才生效；重启前勿动插件开关/主题，否则旧值写回 |
+| **兜底策略必须按引用形态分权** | 「唯一短名」这类宽松兜底只属于**非限定**引用；显式限定（名字含 `\`）与已 `use` 导入的名字必须精确命中 FQN，否则 `@\Vendor\Route` 会被定义/导入快修改写到同短名无关类（0.5.15 审核 P2：丢命名空间 + 把未解析引用伪装成已解析——0.5.13 的 `find()` 也有此病，方案 B 放宽到普通类后被打出）。同族：兜底目标若旧实现有**范围限制**（旧索引只收注解类），放宽范围=引入新误报面，放开前先问「旧范围保护了什么」 |
 | **文档缓存按 (path, 字节数) 键** | 同长度改写（如 `namespace App;`→花括号形态去尾填充）命中陈旧扫描，`use` 插到错误锚点、`php -l` 拒收——审核 P2（0.5.6）。对策：缓存键必须含**文档版本 + 文本指纹**（`app.rs::text_fingerprint`），文本一变必失效；回归测试要**同长度双版本**走 provider 全链并套回编辑断言结果文本（变异验证：退回旧键两条测试即红） |
 
 ## 7. 测试与验证约定

@@ -11,20 +11,21 @@ use crate::support::text::{byte_range, touches};
 
 impl ChinesePhpDocument {
     /// 注解类定义位置：项目符号索引按需解析，PSR-4 / vendor 布局兜底。
-    pub(crate) fn annotation_class_location(&self, doc_path: &str, fqn: &str) -> Option<Location> {
+    /// `short_fallback`：非限定引用才允许唯一短名兜底（见 `app::short_fallback_allowed`）。
+    pub(crate) fn annotation_class_location(&self, doc_path: &str, fqn: &str, short_fallback: bool) -> Option<Location> {
         let short = php_scan::short_name(fqn);
-        if let Some(info) = self.class_info_cached(doc_path, short, Some(fqn)) {
+        if let Some(info) = self.class_info_cached(doc_path, short, Some(fqn), short_fallback) {
             return Some(Location { path: info.path.clone(), range: info.range });
         }
-        let (path, text) = self.read_class_file(doc_path, fqn)?;
+        let (path, text) = self.read_class_file(doc_path, fqn, short_fallback)?;
         let at = php_scan::class_at(&text, short)?;
         Some(Location { path, range: byte_range(&text, at, at + short.len()) })
     }
 
     /// 读出类所在文件：符号索引命中路径优先，PSR-4 / vendor 布局兜底。
-    pub(crate) fn read_class_file(&self, doc_path: &str, fqn: &str) -> Option<(String, String)> {
+    pub(crate) fn read_class_file(&self, doc_path: &str, fqn: &str, short_fallback: bool) -> Option<(String, String)> {
         let project = host::project_of(doc_path)?;
-        if let Some(info) = self.class_info_cached(doc_path, php_scan::short_name(fqn), Some(fqn))
+        if let Some(info) = self.class_info_cached(doc_path, php_scan::short_name(fqn), Some(fqn), short_fallback)
             && let Ok(text) = project.read_file(&info.path) {
                 return Some((info.path.clone(), text));
             }
@@ -72,21 +73,22 @@ impl ChinesePhpDocument {
             }
             if let Some(class_name) = target_class {
                 let fqn = php_scan::resolve(&class_name, file)?;
+                let fallback = crate::app::short_fallback_allowed(&class_name, file);
                 if let Some(name) = method.as_deref()
-                    && let Some(loc) = self.method_location(&doc.path, &fqn, name) {
+                    && let Some(loc) = self.method_location(&doc.path, &fqn, name, fallback) {
                         return Some(loc);
                     }
-                return self.annotation_class_location(&doc.path, &fqn);
+                return self.annotation_class_location(&doc.path, &fqn, fallback);
             }
             return self.method_in_document(doc, file, method.as_deref()?);
         }
         if let Some(head) = value.strip_suffix("::class") {
             let fqn = php_scan::resolve(head.trim(), file)?;
-            return self.annotation_class_location(&doc.path, &fqn);
+            return self.annotation_class_location(&doc.path, &fqn, crate::app::short_fallback_allowed(head.trim(), file));
         }
         if value.contains('\\') {
             let fqn = php_scan::resolve(value, file)?;
-            if let Some(loc) = self.annotation_class_location(&doc.path, &fqn) {
+            if let Some(loc) = self.annotation_class_location(&doc.path, &fqn, crate::app::short_fallback_allowed(value, file)) {
                 return Some(loc);
             }
         }
@@ -95,7 +97,7 @@ impl ChinesePhpDocument {
             return Some(loc);
         }
         let fqn = php_scan::resolve(&name, file)?;
-        self.annotation_class_location(&doc.path, &fqn)
+        self.annotation_class_location(&doc.path, &fqn, crate::app::short_fallback_allowed(&name, file))
     }
 
     /// 当前文件里的方法定义；找不到再试父类。复用已扫描结果。
@@ -105,12 +107,12 @@ impl ChinesePhpDocument {
         }
         let parent = file.extends.as_deref()?;
         let fqn = php_scan::resolve(parent, file)?;
-        self.method_location(&doc.path, &fqn, name)
+        self.method_location(&doc.path, &fqn, name, crate::app::short_fallback_allowed(parent, file))
     }
 
     /// 指定类里的方法定义。
-    pub(crate) fn method_location(&self, doc_path: &str, fqn: &str, name: &str) -> Option<Location> {
-        let (path, text) = self.read_class_file(doc_path, fqn)?;
+    pub(crate) fn method_location(&self, doc_path: &str, fqn: &str, name: &str, short_fallback: bool) -> Option<Location> {
+        let (path, text) = self.read_class_file(doc_path, fqn, short_fallback)?;
         let at = php_scan::function_at(&text, name)?;
         Some(Location { path, range: byte_range(&text, at, at + name.len()) })
     }
@@ -149,8 +151,9 @@ impl ChinesePhpDocument {
         for tag in php_scan::all_doc_tags(file, &doc.text) {
             let short = php_scan::short_name(tag.name.trim_start_matches('\\')).to_string();
             if !php_scan::name_matches(&short, &tag.name, typed, file) { continue; }
+            let fallback = crate::app::short_fallback_allowed(&tag.name, file);
             if let Some(fqn) = php_scan::resolve(&tag.name, file)
-                && let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn))
+                && let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn), fallback)
                     && info.is_annotation {
                         by_fqn.insert(info.fqn.to_ascii_lowercase(), info);
                     }
@@ -297,7 +300,8 @@ impl Providers for ChinesePhpDocument {
             };
         }
         let Some(fqn) = php_scan::resolve(&annotation_tag.name, &file) else { return Vec::new() };
-        match self.annotation_class_location(&doc.path, &fqn) {
+        let fallback = crate::app::short_fallback_allowed(&annotation_tag.name, &file);
+        match self.annotation_class_location(&doc.path, &fqn, fallback) {
             Some(location) => vec![location],
             None => Vec::new(),
         }
@@ -314,7 +318,8 @@ impl Providers for ChinesePhpDocument {
             }
             let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
             let short = php_scan::short_name(&fqn).to_string();
-            let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn)) else { continue };
+            let fallback = crate::app::short_fallback_allowed(&tag.name, &file);
+            let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn), fallback) else { continue };
             if fqn.eq_ignore_ascii_case(&info.fqn) {
                 continue;
             }
@@ -357,12 +362,13 @@ impl DiagnosticsProvider for ChinesePhpDocument {
             }
             let Some(fqn) = php_scan::resolve(&tag.name, &file) else { continue };
             let short = php_scan::short_name(&fqn).to_string();
-            if let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn)) {
+            let fallback = crate::app::short_fallback_allowed(&tag.name, &file);
+            if let Some(info) = self.class_info_cached(&doc.path, &short, Some(&fqn), fallback) {
                 doc_uses_annotations |= info.is_annotation;
                 continue;
             }
             let resolved = self
-                .read_class_file(&doc.path, &fqn)
+                .read_class_file(&doc.path, &fqn, fallback)
                 .is_some_and(|(_path, text)| php_scan::class_at(&text, &short).is_some());
             if resolved {
                 continue;
@@ -768,7 +774,7 @@ mod tests {
         ]);
         let mut app = ChinesePhpDocument::default();
         // 先解析 Router → 进「见过的注解」，排序应加成
-        assert!(app.class_info_cached("/project/use.php", "Router", Some("Router")).is_some());
+        assert!(app.class_info_cached("/project/use.php", "Router", Some("Router"), true).is_some());
         let text = "<?php\n/** @Ro */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         let items = app.completion(&doc, openidea_plugin::Position::new(1, 7), None);
@@ -876,6 +882,104 @@ mod tests {
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
         assert_eq!(actions.len(), 1, "重复符号条目不得吃掉导入快修：{actions:?}");
+    }
+
+    /// 种一个**普通类**（非注解类）。
+    fn seed_plain_class(mock: &openidea_plugin::mock::MockHost, rel_path: &str, fqn: &str) {
+        let short = php_scan::short_name(fqn);
+        let ns = fqn.rsplit_once('\\').map(|(ns, _)| ns.to_string());
+        let header = match &ns {
+            Some(ns) => format!("<?php\nnamespace {ns};\n"),
+            None => "<?php\n".to_string(),
+        };
+        mock.add_file(rel_path, &format!("{header}class {short} {{}}\n"));
+        mock.set_symbols(
+            "/project",
+            vec![openidea_plugin::SymbolInfo {
+                name: short.into(),
+                kind: "class".into(),
+                container: None,
+                location: Location {
+                    path: format!("/project/{rel_path}"),
+                    range: openidea_plugin::Range::new(
+                        openidea_plugin::Position::new(if ns.is_some() { 2 } else { 1 }, 0),
+                        openidea_plugin::Position::new(if ns.is_some() { 2 } else { 1 }, short.len() as u32),
+                    ),
+                },
+            }],
+        );
+    }
+
+    #[test]
+    fn explicit_qualified_ref_never_falls_back_to_unrelated_class() {
+        // 审核 P2 复现：`@\Vendor\Route`（显式限定）不得落到无关的 Local\Route——
+        // 定义不开错类，导入快修不得把限定名改写成 @Route（丢命名空间 + 伪装已解析）。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_plain_class(&mock, "src/Local/Route.php", "Local\\Route");
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** @\\Vendor\\Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let hits = app.definition(&doc, openidea_plugin::Position::new(1, 6));
+        assert!(hits.is_empty(), "显式限定引用不得落到无关类：{hits:?}");
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert!(actions.is_empty(), "显式限定且未解析的引用不得给导入快修：{actions:?}");
+    }
+
+    #[test]
+    fn imported_but_missing_ref_never_retargets() {
+        // 已通过 use 导入的引用必须精确命中：`use Vendor\Missing\Thing` 不得改指 Other\Thing。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Thing.php", "Other\\Thing")]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\nuse Vendor\\Missing\\Thing;\n/** @Thing */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let hits = app.definition(&doc, openidea_plugin::Position::new(2, 5));
+        assert!(hits.is_empty(), "已导入引用不得改指同短名的无关类：{hits:?}");
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert!(actions.is_empty(), "已导入引用不得被改写到无关类：{actions:?}");
+    }
+
+    #[test]
+    fn explicit_qualified_ref_resolves_exact_fqn() {
+        // 显式限定 + 精确命中仍然跳转/不弹快修（名字已经写对）。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Route.php", "Vendor\\Pkg\\Route")]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** @\\Vendor\\Pkg\\Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let hits = app.definition(&doc, openidea_plugin::Position::new(1, 6));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "/project/src/Route.php", "{hits:?}");
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert!(actions.is_empty(), "已精确命中的引用不需要导入快修：{actions:?}");
+    }
+
+    #[test]
+    fn explicit_qualified_ref_unresolved_warns_when_project_uses_annotations() {
+        // 未解析的显式引用不得「被当成已解析」：注解项目里要报 unknown-annotation。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/MyAnnotation.php", "Vendor\\Pkg\\MyAnnotation")]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** @\\Vendor\\Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let diags = app.diagnostics(&doc);
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(diags.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("Vendor\\Route"), "{messages:?}");
+    }
+
+    #[test]
+    fn unqualified_ref_short_fallback_only_to_annotation_classes() {
+        // 唯一短名兜底只指向注解类（旧索引范围）：普通类 Local\Route 不得被当成注解导入。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_plain_class(&mock, "src/Local/Route.php", "Local\\Route");
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let hits = app.definition(&doc, openidea_plugin::Position::new(2, 5));
+        assert!(hits.is_empty(), "普通类不是注解类，非限定引用不得兜底到它：{hits:?}");
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert!(actions.is_empty(), "不得给普通类生成 Import annotation 快修：{actions:?}");
     }
 
     /// 项目符号 fixture：`@deprecated` 的 legacySend、`#[\Deprecated]` 的 oldSend、

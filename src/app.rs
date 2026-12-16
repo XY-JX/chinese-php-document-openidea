@@ -99,6 +99,17 @@ pub struct ClassInfo {
     pub is_annotation: bool,
 }
 
+/// 这个引用是否允许唯一短名兜底：**只有非限定且未导入**的名字可以。
+/// 显式限定（名字含 `\`，含前导 `\`）或已通过 `use` 导入的引用必须精确
+/// 命中 FQN——绝不把 `@\Vendor\Route` 改写/跳转到无关的 `Local\Route`。
+pub(crate) fn short_fallback_allowed(raw: &str, file: &crate::parse::php_scan::PhpScan) -> bool {
+    let trimmed = raw.trim_start_matches('\\');
+    if trimmed.contains('\\') {
+        return false;
+    }
+    !file.imports.iter().any(|im| im.alias.eq_ignore_ascii_case(trimmed))
+}
+
 /// 文本指纹（FNV-1a 64）：文档缓存键的一部分，文本一变（哪怕同字节数）必变。
 fn text_fingerprint(text: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -250,14 +261,27 @@ impl ChinesePhpDocument {
     }
 
     /// 项目里的类/注解类解析（带 TTL 缓存）：项目符号索引定位 + 单文件扫描。
-    /// `expected_fqn` 给定时先按全限定名精确匹配；否则只在唯一候选时返回——
-    /// 同名歧义宁缺勿错，避免把导入快修写到错误的类上（旧索引「唯一短名」语义）。
-    pub(crate) fn class_info_cached(&self, doc_path: &str, name: &str, expected_fqn: Option<&str>) -> Option<ClassInfo> {
+    /// `expected_fqn` 给定时先按全限定名精确匹配。唯一短名兜底**只**在
+    /// `short_fallback`（非限定且未导入的引用）时启用，且只指向注解类
+    /// （`@Annotation`/`#[Attribute]`，旧索引 `find()` 的真实范围）——
+    /// 显式限定引用绝不改写/跳转到无关类（0.5.15 审核 P2：
+    /// `@\Vendor\Route` 不得落到 `Local\Route`）。
+    pub(crate) fn class_info_cached(
+        &self,
+        doc_path: &str,
+        name: &str,
+        expected_fqn: Option<&str>,
+        short_fallback: bool,
+    ) -> Option<ClassInfo> {
         let list = self.class_infos_cached(doc_path, name);
         let want = expected_fqn.map(|fqn| fqn.trim_start_matches('\\'));
+        let sole_annotation = match list.as_slice() {
+            [only] if short_fallback && only.is_annotation => Some(only),
+            _ => None,
+        };
         let chosen = want
             .and_then(|want| list.iter().find(|c| c.fqn.trim_start_matches('\\').eq_ignore_ascii_case(want)))
-            .or_else(|| if list.len() == 1 { list.first() } else { None })
+            .or(sole_annotation)
             .cloned();
         if let Some(info) = &chosen
             && info.is_annotation {
