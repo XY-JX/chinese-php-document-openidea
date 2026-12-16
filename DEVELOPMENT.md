@@ -128,7 +128,7 @@ function name(params): Type {}
 - **扫描器** `parse/php_scan.rs`：单遍词法状态机，跳过字符串/heredoc/注释，抓命名空间、`use`（含分组/别名）、类声明、docblock 里的 `@Name` 引用。非完整 PHP 解析器，只覆盖插件所需最小面。
 - **类解析**（0.5.14 起，`app.rs::class_info_cached`）：**废除全量注解索引**，按需走项目符号索引（`project.symbols`，nucleo 模糊、内存索引、覆盖 vendor）挑同名类声明 → 读该文件扫 FQN/`is_annotation`/docblock 摘要。TTL 缓存 60s（`ClassCache`，键=路径\0小写短名）。
   挑选规则（0.5.16 审核 P2 后收紧）：`expected_fqn` **精确命中**始终可用（显式限定引用的唯一出路）；**唯一短名兜底**只在 `short_fallback`（原名非限定且未 `use` 导入，`app::short_fallback_allowed`）时启用，且只指向注解类（`@Annotation`/`#[Attribute]`，旧索引 `find()` 的真实范围）——
-  `@\Vendor\Route` **绝不**改写/跳转到同短名的 `Local\Route`（曾同时毁掉定义与导入快修：丢命名空间 + 伪装已解析）。补全要全部候选（`class_infos_cached`）。
+  `@\Vendor\Route` / `@\Route`（前导 `\` = 全局限定名）**绝不**改写/跳转到同短名的无关类（曾同时毁掉定义与导入快修：丢命名空间 + 伪装已解析）。PSR-4/vendor **路径兜底**命中后同样校验文件声明的 FQN（`declared_fqn_matches`，同路径不同命名空间不算命中）。补全要全部候选（`class_infos_cached`）。
 - **能力**：
   | provider | 行为 |
   |---|---|

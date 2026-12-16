@@ -23,6 +23,8 @@ impl ChinesePhpDocument {
     }
 
     /// 读出类所在文件：符号索引命中路径优先，PSR-4 / vendor 布局兜底。
+    /// 路径兜底命中后必须校验文件声明的 FQN 与请求一致——同路径不同命名
+    /// 空间的类不算命中（显式引用要求精确 FQN）。
     pub(crate) fn read_class_file(&self, doc_path: &str, fqn: &str, short_fallback: bool) -> Option<(String, String)> {
         let project = host::project_of(doc_path)?;
         if let Some(info) = self.class_info_cached(doc_path, php_scan::short_name(fqn), Some(fqn), short_fallback)
@@ -33,9 +35,10 @@ impl ChinesePhpDocument {
         let rel = fqn.trim_start_matches('\\').replace('\\', "/");
         for prefix in ["app/", "src/", ""] {
             let path = format!("{root}/{prefix}{rel}.php");
-            if let Ok(text) = project.read_file(&path) {
-                return Some((path, text));
-            }
+            if let Ok(text) = project.read_file(&path)
+                && declared_fqn_matches(&text, fqn) {
+                    return Some((path, text));
+                }
         }
         let mut segs = rel.split('/');
         if let (Some(vendor), Some(pkg)) = (segs.next(), segs.next()) {
@@ -43,9 +46,10 @@ impl ChinesePhpDocument {
             if !rest.is_empty() {
                 let base = format!("{root}/vendor/{}/{}", vendor.to_ascii_lowercase(), pkg.to_ascii_lowercase());
                 for path in [format!("{base}/src/{rest}.php"), format!("{base}/{rest}.php")] {
-                    if let Ok(text) = project.read_file(&path) {
-                        return Some((path, text));
-                    }
+                    if let Ok(text) = project.read_file(&path)
+                        && declared_fqn_matches(&text, fqn) {
+                            return Some((path, text));
+                        }
                 }
             }
         }
@@ -398,6 +402,20 @@ fn tag_looks_like_class_ref(name: &str) -> bool {
         .chars()
         .next()
         .is_some_and(|c| c.is_uppercase())
+}
+
+/// 文件里声明的类 FQN 是否与请求一致（路径兜底命中后的精确校验）。
+fn declared_fqn_matches(text: &str, fqn: &str) -> bool {
+    let short = php_scan::short_name(fqn);
+    let scan = php_scan::scan(text);
+    let Some(class) = scan.classes.iter().find(|c| c.name.eq_ignore_ascii_case(short)) else {
+        return false;
+    };
+    let declared = match scan.namespace.as_deref().filter(|ns| !ns.is_empty()) {
+        Some(ns) => format!("{ns}\\{}", class.name),
+        None => class.name.clone(),
+    };
+    declared.trim_start_matches('\\').eq_ignore_ascii_case(fqn.trim_start_matches('\\'))
 }
 
 /// PHP 内置函数补全：按已输入前缀匹配内置名，给出中文一句话说明。
@@ -923,6 +941,54 @@ mod tests {
         assert!(hits.is_empty(), "显式限定引用不得落到无关类：{hits:?}");
         let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
         assert!(actions.is_empty(), "显式限定且未解析的引用不得给导入快修：{actions:?}");
+    }
+
+    #[test]
+    fn path_fallback_requires_declared_fqn_to_match() {
+        // 路径兜底命中后要校验声明的 FQN：同路径不同命名空间的类不算命中。
+        let mock = openidea_plugin::mock::MockHost::install();
+        // 有意不进符号索引——只靠 PSR-4 路径兜底
+        mock.add_file("src/Vendor/Route.php", "<?php\nnamespace Vendor;\nclass Route {}\n");
+        mock.add_file("src/Vendor/Wrong.php", "<?php\nnamespace Other;\nclass Wrong {}\n");
+        let mut app = ChinesePhpDocument::default();
+        let text1 = "<?php\n/** @\\Vendor\\Route */\nclass Demo {}\n";
+        let doc1 = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text1.into() };
+        let hits = app.definition(&doc1, openidea_plugin::Position::new(1, 6));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "/project/src/Vendor/Route.php", "{hits:?}");
+        let text2 = "<?php\n/** @\\Vendor\\Wrong */\nclass Demo {}\n";
+        let doc2 = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text2.into() };
+        let hits2 = app.definition(&doc2, openidea_plugin::Position::new(1, 6));
+        assert!(hits2.is_empty(), "声明 FQN 不符的路径兜底不得命中：{hits2:?}");
+    }
+
+    #[test]
+    fn global_short_ref_never_falls_back_to_unrelated_class() {
+        // 前导 `\` 的短名（`@\Route` = 全局 Route）同样是显式限定，不得落到 Local\Route。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_annotation_classes(&mock, &[("src/Local/Route.php", "Local\\Route")]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** @\\Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let hits = app.definition(&doc, openidea_plugin::Position::new(1, 6));
+        assert!(hits.is_empty(), "全局限定引用不得落到无关类：{hits:?}");
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert!(actions.is_empty(), "全局限定引用不得被改写成 @Route：{actions:?}");
+    }
+
+    #[test]
+    fn global_short_ref_resolves_global_class() {
+        // 前导 `\` 解析为全局名：`@\Route` 精确命中全局类 Route。
+        let mock = openidea_plugin::mock::MockHost::install();
+        seed_plain_class(&mock, "src/Route.php", "Route");
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\nnamespace App;\n/** @\\Route */\nclass Demo {}\n";
+        let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
+        let hits = app.definition(&doc, openidea_plugin::Position::new(2, 6));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "/project/src/Route.php", "{hits:?}");
+        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        assert!(actions.is_empty(), "已精确命中的全局引用不需要导入快修：{actions:?}");
     }
 
     #[test]

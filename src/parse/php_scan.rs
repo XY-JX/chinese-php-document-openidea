@@ -701,17 +701,14 @@ pub fn tag_prefix(scanned: &PhpScan, text: &str, cursor: usize) -> Option<(usize
 }
 
 /// 注解名字符串的解析：短名 + 导入表 → 全限定名。
+/// 前导 `\` 是全局限定名（不查导入、不按命名空间补全）；
+/// 含 `\` 的限定名按原样返回；短名查导入表，再按命名空间补全。
 pub fn resolve(name: &str, scan: &PhpScan) -> Option<String> {
-    let name = name.trim_start_matches('\\');
+    if let Some(global) = name.strip_prefix('\\') {
+        return Some(global.to_string());
+    }
     if name.contains('\\') {
-        // 已是限定名；无前导 `\` 时按命名空间补全
-        if scan.imports.iter().any(|im| im.fqn.eq_ignore_ascii_case(name)) {
-            return Some(name.to_string());
-        }
-        return match scan.namespace.as_deref() {
-            Some(ns) if !ns.is_empty() && !name.contains('\\') => Some(format!("{ns}\\{name}")),
-            _ => Some(name.to_string()),
-        };
+        return Some(name.to_string());
     }
     // 短名：先查导入表
     for im in &scan.imports {
@@ -920,6 +917,9 @@ mod tests {
         assert_eq!(resolve("Route", &s).as_deref(), Some("Vendor\\Pkg\\Route"));
         assert_eq!(resolve("Other", &s).as_deref(), Some("App\\Other"));
         assert_eq!(resolve("\\Vendor\\Pkg\\Route", &s).as_deref(), Some("Vendor\\Pkg\\Route"));
+        // 前导 `\` 是全局限定名：不按命名空间补全、不查导入别名
+        assert_eq!(resolve("\\Route", &s).as_deref(), Some("Route"));
+        assert_eq!(resolve("\\Other", &s).as_deref(), Some("Other"));
     }
 
     #[test]

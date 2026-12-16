@@ -35,7 +35,7 @@ pub const SUPPORTED_LANGUAGES: &[&str] = &[
     "go", "rust", "java", "kotlin", "csharp", "cpp", "c", "ruby", "swift",
 ];
 
-/// 插件核心状态：开关缓存、源码悬浮缓存、注解索引。
+/// 插件核心状态：开关缓存、源码悬浮缓存、类解析缓存。
 #[derive(Default)]
 pub struct ChinesePhpDocument {
     /// 开关值缓存：None 表示未读取，settings-changed 时失效。
@@ -100,14 +100,14 @@ pub struct ClassInfo {
 }
 
 /// 这个引用是否允许唯一短名兜底：**只有非限定且未导入**的名字可以。
-/// 显式限定（名字含 `\`，含前导 `\`）或已通过 `use` 导入的引用必须精确
-/// 命中 FQN——绝不把 `@\Vendor\Route` 改写/跳转到无关的 `Local\Route`。
+/// 任何 `\`（含前导 `\` 的全局限定名）或已 `use` 导入的别名都算显式引用，
+/// 必须精确命中 FQN——绝不把 `@\Vendor\Route` / `@\Route` 改写/跳转到
+/// 同短名的无关类。
 pub(crate) fn short_fallback_allowed(raw: &str, file: &crate::parse::php_scan::PhpScan) -> bool {
-    let trimmed = raw.trim_start_matches('\\');
-    if trimmed.contains('\\') {
+    if raw.contains('\\') {
         return false;
     }
-    !file.imports.iter().any(|im| im.alias.eq_ignore_ascii_case(trimmed))
+    !file.imports.iter().any(|im| im.alias.eq_ignore_ascii_case(raw.trim()))
 }
 
 /// 文本指纹（FNV-1a 64）：文档缓存键的一部分，文本一变（哪怕同字节数）必变。
