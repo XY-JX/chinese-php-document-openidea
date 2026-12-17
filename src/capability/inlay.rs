@@ -13,6 +13,7 @@ use crate::content::signature;
 
 impl InlayHints for crate::app::ChinesePhpDocument {
     fn inlay_hints(&mut self, doc: &Document, range: Range) -> Vec<InlayHint> {
+        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         if doc.text.len() > crate::app::MAX_DOCUMENT { return Vec::new(); }
         // 「显示行内参数名提示」关闭时不渲染

@@ -182,9 +182,40 @@ pub fn builtin_signature_help(
 
 impl LanguageFeatures for crate::app::ChinesePhpDocument {
     fn signature_help(&mut self, doc: &Document, at: Position) -> Option<SignatureHelp> {
+        self.begin_edit_budget();
         if doc.language != "php" { return None; }
         if doc.text.len() > crate::app::MAX_DOCUMENT { return None; }
         builtin_signature_help(self, doc, at)
+    }
+
+    /// 「N 处用法」镜片：落在本文件定义行上，点击开用法内容页（图索引计数，零远程）。
+    fn code_lenses(&mut self, doc: &Document) -> Vec<openidea_plugin::language_features::CodeLens> {
+        if doc.language != "php" {
+            return Vec::new();
+        }
+        let defs = self.nav.borrow().defs_for_path(&doc.path);
+        let mut out = Vec::new();
+        for (key, sample) in defs {
+            let name = match key.rsplit_once('#') {
+                Some((_, name)) => name.to_string(),
+                None => key.rsplit('\\').next().unwrap_or(&key).to_string(),
+            };
+            let count = self.nav.borrow().count_for_name(&name);
+            if count == 0 {
+                continue;
+            }
+            let line = sample.line_no.saturating_sub(1);
+            out.push(openidea_plugin::language_features::CodeLens {
+                range: openidea_plugin::Range {
+                    start: Position { line, character: 0 },
+                    end: Position { line, character: 0 },
+                },
+                title: format!("{count} 处用法"),
+                command: "show-usages".into(),
+                argument: Some(name),
+            });
+        }
+        out
     }
 }
 

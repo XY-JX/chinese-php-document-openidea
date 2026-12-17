@@ -19,7 +19,10 @@ mod parse;
 mod support;
 
 use openidea_plugin::register_plugin;
+// hover_actions 的导出宏在本 crate 侧直接调方法，需 trait 在场（仅 wasm 展开用到）。
+#[cfg(target_arch = "wasm32")]
+use openidea_plugin::language_features::HoverActions;
 
 use crate::app::ChinesePhpDocument;
 
-register_plugin!(ChinesePhpDocument, providers, hover, diagnostics, language_features, inlay_hints);
+register_plugin!(ChinesePhpDocument, providers, hover, diagnostics, language_features, inlay_hints, indexing, search, hover_actions);

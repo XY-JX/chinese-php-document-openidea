@@ -82,6 +82,7 @@ impl ChinesePhpDocument {
 
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        self.begin_edit_budget();
         if doc.language != "php" && !SUPPORTED_LANGUAGES.contains(&doc.language.as_str()) { return None; }
         if doc.text.len() > MAX_DOCUMENT { return None; }
         // 光标落在注解上时优先给注解卡片（比函数/符号卡片更具体）。

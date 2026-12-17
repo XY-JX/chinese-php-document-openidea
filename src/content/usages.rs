@@ -72,6 +72,11 @@ pub fn find_usages(doc_path: &str, name: &str) -> Vec<Usage> {
 /// 卡片「项目内用法」段：`name` 在项目中的调用行（无样例时 `None`）。
 pub fn usages_block(doc_path: &str, name: &str) -> Option<String> {
     let usages = find_usages(doc_path, name);
+    format_usages_block(&usages)
+}
+
+/// 把用法样例行拼成卡片段（图优先路径与全文搜索路径共用同一格式）。
+pub fn format_usages_block(usages: &[Usage]) -> Option<String> {
     if usages.is_empty() {
         return None;
     }

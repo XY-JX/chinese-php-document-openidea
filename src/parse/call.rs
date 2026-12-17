@@ -1,6 +1,56 @@
 #![allow(clippy::indexing_slicing)] // 手写字节游标/行索引：越界由扫描器与有界循环排除（豁免政策见 lib.rs）
 //! 仅做保守的调用位置识别，不替代 PHP 语言服务的符号解析。
 
+/// 调用括号前的被调名（先跳过括号前空白，再取连续标识符字符，含 `\` 与多字节）：
+/// (名字起始偏移, 名字)。前导 `\` 不计入偏移与名字（`\strlen(` 与 `strlen(` 同名同位），
+/// 限定段 `Foo\bar` 保留。名字区间是 `name_start..name_start + name.len()`。
+/// 导航边提取与弃用诊断共用（两处都按调用形态判定）。
+pub(crate) fn callee_name(text: &str, paren: usize) -> Option<(usize, &str)> {
+    let b = text.as_bytes();
+    let mut end = paren;
+    while end > 0 && (b[end - 1] as char).is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut name_start = end;
+    while name_start > 0 {
+        match b[name_start - 1] {
+            c if c.is_ascii_alphanumeric() || c == b'_' || c == b'\\' || c >= 128 => name_start -= 1,
+            _ => break,
+        }
+    }
+    while name_start < end && b[name_start] == b'\\' {
+        name_start += 1;
+    }
+    if name_start >= end {
+        return None;
+    }
+    Some((name_start, text.get(name_start..end)?))
+}
+
+/// 这个名字位置是「全局函数调用」形态：而非声明、成员/静态/构造/变量可调用。
+/// 按语法形态判定、不靠接收者解析（审核 P2×3）：`parent::mbereg(` 的接收者解析
+/// 返回 None 曾被误判为裸全局调用，`function mbereg(` 是声明，`$mbereg(` 是
+/// 变量可调用——三者都不能当全局内置函数改名或报警。
+/// `Foo\name(` / `\name(` 都算——名字带限定段时查表自然落空，不误伤。
+pub(crate) fn is_global_call(text: &str, name_start: usize) -> bool {
+    let head = text[..name_start].trim_end();
+    // 成员/静态调用：`->name` / `?->name` / `::name`（含 parent::、self::、static::）。
+    if head.ends_with("->") || head.ends_with("?->") || head.ends_with("::") {
+        return false;
+    }
+    // 变量可调用：`$name(` / `$$name(`——名字是变量，不是全局函数（审核 P2）。
+    if head.ends_with('$') {
+        return false;
+    }
+    // 名字前的最后一个词：`function name(` 是声明、`new name(` 是类名。
+    let word_head = head.trim_end_matches('&').trim_end();
+    let last = word_head
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()))
+        .next()
+        .unwrap_or("");
+    !last.eq_ignore_ascii_case("function") && !last.eq_ignore_ascii_case("new")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     pub name: String,

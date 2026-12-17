@@ -29,6 +29,7 @@ impl ChinesePhpDocument {
         let project = host::project_of(doc_path)?;
         if let Some(info) = self.class_info_cached(doc_path, php_scan::short_name(fqn), Some(fqn), short_fallback)
             && let Ok(text) = project.read_file(&info.path) {
+                let _ = host::watch_paths(&[&info.path]);
                 return Some((info.path.clone(), text));
             }
         let root = project.root().unwrap_or_default();
@@ -37,6 +38,7 @@ impl ChinesePhpDocument {
             let path = format!("{root}/{prefix}{rel}.php");
             if let Ok(text) = project.read_file(&path)
                 && declared_fqn_matches(&text, fqn) {
+                    let _ = host::watch_paths(&[&path]);
                     return Some((path, text));
                 }
         }
@@ -48,6 +50,7 @@ impl ChinesePhpDocument {
                 for path in [format!("{base}/src/{rest}.php"), format!("{base}/{rest}.php")] {
                     if let Ok(text) = project.read_file(&path)
                         && declared_fqn_matches(&text, fqn) {
+                            let _ = host::watch_paths(&[&path]);
                             return Some((path, text));
                         }
                 }
@@ -232,7 +235,7 @@ impl ChinesePhpDocument {
                     format!("已弃用 \u{60}{label}\u{60}：{message}")
                 };
                 out.push(
-                    Diagnostic::new(byte_range(&doc.text, name_end, paren), Severity::Warning, text)
+                    Diagnostic::new(byte_range(&doc.text, name_end, name_end + name.len()), Severity::Warning, text)
                         .code("deprecated-function"),
                 );
             }
@@ -261,7 +264,7 @@ impl ChinesePhpDocument {
                 && !file.fn_imports.iter().any(|im| im.alias.eq_ignore_ascii_case(name))
                 && self.definition_cached(&doc.path, name, None).is_none()
             {
-                let inner = byte_range(&doc.text, name_end, paren);
+                let inner = byte_range(&doc.text, name_end, name_end + name.len());
                 if touches(selection, inner) {
                     out.push(CodeAction {
                         title: format!("改用 \u{60}{replacement}()\u{60}"),
@@ -280,6 +283,7 @@ impl ChinesePhpDocument {
 
 impl Providers for ChinesePhpDocument {
     fn completion(&mut self, doc: &Document, at: openidea_plugin::Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = self.cached_scan(doc);
@@ -293,6 +297,7 @@ impl Providers for ChinesePhpDocument {
     }
 
     fn definition(&mut self, doc: &Document, at: openidea_plugin::Position) -> Vec<Location> {
+        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = self.cached_scan(doc);
@@ -312,6 +317,7 @@ impl Providers for ChinesePhpDocument {
     }
 
     fn code_actions(&mut self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
+        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let file = self.cached_scan(doc);
         let mut actions = self.deprecated_rename_actions(doc, &file, selection);
@@ -346,6 +352,7 @@ impl Providers for ChinesePhpDocument {
 
 impl DiagnosticsProvider for ChinesePhpDocument {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let file = self.cached_scan(doc);
         let mut out = Vec::new();
@@ -460,52 +467,8 @@ fn first_line_summary(markdown: &str) -> Option<String> {
 }
 
 /// 扫描调用点，对弃用/移除的 PHP 内置函数给出中文警告。
-/// 调用括号前的被调名（`(` 前连续标识符字符）：(名字起始偏移, 名字)。
-fn callee_name(text: &str, paren: usize) -> Option<(usize, &str)> {
-    let b = text.as_bytes();
-    let name_end = crate::support::text::word_start_before(b, paren);
-    if name_end < paren {
-        Some((name_end, text.get(name_end..paren)?))
-    } else {
-        None
-    }
-}
-
-/// 该名字是否是**全局函数调用**（而非声明、成员/静态/构造/变量可调用、限定名调用）。
-///
-/// 按语法形态判定、不靠接收者解析（审核 P2×3）：`parent::mbereg(` 的接收者解析
-/// 返回 None 曾被误判为裸全局调用，`function mbereg(` 是声明，`$mbereg(` 是
-/// 变量可调用——三者都不能当全局内置函数改名或报警。
-fn is_global_call(text: &str, name_start: usize) -> bool {
-    let head = text[..name_start].trim_end();
-    // 成员/静态调用：`->name` / `?->name` / `::name`（含 parent::、self::、static::）。
-    if head.ends_with("->") || head.ends_with("?->") || head.ends_with("::") {
-        return false;
-    }
-    // 变量可调用：`$name(` / `$$name(`——名字是变量，不是全局函数（审核 P2）。
-    if head.ends_with('$') {
-        return false;
-    }
-    // 限定名调用 `Foo\name(` / `Foo\Bar\name(`：不是全局内置；只有前导 `\name(`
-    // （全限定全局，紧邻的前一字符非标识符）放行。
-    if let Some(before) = head.strip_suffix('\\') {
-        let c = before.as_bytes().last().copied();
-        if c.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 128 || b == b'\\') {
-            return false;
-        }
-    }
-    let word_head = head.trim_end_matches('&').trim_end();
-    // 声明：`function name(` / `function &name(`（修饰符在更前面，不影响后缀判定）。
-    if word_head.ends_with("function") {
-        return false;
-    }
-    // 构造调用 `new name(`：名字是类名，不是全局函数。
-    let before = word_head
-        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()))
-        .next()
-        .unwrap_or("");
-    !before.eq_ignore_ascii_case("new")
-}
+/// 调用括号前的被调名与「全局函数调用」形态判定：语义见 `parse::call`（导航边提取共用）。
+use crate::parse::call::{callee_name, is_global_call};
 
 fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -521,7 +484,7 @@ fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan
         {
             out.push(
                 Diagnostic::new(
-                    byte_range(&doc.text, name_end, paren),
+                    byte_range(&doc.text, name_end, name_end + name.len()),
                     Severity::Warning,
                     format!("{} \u{60}{}\u{60}：{}", info.since, name, info.replacement),
                 )

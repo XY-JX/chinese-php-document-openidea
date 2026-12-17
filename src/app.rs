@@ -58,12 +58,16 @@ pub struct ChinesePhpDocument {
     pub(crate) deprecated_cache: RefCell<TtlCache>,
     /// 项目内用法缓存：函数名 → (构建时间, 卡片段)。
     pub(crate) usage_cache: RefCell<TtlCache>,
-    /// 用法搜索预算窗口：(窗口起点, 已用新搜索次数)。
-    pub(crate) usage_budget: Cell<Option<(std::time::Instant, u32)>>,
     /// 项目符号定义缓存：`(路径\0类\0名)` → (构建时间, 定义)。
     pub(crate) definition_cache: RefCell<DefinitionCache>,
     /// 弃用解析预算窗口（同用法预算：限次新 find_hits，缓存命中不计）。
     pub(crate) deprecated_budget: Cell<Option<(std::time::Instant, u32)>>,
+    /// 编辑热路径截止时刻（进 provider 时开窗 [`EDIT_BUDGET`]）；None = 非编辑调用，不设限。
+    pub(crate) edit_deadline: Cell<Option<std::time::Instant>>,
+    /// 待后台预热的用法（文档路径, 符号名）：hover 首屏走不到图数据时入队，事件里消化。
+    pub(crate) pending_warm: RefCell<Vec<(String, String)>>,
+    /// 文档索引回填的用法反向图（`DocumentIndexer` → hover 用法段秒出）。
+    pub(crate) nav: RefCell<NavStore>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
@@ -77,6 +81,188 @@ type ClassCache = HashMap<String, (std::time::Instant, Vec<ClassInfo>)>;
 
 /// 各类缓存的统一 TTL。
 pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 编辑热路径预算：进 provider 时开窗，远程查询（项目符号/读文件/全文搜索）前检查。
+/// 宿主 Limits：`edit_soft=50ms`（结果丢弃）/ `edit_hard=500ms`（调用被杀、实例重建），
+/// 留出余量定 40ms——超窗就只出内置文档与缓存，不发起远程查询（l0ng-ai/openidea#11002）。
+pub(crate) const EDIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// 用法反向图里的一条样例（索引时存好行文本，hover 展示不再读文件）。
+#[derive(Clone, Debug)]
+pub(crate) struct UsageSample {
+    pub path: String,
+    /// 1-based 行号（卡片展示与跳转用）。
+    pub line_no: u32,
+    pub line: String,
+}
+
+/// `DocumentIndexer` 回填的紧凑反向索引：键 → 用法样例。
+/// 每键至多 [`NAV_PER_KEY`] 条样例、总量有软上限；`record` 按文件整体换血。
+#[derive(Default)]
+pub(crate) struct NavStore {
+    /// 引用：键 → (总命中数, 样例（去重、截断）)。
+    refs: HashMap<String, (usize, Vec<UsageSample>)>,
+    /// 定义：键 → 样例（定位「N 处用法」的定义侧）。
+    defs: HashMap<String, Vec<UsageSample>>,
+    /// 文件 → 它贡献过的 (键, 引用条数)（record 时按此精确失效旧计数）。
+    by_path: HashMap<String, Vec<(String, usize)>>,
+    /// 裸名（小写）→ 相关键（`#` 后段或函数/类名），hover 按名字反查用法。
+    by_name: HashMap<String, Vec<String>>,
+    /// 持久化的裸名计数（storage 恢复）：图数据未覆盖时的兜底显示。
+    persisted: HashMap<String, usize>,
+}
+
+/// 每键最多保留的用法样例数（卡片只展示少量，样例用于首屏可信度）。
+const NAV_PER_KEY: usize = 24;
+/// 全图软上限键数：超了停止接收新键（大项目防内存膨胀，宿主侧还有 200k 关联硬顶）。
+const NAV_MAX_KEYS: usize = 50_000;
+
+impl NavStore {
+    /// 按文件整体换血：先撤掉该文件旧贡献（计数按当时条数回减），再并入新边。
+    pub(crate) fn record(&mut self, path: &str, defs: Vec<(String, UsageSample)>, refs: Vec<(String, UsageSample)>) {
+        if let Some(entries) = self.by_path.remove(path) {
+            for (key, pushed) in entries {
+                if let Some((count, samples)) = self.refs.get_mut(&key) {
+                    samples.retain(|s| s.path != path);
+                    *count = count.saturating_sub(pushed);
+                    if *count == 0 && samples.is_empty() {
+                        self.refs.remove(&key);
+                    }
+                }
+                if let Some(samples) = self.defs.get_mut(&key) {
+                    samples.retain(|s| s.path != path);
+                    if samples.is_empty() {
+                        self.defs.remove(&key);
+                    }
+                }
+            }
+        }
+        let mut pushed_per_key: HashMap<String, usize> = HashMap::new();
+        for (key, sample) in defs {
+            if self.defs.len() >= NAV_MAX_KEYS && !self.defs.contains_key(&key) {
+                continue;
+            }
+            let entry = self.defs.entry(key.clone()).or_default();
+            if entry.len() < NAV_PER_KEY && !entry.iter().any(|s| s.line_no == sample.line_no && s.path == sample.path) {
+                entry.push(sample);
+            }
+            self.index_name(&key);
+            pushed_per_key.entry(key).or_insert(0);
+        }
+        for (key, sample) in refs {
+            if self.refs.len() >= NAV_MAX_KEYS && !self.refs.contains_key(&key) {
+                continue;
+            }
+            let entry = self.refs.entry(key.clone()).or_insert_with(|| (0, Vec::new()));
+            entry.0 = entry.0.saturating_add(1);
+            if entry.1.len() < NAV_PER_KEY && !entry.1.iter().any(|s| s.line_no == sample.line_no && s.path == sample.path) {
+                entry.1.push(sample);
+            }
+            self.index_name(&key);
+            *pushed_per_key.entry(key).or_insert(0) += 1;
+        }
+        let touched: Vec<(String, usize)> = pushed_per_key.into_iter().collect();
+        self.by_path.insert(path.to_string(), touched);
+    }
+
+    /// 键的用法样例（引用侧）。
+    pub(crate) fn usages_of(&self, key: &str) -> Vec<UsageSample> {
+        self.refs.get(key).map(|(_, samples)| samples.clone()).unwrap_or_default()
+    }
+
+    /// 键的用法总命中数（样例被截断时以计数为准）。
+    pub(crate) fn count_of(&self, key: &str) -> usize {
+        self.refs.get(key).map(|(n, _)| *n).unwrap_or(0)
+    }
+
+    /// 裸名 → 键的反查登记（键的 `#` 后段；无 `#` 取末段短名）。
+    fn index_name(&mut self, key: &str) {
+        let name = match key.rsplit_once('#') {
+            Some((_, name)) => name,
+            None => key.rsplit('\\').next().unwrap_or(key),
+        };
+        let name = name.to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        let entry = self.by_name.entry(name).or_default();
+        if !entry.iter().any(|k| k == key) {
+            entry.push(key.to_string());
+        }
+    }
+
+    /// 按裸名取用法样例（跨键并集，定义行不算——定义在 defs 侧）。
+    pub(crate) fn samples_for_name(&self, name: &str) -> Vec<UsageSample> {
+        let Some(keys) = self.by_name.get(&name.to_ascii_lowercase()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for key in keys {
+            out.extend(self.usages_of(key));
+            if out.len() >= NAV_PER_KEY {
+                break;
+            }
+        }
+        out
+    }
+
+    /// 按裸名的用法总命中数（`N 处用法` 镜片用）。
+    /// 图里有数据用图（新），没有再回退持久化计数（实例重建后的兜底）。
+    pub(crate) fn count_for_name(&self, name: &str) -> usize {
+        let lower = name.to_ascii_lowercase();
+        let live = self
+            .by_name
+            .get(&lower)
+            .map(|keys| keys.iter().map(|k| self.count_of(k)).sum())
+            .unwrap_or(0);
+        if live > 0 {
+            return live;
+        }
+        self.persisted.get(&lower).copied().unwrap_or(0)
+    }
+
+    /// 注入持久化计数（activate 恢复）。
+    pub(crate) fn seed_persisted(&mut self, counts: HashMap<String, usize>) {
+        self.persisted = counts;
+    }
+
+    /// 导出（裸名, 计数），供 storage 持久化。
+    pub(crate) fn export_counts(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for name in self.by_name.keys() {
+            let live = self
+                .by_name
+                .get(name)
+                .map(|keys| keys.iter().map(|k| self.count_of(k)).sum())
+                .unwrap_or(0);
+            if live > 0 {
+                out.push((name.clone(), live));
+            }
+        }
+        out.sort();
+        out.truncate(5000);
+        out
+    }
+
+    /// 某文件的定义锚点（键, 样例）：镜片与装订线动作的落位依据。
+    pub(crate) fn defs_for_path(&self, path: &str) -> Vec<(String, UsageSample)> {
+        let mut out = Vec::new();
+        for (key, samples) in &self.defs {
+            for sample in samples.iter().filter(|s| s.path == path) {
+                out.push((key.clone(), sample.clone()));
+            }
+        }
+        out
+    }
+
+    /// 全部定义的（键, 首个样例）：搜索面板按名过滤用。
+    pub(crate) fn defs_all(&self) -> Vec<(String, UsageSample)> {
+        self.defs
+            .iter()
+            .filter_map(|(key, samples)| samples.first().map(|s| (key.clone(), s.clone())))
+            .collect()
+    }
+}
 
 /// 注解类常见落点（旧全量索引同一套 glob + 现代 `Attribute/` 目录）：
 /// 只做「项目是否在用注解」的存在性探测，不建索引。
@@ -186,6 +372,9 @@ impl ChinesePhpDocument {
             return None;
         }
         self.deprecated_budget.set(Some((since, used + 1)));
+        if !self.edit_budget_left() {
+            return None;
+        }
         let chosen = source::find_hits(doc_path, name, preferred, "php").into_iter().find(|hit| {
             match preferred {
                 Some(preferred) => hit
@@ -205,7 +394,13 @@ impl ChinesePhpDocument {
     /// 项目内调用样例卡片段（带 TTL 缓存）：同一符号不重复全文搜索。
     pub(crate) fn usages_cached(&self, doc_path: &str, name: &str) -> Option<String> {
         use std::ops::Deref;
+        // 1) 图优先：DocumentIndexer 回填的反向图，零远程、即时首屏。
+        let rows = self.nav_usages(doc_path, name);
+        if !rows.is_empty() {
+            return crate::content::usages::format_usages_block(&rows);
+        }
         let key = name.to_ascii_lowercase();
+        // 2) 后台预热好的全文搜索缓存。
         {
             let cache = self.usage_cache.borrow();
             if let Some((at, value)) = cache.deref().get(&key)
@@ -214,20 +409,9 @@ impl ChinesePhpDocument {
                 return value.clone();
             }
         }
-        // 预算护栏：窗口内限次新搜索（缓存命中不受影响），防连环悬停打爆全文搜索。
-        let (since, used) = match self.usage_budget.get() {
-            Some((since, used)) if since.elapsed() <= CACHE_TTL => (since, used),
-            _ => (std::time::Instant::now(), 0),
-        };
-        if used >= crate::content::usages::SEARCH_BUDGET {
-            return None;
-        }
-        self.usage_budget.set(Some((since, used + 1)));
-        let value = crate::content::usages::usages_block(doc_path, name);
-        let mut cache = self.usage_cache.borrow_mut();
-        if cache.len() >= 512 { cache.clear(); }
-        cache.insert(key, (std::time::Instant::now(), value.clone()));
-        value
+        // 3) 不就地 search_text（大项目秒级、必打爆编辑预算）——入队后台预热，本次先不出。
+        self.queue_warm(doc_path, name);
+        None
     }
 
     /// 项目符号的结构化定义（带 TTL 缓存）：签名帮助与行内提示**逐键触发**，
@@ -252,6 +436,9 @@ impl ChinesePhpDocument {
             {
                 return value.clone();
             }
+        }
+        if !self.edit_budget_left() {
+            return None;
         }
         let value = source::find_definition(doc_path, name, preferred, "php");
         let mut cache = self.definition_cache.borrow_mut();
@@ -303,6 +490,9 @@ impl ChinesePhpDocument {
             {
                 return value.clone();
             }
+        }
+        if !self.edit_budget_left() {
+            return Vec::new();
         }
         let value = self.resolve_classes(doc_path, name);
         let mut cache = self.class_cache.borrow_mut();
@@ -403,6 +593,10 @@ impl ChinesePhpDocument {
     pub(crate) fn source_hover_cached(&self, doc_path: &str, name: &str, preferred: Option<&str>, language: &str) -> Option<String> {
         let key = format!("{name}\u{1}{}\u{1}{language}", preferred.unwrap_or_default());
         if let Some(cached) = self.source_cache.borrow().get(&key) { return cached.clone(); }
+        // 超窗只出缓存与内置，不发起远程查询（也不缓存「没查到」，留待下个窗口）。
+        if !self.edit_budget_left() {
+            return None;
+        }
         let value = source::source_hover(doc_path, name, preferred, language);
         let mut cache = self.source_cache.borrow_mut();
         if cache.len() >= 512 { cache.clear(); }
@@ -417,6 +611,10 @@ impl ChinesePhpDocument {
             Some(usages) => format!("{card}\n\n{usages}"),
             None => card,
         };
+        let card = match self.problems_block(&doc.path) {
+            Some(problems) => format!("{card}\n\n{problems}"),
+            None => card,
+        };
         if card.len() > MAX_MARKDOWN { return None; }
         Some(openidea_plugin::hover::Hover::new(card).range(openidea_plugin::Range {
             start: openidea_plugin::text::position(&doc.text, word.start),
@@ -425,28 +623,169 @@ impl ChinesePhpDocument {
     }
 }
 
+impl ChinesePhpDocument {
+    /// 编辑热路径开窗（各 provider 入口调用）；截止前只做本地计算与缓存。
+    pub(crate) fn begin_edit_budget(&self) {
+        self.edit_deadline.set(Some(std::time::Instant::now() + EDIT_BUDGET));
+    }
+
+    /// 编辑预算是否还有余量；`None`（后台/索引调用）视为不限。
+    pub(crate) fn edit_budget_left(&self) -> bool {
+        self.edit_deadline.get().is_none_or(|deadline| std::time::Instant::now() < deadline)
+    }
+
+    /// 用法预热入队（hover 首屏拿不到图数据时）；同名去重、限量 16。
+    pub(crate) fn queue_warm(&self, doc_path: &str, name: &str) {
+        if name.is_empty() || name.len() > 128 {
+            return;
+        }
+        let mut queue = self.pending_warm.borrow_mut();
+        if queue.iter().any(|(_, n)| n == name) {
+            return;
+        }
+        if queue.len() >= 16 {
+            queue.remove(0);
+        }
+        queue.push((doc_path.to_string(), name.to_string()));
+    }
+
+    /// 后台消化预热队列：项目全文搜索补用法缓存（事件回调里跑，带任务壳、可取消）。
+    /// 不在 hover 热路径上跑 `search_text`——大项目全文搜索是秒级操作（#11002）。
+    pub(crate) fn warm_pending(&mut self) {
+        let mut jobs: Vec<(String, String)> = {
+            let mut queue = self.pending_warm.borrow_mut();
+            std::mem::take(&mut *queue)
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        // 打开中的编辑器优先（用户眼前的卡片先补上）。
+        let open: Vec<String> = host::open_editors().map(|editors| editors.into_iter().map(|e| e.path).collect()).unwrap_or_default();
+        jobs.sort_by_key(|(path, _)| !open.iter().any(|o| o == path));
+        let task = host::begin_task("PHP 文档：预热项目用法", true);
+        for (done, (doc_path, name)) in jobs.iter().enumerate() {
+            if task.is_cancelled() {
+                break;
+            }
+            task.report(done as u32, Some(jobs.len() as u32), Some(name));
+            let key = name.to_ascii_lowercase();
+            if self.usage_cache.borrow().contains_key(&key) {
+                continue;
+            }
+            let value = crate::content::usages::usages_block(doc_path, name);
+            let mut cache = self.usage_cache.borrow_mut();
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(key, (std::time::Instant::now(), value));
+        }
+        save_nav_counts(&self.nav.borrow().export_counts());
+    }
+
+    /// `DocumentIndexer` 回填：按文件换血进反向图。
+    pub(crate) fn record_nav(
+        &self,
+        path: &str,
+        defs: Vec<(String, UsageSample)>,
+        refs: Vec<(String, UsageSample)>,
+    ) {
+        self.nav.borrow_mut().record(path, defs, refs);
+    }
+
+    /// 本文件问题段（IDE Problems 视图）：预算内才查，每文件最多 8 条。
+    pub(crate) fn problems_block(&self, doc_path: &str) -> Option<String> {
+        if !self.edit_budget_left() {
+            return None;
+        }
+        let files = host::problems(Some(doc_path)).ok()?;
+        let mut rows = Vec::new();
+        for file in &files {
+            for d in file.diagnostics.iter().take(8) {
+                let icon = match d.severity {
+                    openidea_plugin::Severity::Error => "❌",
+                    openidea_plugin::Severity::Warning => "⚠️",
+                    _ => "ℹ️",
+                };
+                let message = d.message.lines().next().unwrap_or_default().replace('`', "'");
+                let message: String = message.chars().take(100).collect();
+                rows.push(format!("- {} L{}: {}", icon, d.range.start.line + 1, message));
+            }
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        Some(format!("### 本文件问题\n\n{}", rows.join("\n")))
+    }
+
+    /// 图优先的用法样例（转成卡片行结构；相对路径按项目根算）。
+    pub(crate) fn nav_usages(&self, doc_path: &str, name: &str) -> Vec<crate::content::usages::Usage> {
+        let samples = self.nav.borrow().samples_for_name(name);
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let projects = host::projects().unwrap_or_default();
+        let root = crate::content::source::locate_project(&projects, doc_path)
+            .and_then(|project| project.root().ok())
+            .unwrap_or_default();
+        samples
+            .into_iter()
+            .take(crate::content::usages::MAX_SAMPLES)
+            .map(|s| {
+                let relative = s
+                    .path
+                    .strip_prefix(&root)
+                    .unwrap_or(&s.path)
+                    .trim_start_matches(['/', '\\'])
+                    .to_string();
+                crate::content::usages::Usage { relative, absolute: s.path, line_no: s.line_no, line: s.line }
+            })
+            .collect()
+    }
+}
+
 impl Plugin for ChinesePhpDocument {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         host::subscribe(EventKind::SettingsChanged)?;
+        // 用法预热的触发面：编辑落盘/文档变动/文件集变化时消化队列（后台任务，不占编辑窗）。
+        host::subscribe(EventKind::FileSaved)?;
+        host::subscribe(EventKind::DocumentChanged)?;
+        host::subscribe(EventKind::FilesChanged)?;
+        let _ = host::subscribe_paths("file-saved", &["**/*.php"]);
+        // 实例重建后恢复用法计数（只影响展示；行样例由重索引/预热自愈）。
+        self.nav.borrow_mut().seed_persisted(load_nav_counts());
         sync_all(None);
         set_coverage_status();
         Ok(())
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let mut warm = false;
         for event in events {
-            if let Event::Other { kind, .. } = event
-                && kind == "settings-changed" {
+            match event {
+                Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.hide_lsp.set(None);
                     self.source_cache.borrow_mut().clear();
                     self.scan_cache.borrow_mut().take();
                     self.tokens_cache.borrow_mut().take();
                     sync_all(Some(ctx));
                 }
+                Event::FileSaved(_) | Event::DocumentChanged(_) | Event::FilesChanged(_) => warm = true,
+                Event::WatchedFilesChanged(_) => {
+                    // 被监视的类定义文件变了：解析缓存整体失效（定义/源卡/类解析）。
+                    self.definition_cache.borrow_mut().clear();
+                    self.source_cache.borrow_mut().clear();
+                    self.class_cache.borrow_mut().clear();
+                }
+                _ => {}
+            }
+        }
+        // 队列为空时是空操作；有积压才起后台任务跑全文搜索（#11002：绝不占编辑窗）。
+        if warm {
+            self.warm_pending();
         }
     }
 
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "reindex" => {
                 let editor = ctx.editor().ok_or_else(|| Error::Failed("请先打开一个 PHP 文件".into()))?;
@@ -462,9 +801,92 @@ impl Plugin for ChinesePhpDocument {
                 host::notify(NotificationLevel::Info, "PHP 中文文档", &message);
                 Ok(Some(message))
             }
+            "show-doc" => {
+                let name = arg.unwrap_or_default().to_string();
+                let card = builtin_doc_markdown(&name).ok_or_else(|| Error::NotFound(name.clone()))?;
+                open_card_tab(&format!("doc-{name}"), &format!("PHP 文档：{name}"), &card)?;
+                Ok(Some(card))
+            }
+            "show-usages" => {
+                let name = arg.unwrap_or_default().to_string();
+                let doc_path = ctx.editor().map(|editor| editor.path()).unwrap_or_default();
+                let rows = self.nav_usages(&doc_path, &name);
+                let body = crate::content::usages::format_usages_block(&rows)
+                    .unwrap_or_else(|| format!("### 项目内用法\n\n暂无 `{name}` 的调用样例（图索引未覆盖或确实无人调用）。"));
+                open_card_tab(&format!("usages-{name}"), &format!("用法：{name}"), &body)?;
+                Ok(Some(body))
+            }
             other => Err(Error::NotFound(other.into())),
         }
     }
+}
+
+/// storage 键与格式版本：`v1 <generation>\n<name>\t<count>`。
+const NAV_COUNTS_KEY: &str = "nav-counts";
+
+/// 当前项目的索引代数（缓存键的一部分；项目重建后丢弃旧持久化数据）。
+fn project_generation_tag() -> u64 {
+    host::projects()
+        .ok()
+        .and_then(|projects| projects.into_iter().next())
+        .and_then(|project| project.generation().ok())
+        .unwrap_or(0)
+}
+
+/// 把用法计数写入持久化存储（轻量：只存计数，行文本样例由重索引自愈）。
+fn save_nav_counts(counts: &[(String, usize)]) {
+    let mut body = format!("v1 {}\n", project_generation_tag());
+    for (name, count) in counts {
+        body.push_str(&format!("{name}\t{count}\n"));
+    }
+    let _ = host::storage::set(NAV_COUNTS_KEY, &body);
+}
+
+/// 读取持久化计数；代数不符或格式不对则丢弃。
+fn load_nav_counts() -> std::collections::HashMap<String, usize> {
+    let Ok(Some(body)) = host::storage::get(NAV_COUNTS_KEY) else {
+        return std::collections::HashMap::new();
+    };
+    let mut lines = body.lines();
+    let Some(header) = lines.next() else {
+        return std::collections::HashMap::new();
+    };
+    let Some(tag) = header.strip_prefix("v1 ") else {
+        return std::collections::HashMap::new();
+    };
+    if tag.trim().parse::<u64>().ok() != Some(project_generation_tag()) {
+        return std::collections::HashMap::new();
+    }
+    let mut out = std::collections::HashMap::new();
+    for line in lines {
+        if let Some((name, count)) = line.split_once('\t')
+            && !name.is_empty()
+            && let Ok(count) = count.parse::<usize>()
+        {
+            out.insert(name.to_ascii_lowercase(), count);
+        }
+    }
+    out
+}
+
+/// 打开内容页（卡片 markdown）。
+fn open_card_tab(key: &str, title: &str, markdown: &str) -> Result<(), Error> {
+    host::open_content_tab(&openidea_plugin::ContentTab {
+        key: key.to_string(),
+        title: title.to_string(),
+        file_name: Some(format!("{title}.md")),
+        language: Some("markdown".into()),
+        content: markdown.to_string(),
+        read_only: true,
+        actions: Vec::new(),
+    })
+}
+
+/// 内置函数的中文文档卡（`show-doc` / 搜索结果用）。
+fn builtin_doc_markdown(name: &str) -> Option<String> {
+    let zh = crate::content::docs::document_for(name);
+    let en = crate::content::docs::original_for(name);
+    crate::content::docs::pick_content(name, zh, en, true, crate::content::docs::is_builtin(name), None)
 }
 
 /// 写入项目设置并引导用户重开项目。
@@ -586,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_search_respects_budget() {
+    fn usage_never_searches_inline_and_warms_in_background() {
         use openidea_plugin::TextSearch;
         use openidea_plugin::mock::MockHost;
         use std::sync::Arc;
@@ -594,20 +1016,58 @@ mod tests {
         let mock = MockHost::install();
         let calls = Arc::new(AtomicU32::new(0));
         let count = calls.clone();
+        mock.add_project("/project");
         mock.on_search(move |_q, _l| {
             count.fetch_add(1, Ordering::SeqCst);
             Ok(TextSearch::default())
         });
-        let app = ChinesePhpDocument::default();
+        let mut app = ChinesePhpDocument::default();
+        // hover 热路径绝不就地全文搜索（大项目秒级、必打爆编辑预算）——只入队。
         for i in 0..12 {
-            app.usages_cached("/project/a.php", &format!("fn{i}"));
+            assert_eq!(app.usages_cached("/project/a.php", &format!("fn{i}")), None);
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "hover 热路径不得触发 search_text");
+        assert_eq!(app.pending_warm.borrow().len(), 12, "全部入队待预热");
+        // 后台预热消化队列，结果进缓存；重查不再触发搜索。
+        app.warm_pending();
+        assert!(calls.load(Ordering::SeqCst) > 0, "预热应触发搜索");
+        assert!(app.pending_warm.borrow().is_empty(), "队列应被消化");
         let fired = calls.load(Ordering::SeqCst);
-        assert!(fired <= crate::content::usages::SEARCH_BUDGET, "搜索预算应限制新搜索次数：{fired}");
-        // 缓存命中不耗预算：重查已问过的名字不再触发搜索
         for i in 0..12 {
             app.usages_cached("/project/a.php", &format!("fn{i}"));
         }
         assert_eq!(calls.load(Ordering::SeqCst), fired, "缓存命中不应触发搜索");
+    }
+
+    #[test]
+    fn nav_graph_answers_usages_without_remote_calls() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        let app = ChinesePhpDocument::default();
+        app.record_nav(
+            "/project/a.php",
+            vec![],
+            vec![(
+                "helper".to_string(),
+                UsageSample { path: "/project/b.php".into(), line_no: 7, line: "helper(1);".into() },
+            )],
+        );
+        let block = app.usages_cached("/project/a.php", "helper").expect("图数据应能回答用法");
+        assert!(block.contains("### 项目内用法"), "{block}");
+        assert!(block.contains("helper(1);"), "{block}");
+        assert_eq!(app.pending_warm.borrow().len(), 0, "图优先命中不应入队");
+        drop(mock);
+    }
+
+    #[test]
+    fn nav_record_replaces_file_entries() {
+        let app = ChinesePhpDocument::default();
+        let sample = |line: u32| UsageSample { path: "/project/a.php".into(), line_no: line, line: "x();".into() };
+        app.record_nav("/project/a.php", vec![], vec![("k".to_string(), sample(1))]);
+        assert_eq!(app.nav.borrow().count_for_name("k"), 1);
+        app.record_nav("/project/a.php", vec![], vec![("k".to_string(), sample(2)), ("k".to_string(), sample(3))]);
+        assert_eq!(app.nav.borrow().count_for_name("k"), 2, "旧文件贡献必须先失效");
+        let rows = app.nav.borrow().usages_of("k");
+        assert!(rows.iter().all(|s| s.line_no != 1), "{rows:?}");
     }
 }

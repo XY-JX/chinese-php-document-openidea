@@ -22,6 +22,9 @@ pub const STANDARD_DOC_TAGS: &[&str] = &[
 pub struct Import {
     pub fqn: String,
     pub alias: String,
+    /// 导入名在源码中的字节区间 `[at, end)`（导航锚点）；`(0, 0)` = 不提供锚点。
+    pub at: usize,
+    pub end: usize,
 }
 
 /// 一个类声明（class / interface / trait / enum）。
@@ -34,6 +37,8 @@ pub struct ClassDecl {
     pub doc: String,
     /// 带 `#[Attribute]`，或 docblock 里有 `@Annotation`。
     pub is_annotation: bool,
+    /// `extends` / `implements` / trait `use` 的目标名（原样，可含 `\`），导航别名用。
+    pub parents: Vec<String>,
 }
 
 /// docblock 里一个 `@Name` 引用。
@@ -158,7 +163,7 @@ pub fn scan(text: &str) -> PhpScan {
 
         // 关键词识别
         let word_start = i;
-        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\' || b[i] >= 128) {
             i += 1;
         }
         if i == word_start {
@@ -171,7 +176,7 @@ pub fn scan(text: &str) -> PhpScan {
         if word == "namespace" {
             i = skip_ws(b, i);
             let ns_start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\' || b[i] >= 128) {
                 i += 1;
             }
             if i > ns_start {
@@ -207,7 +212,18 @@ pub fn scan(text: &str) -> PhpScan {
             if at_namespace_level && !closure_sig {
                 i = parse_use(text, b, i, &mut out);
             } else {
+                // 类体里的 trait use：目标名进 parents（导航别名 `Class#` → `Trait#`）。
+                let names = if matches!(scope.last(), Some(Scope::Class)) && !closure_sig {
+                    name_list(text, b, i).0
+                } else {
+                    Vec::new()
+                };
                 i = skip_non_import_use(b, i);
+                if !names.is_empty()
+                    && let Some(cls) = out.classes.last_mut()
+                {
+                    cls.parents.extend(names);
+                }
             }
             continue;
         }
@@ -216,7 +232,7 @@ pub fn scan(text: &str) -> PhpScan {
         if matches!(word, "class" | "interface" | "trait" | "enum") {
             i = skip_ws(b, i);
             let name_start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 128) {
                 i += 1;
             }
             if i > name_start {
@@ -225,18 +241,28 @@ pub fn scan(text: &str) -> PhpScan {
                 let is_annotation = pending_doc.contains("@Annotation")
                     || text[..word_start].trim_end().ends_with(']')
                         && text[..word_start].contains("#[Attribute");
-                // extends
-                let after = skip_ws(b, i);
-                let mut extends = None;
-                if text[after..].starts_with("extends") {
-                    let mut j = after + 7;
+                // extends / implements（enum 备份类型 `: string` 先跳过）。
+                // 名单全部进 parents：导航别名 `Class#` → `Target#`。
+                let mut j = skip_ws(b, i);
+                if j < b.len() && b[j] == b':' {
+                    j += 1;
                     j = skip_ws(b, j);
-                    let ext_start = j;
-                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'\\') {
+                    while j < b.len() && (name_byte(b[j]) || b[j] == b'|') {
                         j += 1;
                     }
-                    if j > ext_start {
-                        extends = Some(text[ext_start..j].to_string());
+                }
+                let mut parents = Vec::new();
+                for kw in ["extends", "implements"] {
+                    let kw_at = skip_ws(b, j);
+                    if text[kw_at..].starts_with(kw)
+                        && b.get(kw_at + kw.len()).is_some_and(|c| c.is_ascii_whitespace())
+                    {
+                        let (names, next) = name_list(text, b, kw_at + kw.len());
+                        if kw == "extends" && let Some(first) = names.first() {
+                            out.extends = Some(first.clone());
+                        }
+                        parents.extend(names);
+                        j = next;
                     }
                 }
                 out.classes.push(ClassDecl {
@@ -244,11 +270,9 @@ pub fn scan(text: &str) -> PhpScan {
                     name_at: name_start,
                     doc: summary(&pending_doc),
                     is_annotation,
+                    parents,
                 });
                 pending_scope = Some(Scope::Class);
-                if extends.is_some() {
-                    out.extends = extends;
-                }
             }
             pending_doc.clear();
             continue;
@@ -304,7 +328,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
                             (fqn, alias)
                         }
                     };
-                    out.fn_imports.push(Import { fqn, alias });
+                    out.fn_imports.push(Import { fqn, alias, at: 0, end: 0 });
                 }
                 i = skip_to_semicolon(b, i);
                 out.import_at = Some(i);
@@ -314,9 +338,10 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
     }
     // 分组 use：use A\{B, C as D};
     let ns_start = i;
-    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\' || b[i] >= 128) {
         i += 1;
     }
+    let prefix_end = i;
     let prefix = text[ns_start..i].trim_end_matches('\\').to_string();
     i = skip_ws(b, i);
     if i < b.len() && b[i] == b'{' {
@@ -324,13 +349,14 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
         loop {
             i = skip_ws(b, i);
             let item_start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\' || b[i] >= 128) {
                 i += 1;
             }
             if i == item_start {
                 break;
             }
             let mut fqn = text[item_start..i].trim_start_matches('\\').to_string();
+            let name_end = i;
             if !prefix.is_empty() {
                 fqn = format!("{prefix}\\{fqn}");
             }
@@ -347,7 +373,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
                     alias = text[alias_start..i].to_string();
                 }
             }
-            out.imports.push(Import { fqn, alias });
+            out.imports.push(Import { fqn, alias, at: item_start, end: name_end });
             i = skip_ws(b, i);
             if i < b.len() && b[i] == b',' {
                 i += 1;
@@ -379,7 +405,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
                 alias = text[alias_start..i].to_string();
             }
         }
-        out.imports.push(Import { fqn: first, alias });
+        out.imports.push(Import { fqn: first, alias, at: ns_start, end: prefix_end });
         // 后续逗号分隔的名字
         loop {
             i = skip_ws(b, i);
@@ -389,13 +415,14 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
             i += 1;
             i = skip_ws(b, i);
             let item_start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\') {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'\\' || b[i] >= 128) {
                 i += 1;
             }
             if i == item_start {
                 break;
             }
             let fqn = text[item_start..i].trim_start_matches('\\').trim_end_matches('\\').to_string();
+            let name_end = i;
             i = skip_ws(b, i);
             let mut alias = fqn.rsplit('\\').next().unwrap_or(&fqn).to_string();
             if text[i..].starts_with("as") {
@@ -409,7 +436,7 @@ fn parse_use(text: &str, b: &[u8], mut i: usize, out: &mut PhpScan) -> usize {
                     alias = text[alias_start..i].to_string();
                 }
             }
-            out.imports.push(Import { fqn, alias });
+            out.imports.push(Import { fqn, alias, at: item_start, end: name_end });
         }
     }
     i = skip_to_semicolon(b, i);
@@ -456,6 +483,36 @@ fn skip_non_import_use(b: &[u8], mut i: usize) -> usize {
         }
     }
     i
+}
+
+/// 名字字节：标识符/限定名字符（含多字节 UTF-8 与 `\`）。
+fn name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\\' || b >= 128
+}
+
+/// 逗号分隔的名字清单：`(名字列表, 新位置)`；清单为空表示未消费。
+fn name_list(text: &str, b: &[u8], mut i: usize) -> (Vec<String>, usize) {
+    let mut out = Vec::new();
+    loop {
+        i = skip_ws(b, i);
+        let start = i;
+        while i < b.len() && name_byte(b[i]) {
+            i += 1;
+        }
+        if i == start {
+            break;
+        }
+        out.push(text[start..i].to_string());
+        let save = i;
+        i = skip_ws(b, i);
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        i = save;
+        break;
+    }
+    (out, i)
 }
 
 fn skip_to_semicolon(b: &[u8], mut i: usize) -> usize {
@@ -561,7 +618,7 @@ pub fn doc_tags(text: &str, start: usize, end: usize) -> Vec<DocTag> {
         if b[i] == b'@' && (i == 0 || b[i - 1].is_ascii_whitespace() || b[i - 1] == b'*') {
             let name_start = i + 1;
             let mut j = name_start;
-            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-' || b[j] == b'\\') {
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-' || b[j] == b'\\' || b[j] >= 128) {
                 j += 1;
             }
             if j > name_start {
