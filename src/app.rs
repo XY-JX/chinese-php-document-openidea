@@ -746,10 +746,13 @@ impl ChinesePhpDocument {
 impl Plugin for ChinesePhpDocument {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         host::subscribe(EventKind::SettingsChanged)?;
-        // 用法预热的触发面：编辑落盘/文档变动/文件集变化时消化队列（后台任务，不占编辑窗）。
+        // 用法预热的触发面：编辑落盘/文件集变化/切换编辑器时消化队列（后台任务，不占编辑窗）。
+        // 千万别裸订阅 document-changed：SDK 侧恒拒（"document-changed is delivered only
+        // for paths named with subscribe-paths"），subscribe_paths 点名它还要 editor.read
+        // 能力——预热不值得多要能力，用 EditorFocused 顶上即可（0.5.19 激活失败教训）。
         host::subscribe(EventKind::FileSaved)?;
-        host::subscribe(EventKind::DocumentChanged)?;
         host::subscribe(EventKind::FilesChanged)?;
+        host::subscribe(EventKind::EditorFocused)?;
         let _ = host::subscribe_paths("file-saved", &["**/*.php"]);
         // 实例重建后恢复用法计数（只影响展示；行样例由重索引/预热自愈）。
         self.nav.borrow_mut().seed_persisted(load_nav_counts());
@@ -769,7 +772,7 @@ impl Plugin for ChinesePhpDocument {
                     self.tokens_cache.borrow_mut().take();
                     sync_all(Some(ctx));
                 }
-                Event::FileSaved(_) | Event::DocumentChanged(_) | Event::FilesChanged(_) => warm = true,
+                Event::FileSaved(_) | Event::FilesChanged(_) | Event::EditorFocused(_) => warm = true,
                 Event::WatchedFilesChanged(_) => {
                     // 被监视的类定义文件变了：解析缓存整体失效（定义/源卡/类解析）。
                     self.definition_cache.borrow_mut().clear();
@@ -1056,6 +1059,16 @@ mod tests {
         assert!(block.contains("### 项目内用法"), "{block}");
         assert!(block.contains("helper(1);"), "{block}");
         assert_eq!(app.pending_warm.borrow().len(), 0, "图优先命中不应入队");
+        drop(mock);
+    }
+
+    #[test]
+    fn activate_smoke_with_mock_host() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "project.write", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        let ctx = openidea_plugin::Context::default();
+        assert!(app.activate(&ctx).is_ok(), "激活不得失败（订阅集合必须全部合法）");
         drop(mock);
     }
 
