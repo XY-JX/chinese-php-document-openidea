@@ -3,9 +3,41 @@
 
 use openidea_plugin::{Position, Range, TextEdit, text};
 
-/// 字节偏移区间 → 编辑器 Range。
+/// 字节偏移区间 → 编辑器 Range（一次性区间用；循环内多区间请用 [`LineIndex`]）。
 pub fn byte_range(text: &str, start: usize, end: usize) -> Range {
     Range { start: text::position(text, start), end: text::position(text, end) }
+}
+
+/// 行首偏移表：把「字节偏移 → Position」从 O(n) 降为 O(log n)。
+/// `text::position` 每次全扫前文，多锚点换算（诊断/镜片/导航边）会 O(n²)，
+/// 大文件直接打爆编辑窗（0.5.19 复查）。
+pub struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub fn new(text: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        line_starts.extend(text.bytes().enumerate().filter_map(|(i, b)| (b == b'\n').then_some(i + 1)));
+        Self { line_starts }
+    }
+
+    /// 与 `text::position` 等价，O(log n)。
+    pub fn position(&self, text: &str, at: usize) -> Position {
+        let at = at.min(text.len());
+        let line = match self.line_starts.binary_search(&at) {
+            Ok(i) => i,
+            Err(i) => i - 1,
+        };
+        let line_start = self.line_starts[line];
+        let character = text[line_start..at].chars().map(|c| c.len_utf16() as u32).sum();
+        Position { line: line as u32, character }
+    }
+
+    /// 字节偏移区间 → 编辑器 Range。
+    pub fn range(&self, text: &str, start: usize, end: usize) -> Range {
+        Range { start: self.position(text, start), end: self.position(text, end) }
+    }
 }
 
 /// 从 `at` 向前回溯标识符字符（词首），索引越界安全（`get`，非字节切片）。
@@ -130,4 +162,37 @@ fn skip_heredoc(text: &str, i: usize) -> usize {
         k += 1;
     }
     b.len()
+}
+
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)] // 测试按构造好的合法偏移切片
+    use super::*;
+
+    #[test]
+    fn line_index_matches_sdk_position() {
+        // 空行 / CRLF / BMP 汉字 / 代理对 / 尾行无换行——全偏移与 SDK 逐一等价。
+        let text = "<?php\r\n\n// 中文注释\u{1F600}\nuse App\\\u{20001};\nx";
+        let ix = LineIndex::new(text);
+        for at in 0..=text.len() {
+            if !text.is_char_boundary(at) {
+                continue;
+            }
+            let want = text::position(text, at);
+            let got = ix.position(text, at);
+            assert_eq!((got.line, got.character), (want.line, want.character), "at={at}");
+        }
+    }
+
+    #[test]
+    fn line_index_range_equals_byte_range() {
+        let text = "a\nbb\nccc";
+        let ix = LineIndex::new(text);
+        for (s, e) in [(0, 1), (2, 4), (5, 8), (1, 8), (0, 0)] {
+            assert_eq!(ix.range(text, s, e), byte_range(text, s, e), "({s},{e})");
+        }
+        // 越界偏移按文本长截断（与 position 一致）。
+        assert_eq!(ix.position(text, 999), text::position(text, 999));
+    }
 }

@@ -206,6 +206,7 @@ impl ChinesePhpDocument {
     /// 有接收者的方法调用须解析出类名才报；裸调用只认函数，避免同名误报。
     pub(crate) fn userland_deprecated_diagnostics(&self, doc: &Document) -> Vec<Diagnostic> {
         let mut out = Vec::new();
+        let ix = crate::support::text::LineIndex::new(&doc.text);
         crate::support::text::for_each_call_paren(&doc.text, |paren| {
             let Some((name_end, name)) = callee_name(&doc.text, paren) else { return true };
             // 内置弃用表已报过；关键字/语言结构不查项目符号
@@ -235,7 +236,7 @@ impl ChinesePhpDocument {
                     format!("已弃用 \u{60}{label}\u{60}：{message}")
                 };
                 out.push(
-                    Diagnostic::new(byte_range(&doc.text, name_end, name_end + name.len()), Severity::Warning, text)
+                    Diagnostic::new(ix.range(&doc.text, name_end, name_end + name.len()), Severity::Warning, text)
                         .code("deprecated-function"),
                 );
             }
@@ -254,6 +255,7 @@ impl ChinesePhpDocument {
         selection: openidea_plugin::Range,
     ) -> Vec<CodeAction> {
         let mut out = Vec::new();
+        let ix = crate::support::text::LineIndex::new(&doc.text);
         crate::support::text::for_each_call_paren(&doc.text, |paren| {
             if let Some((name_end, name)) = callee_name(&doc.text, paren)
                 && let Some((_, replacement)) = crate::content::deprecated::rename_target(name)
@@ -264,7 +266,7 @@ impl ChinesePhpDocument {
                 && !file.fn_imports.iter().any(|im| im.alias.eq_ignore_ascii_case(name))
                 && self.definition_cached(&doc.path, name, None).is_none()
             {
-                let inner = byte_range(&doc.text, name_end, name_end + name.len());
+                let inner = ix.range(&doc.text, name_end, name_end + name.len());
                 if touches(selection, inner) {
                     out.push(CodeAction {
                         title: format!("改用 \u{60}{replacement}()\u{60}"),
@@ -472,6 +474,7 @@ use crate::parse::call::{callee_name, is_global_call};
 
 fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    let ix = crate::support::text::LineIndex::new(&doc.text);
     // 只扫代码区，跳过字符串/注释/heredoc，避免误报
     crate::support::text::for_each_call_paren(&doc.text, |paren| {
         if let Some((name_end, name)) = callee_name(&doc.text, paren)
@@ -484,7 +487,7 @@ fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan
         {
             out.push(
                 Diagnostic::new(
-                    byte_range(&doc.text, name_end, name_end + name.len()),
+                    ix.range(&doc.text, name_end, name_end + name.len()),
                     Severity::Warning,
                     format!("{} \u{60}{}\u{60}：{}", info.since, name, info.replacement),
                 )

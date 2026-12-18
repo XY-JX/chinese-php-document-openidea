@@ -16,7 +16,6 @@
 
 use openidea_plugin::Range;
 use openidea_plugin::indexing::Symbol;
-use openidea_plugin::text::position;
 
 use super::call::{callee_name, is_global_call};
 use super::php_scan::{self, PhpScan};
@@ -58,10 +57,8 @@ pub fn edges_for(text: &str, symbols: &[Symbol]) -> EdgeMap {
     let mut references = Vec::new();
     let mut aliases = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let name_range = |start: usize, end: usize| Range {
-        start: position(text, start),
-        end: position(text, end),
-    };
+    let ix = crate::support::text::LineIndex::new(text);
+    let name_range = |start: usize, end: usize| ix.range(text, start, end);
     let mut push_ref = |key: String, range: Range, references: &mut Vec<(String, Range)>| {
         if seen.insert((key.clone(), range.start.line, range.start.character)) {
             references.push((key, range));
