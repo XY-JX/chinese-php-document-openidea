@@ -100,9 +100,13 @@ for (const filename of functionFiles) {
 }
 for (const entry of entries) includesResolved += resolveIncludes(entry.doc, idIndex);
 
-/// doc-en 的 alias 页：refpurpose 为「Alias of X」或正文含「is an alias of」。
+/// doc-en 的 alias 页：refpurpose 为「Alias of X」或正文含「is an alias of」；
+/// 实体中译混入后 &Alias; 展开为「别名」，两种形态都要识别（别名卡对齐官网）。
 function aliasTarget(purpose, markdown) {
-  const hit = purpose.match(/^alias of:?\s*(.+)$/i) ?? markdown.match(/is an alias of:?\s*`?([^`\n]+?)`?\s*\.?\s*$/im);
+  const hit = purpose.match(/^alias of:?\s*(.+)$/i)
+    ?? purpose.match(/^别名\s*[：:]?\s*(.+)$/)
+    ?? markdown.match(/is an alias of:?\s*`?([^`\n]+?)`?\s*\.?\s*$/im)
+    ?? markdown.match(/此函数是该函数的别名[：:]\s*`?([^`\n]+?)`?\s*\.?\s*$/im);
   if (!hit) return null;
   return hit[1].trim().replace(/`/g, '').replace(/\(\)\s*\.?$/, '').replace(/\.$/, '').trim() || null;
 }
@@ -140,11 +144,13 @@ for (const { relative, doc } of entries) {
   index[rendered.name] = { markdown: rendered.markdown, title: rendered.title, source: relative };
 }
 
-// 英文原文兜底：doc-en 函数页中未收录中文翻译的条目，原样渲染（章节标题为英文）。
+// 英文原文兜底：doc-en 函数页中未收录中文翻译的条目原样渲染；
+// 共享实体/共享页 include 按官网行为混入 doc-zh 中译（栏目标题、句式实体等）。
 let entitiesEn = new Map();
 const indexEn = Object.create(null);
 const enPageNames = new Set();
 let enMissing = null;
+const zhIncludeHits = new Map();
 if (values['en-source']) {
   const enRoot = path.resolve(values['en-source']);
   const enEntityTexts = [...enTexts];
@@ -152,8 +158,11 @@ if (values['en-source']) {
     filename => filename.endsWith(`${path.sep}entities.ent`) || filename.endsWith('/entities.ent'))) {
     enEntityTexts.push(await readFile(filename, 'utf8'));
   }
-  entitiesEn = collectEntities(enEntityTexts, []);
-  enMissing = makeOnMissing(enRoot, 'en');
+  entitiesEn = overlayEntities(collectEntities(enEntityTexts, []), collectZhOverrides(zhTexts));
+  enMissing = makeOnMissing({
+    registered: registeredMissing, missingUsage, read: readSync,
+    zhIncludes: zhMissing.includeFiles, zhHits: zhIncludeHits,
+  });
   for (const filename of await collectFiles(path.join(enRoot, 'reference'), name => name.endsWith('.xml'))) {
     const dotted = path.relative(enRoot, filename).split(path.sep).join('/').replace(/\.xml$/, '').replaceAll('/', '.');
     enMissing.includeFiles.set(dotted, filename);
@@ -324,6 +333,7 @@ const report = {
   skippedMethods,
   abbreviated,
   includesResolved,
+  zhEntityOverrides: new Set([...(entitiesEn.hits?.keys() ?? []), ...zhIncludeHits.keys()]).size,
   duplicateFunctions,
   missingEntities: Object.fromEntries([...missingUsage.entries()].sort()),
   credits: [...credits].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')),
