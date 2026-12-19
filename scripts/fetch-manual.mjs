@@ -90,6 +90,8 @@ async function fetchArchive(spec) {
 }
 
 /// 迁移期兜底：整目录缺失的 reference/<ext> 从快照树补回（新树同名目录一律不覆盖）。
+/// 目录在但缺 functions/*.xml 的（gettext/imap/zlib/mysqli 型：新树留了壳、函数页迁走）
+/// 按页补缺——只新增缺失文件、绝不覆盖新树已有页（0.5.20 审计 P1）。
 /// 迁移扩展的实体定义在快照的根级 *.ent 里（新树已删），一并补入：
 /// zh 放 _legacy-entities/（文件序最先、新定义覆盖），en 放 legacy- 前缀（同理）。
 async function mergeMissingExtensions(target, legacy, legacyEntTarget, prefix = '') {
@@ -101,6 +103,19 @@ async function mergeMissingExtensions(target, legacy, legacyEntTarget, prefix = 
     if (!existsSync(path.join(targetRef, name))) {
       await cp(path.join(legacyRef, name), path.join(targetRef, name), { recursive: true });
       copied.push(name);
+    }
+  }
+  // 按页补缺：同名扩展目录里的 functions/*.xml（新树缺、快照有 → 只补缺失页）。
+  for (const name of (await readdir(legacyRef)).sort()) {
+    if (name.startsWith('.')) continue;
+    const legacyFn = path.join(legacyRef, name, 'functions');
+    const targetFn = path.join(targetRef, name, 'functions');
+    if (!existsSync(legacyFn) || !existsSync(targetFn)) continue;
+    for (const page of (await readdir(legacyFn)).sort()) {
+      if (!page.endsWith('.xml')) continue;
+      if (existsSync(path.join(targetFn, page))) continue;
+      await copyFile(path.join(legacyFn, page), path.join(targetFn, page));
+      copied.push(`${name}/functions/${page}`);
     }
   }
   await mkdir(legacyEntTarget, { recursive: true });

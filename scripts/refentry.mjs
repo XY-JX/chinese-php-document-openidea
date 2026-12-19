@@ -415,6 +415,23 @@ function renderSynopsis(syn) {
   return { signature, chips };
 }
 
+/// 中文别名卡：doc-en 的 alias 页在官网上只显示「别名 X」壳 + 共享句式，
+/// 插件此前原样落英文全文，用户会误以为「官网已译、插件没译」（0.5.20 审计 P1）。
+export function renderAliasCard(name, target) {
+  const id = `function.${name.replaceAll('_', '-')}`;
+  return {
+    name: name.toLowerCase(),
+    title: `\`${target}\` 的别名`,
+    markdown: [
+      '---',
+      `**\`${target}\` 的别名**`,
+      '### 说明',
+      `此函数是该函数的别名：\`${target}\`。`,
+      `[${MANUAL_LABELS.zh}](${manualUrl(id, MANUAL_ZH)})`,
+    ].join('\n\n'),
+  };
+}
+
 export function renderEntry(doc, { language = 'zh' } = {}) {
   const manual = language === 'en' ? MANUAL_EN : MANUAL_ZH;
   const ctx = { manual };

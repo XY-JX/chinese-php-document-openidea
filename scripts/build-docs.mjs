@@ -6,7 +6,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { checkBaseline } from './baseline.mjs';
 import { collectEntities, expandEntities } from './entities.mjs';
-import { collectIds, parseXml, renderConstant, renderEntry, resolveIncludes, rustTable } from './refentry.mjs';
+import { collectIds, parseXml, renderAliasCard, renderConstant, renderEntry, resolveIncludes, rustTable } from './refentry.mjs';
 
 const { values } = parseArgs({ options: {
   source: { type: 'string' },
@@ -94,6 +94,7 @@ if (functionFiles.length < 100) throw new Error('上游函数页数量异常');
 const entries = [];
 const credits = new Set();
 let includesResolved = 0;
+let aliasCards = 0;
 let skippedUntranslated = 0;
 const idIndex = new Map();
 let skippedMethods = 0;
@@ -116,6 +117,13 @@ for (const filename of functionFiles) {
   entries.push({ relative, raw, doc });
 }
 for (const entry of entries) includesResolved += resolveIncludes(entry.doc, idIndex);
+
+/// doc-en 的 alias 页：refpurpose 为「Alias of X」或正文含「is an alias of」。
+function aliasTarget(purpose, markdown) {
+  const hit = purpose.match(/^alias of:?\s*(.+)$/i) ?? markdown.match(/is an alias of:?\s*`?([^`\n]+?)`?\s*\.?\s*$/im);
+  if (!hit) return null;
+  return hit[1].trim().replace(/`/g, '').replace(/\(\)\s*\.?$/, '').replace(/\.$/, '').trim() || null;
+}
 
 const index = Object.create(null);
 const duplicateFunctions = [];
@@ -214,6 +222,14 @@ if (values['en-source']) {
     const rendered = renderEntry(doc, { language: 'en' });
     if (!/^[a-z_][a-z0-9_]*$/.test(rendered.name)) continue;
     if (Object.hasOwn(index, rendered.name)) continue;
+    // 英文 alias 页官网只出「别名 X」壳——合成中文别名卡对齐站点观感（审计 P1）。
+    const aliasTo = aliasTarget(rendered.title, rendered.markdown);
+    if (aliasTo) {
+      const card = renderAliasCard(rendered.name, aliasTo);
+      index[card.name] = { markdown: card.markdown, title: card.title, source: `alias:${relative}` };
+      aliasCards += 1;
+      continue;
+    }
     if (Object.hasOwn(indexEn, rendered.name)) {
       if (indexEn[rendered.name].markdown !== rendered.markdown) {
         throw new Error(`英文原文重复函数：${rendered.name}（${relative}）`);
@@ -321,6 +337,7 @@ const report = {
   constants: sortedConst.length,
   constantsEnglish: sortedConstEn.length,
   builtinNames: builtins.length,
+  aliasCards,
   skippedUntranslated,
   skippedMethods,
   abbreviated,
