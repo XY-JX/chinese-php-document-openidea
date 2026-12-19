@@ -4,6 +4,7 @@
 //! 宿主校验（超限整包拒收）：defs+refs ≤ 4096、aliases ≤ 256、键 ≤ 1024 字节、
 //! 输出字节 ≤ 2MB——这里防御性截断，绝不贴线。
 
+use openidea_plugin::host;
 use openidea_plugin::indexing::{Document, DocumentIndexer, Edges};
 
 use crate::app::{ChinesePhpDocument, UsageSample};
@@ -85,6 +86,7 @@ impl DocumentIndexer for ChinesePhpDocument {
             .map(|(key, range)| (key.clone(), sample(range)))
             .collect();
         self.record_nav(&doc.path, defs, refs);
+        self.record_def_cards(doc);
 
         let to_anchor = |(key, range): (String, openidea_plugin::Range)| openidea_plugin::indexing::Anchor { key, range };
         Edges {
@@ -97,6 +99,75 @@ impl DocumentIndexer for ChinesePhpDocument {
                 .collect(),
             markers: Vec::new(),
         }
+    }
+}
+
+impl ChinesePhpDocument {
+    /// 项目根（缓存每实例一次）：索引期渲染「来源」相对路径用。
+    fn project_root_for(&self, doc_path: &str) -> String {
+        if let Some(root) = self.cached_root.borrow().clone() {
+            return root;
+        }
+        let root = crate::content::source::locate_project(&host::projects().unwrap_or_default(), doc_path)
+            .and_then(|p| p.root().ok())
+            .unwrap_or_default();
+        *self.cached_root.borrow_mut() = Some(root.clone());
+        root
+    }
+
+    /// 索引期预渲染定义卡：跨文件 hover 首见即完整（消除冷缓存降级）。
+    /// 本文件定义的函数/方法就地抽签名与 docblock，渲染成与远程路径同布局的卡片。
+    fn record_def_cards(&mut self, doc: &Document) {
+        let mut cards: Vec<(String, String)> = Vec::new();
+        let scan = crate::parse::php_scan::scan(&doc.text);
+        let root = self.project_root_for(&doc.path);
+        let relative = doc
+            .path
+            .strip_prefix(&root)
+            .unwrap_or(&doc.path)
+            .trim_start_matches(['/', '\\'])
+            .to_string();
+        let mut seen = std::collections::HashSet::new();
+        for symbol in &doc.symbols {
+            let kind = symbol.kind.to_ascii_lowercase();
+            if !matches!(kind.as_str(), "function" | "method" | "constructor") {
+                continue;
+            }
+            if !seen.insert(symbol.name.clone()) {
+                continue;
+            }
+            if cards.len() >= 64 {
+                break;
+            }
+            let Some(definition) =
+                crate::parse::source_docs::extract_definition_for(&doc.text, &symbol.name, "php")
+            else {
+                continue;
+            };
+            let key = match kind.as_str() {
+                "function" => crate::parse::nav_edges::class_key(&symbol.name, &scan),
+                _ => format!(
+                    "{}#{}",
+                    crate::parse::nav_edges::class_key(
+                        symbol.container.as_deref().unwrap_or_default(),
+                        &scan
+                    ),
+                    symbol.name
+                ),
+            };
+            if key.is_empty() {
+                continue;
+            }
+            let card = crate::content::card::render_source_block(
+                &symbol.container,
+                &definition,
+                &relative,
+                &doc.path,
+                "php",
+            );
+            cards.push((key, card));
+        }
+        self.nav.borrow_mut().record_cards(&doc.path, cards);
     }
 }
 
@@ -133,6 +204,7 @@ mod tests {
 
     #[test]
     fn index_fills_nav_graph_with_line_text() {
+        let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
         let d = doc("<?php\nfunction helper() {}\nhelper(1);\nhelper(2);\n");
         let edges = app.index(&d);
@@ -147,6 +219,7 @@ mod tests {
 
     #[test]
     fn index_caps_anchors_and_aliases() {
+        let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
         let mut symbols = Vec::new();
         for i in 0..3000 {
@@ -169,6 +242,7 @@ mod tests {
 
     #[test]
     fn nav_first_diet_preserves_call_sites() {
+        let _mock = openidea_plugin::mock::MockHost::install();
         // 快速定位是基础功能：跳转靠「调用点引用锚点」（宿主 navigation_at 按光标锚点查定义），
         // 应用代码的引用一个都不能少；只剔导航零价值的内置引用，vendor 按预算自适应。
         let mut app = ChinesePhpDocument::default();

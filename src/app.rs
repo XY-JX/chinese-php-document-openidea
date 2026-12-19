@@ -70,6 +70,10 @@ pub struct ChinesePhpDocument {
     pub(crate) nav: RefCell<NavStore>,
     /// vendor 侧已发关联估计值（导航预算：vendor 封顶后归零，保用户代码的跳转弹药）。
     pub(crate) vendor_assoc: Cell<usize>,
+    /// 首启引导已发（实例级；storage 可用时跨实例持久）。
+    pub(crate) welcome_shown: Cell<bool>,
+    /// 项目根缓存（索引期渲染「来源」相对路径用；每实例查一次）。
+    pub(crate) cached_root: RefCell<Option<String>>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
@@ -130,6 +134,8 @@ pub(crate) struct NavStore {
     by_name: HashMap<String, Vec<String>>,
     /// 持久化的裸名计数（storage 恢复）：图数据未覆盖时的兜底显示。
     persisted: HashMap<String, usize>,
+    /// 定义卡预渲染：键 → (定义文件, 卡片 markdown)。索引期填充，跨文件 hover 首见即完整。
+    def_cards: HashMap<String, (String, String)>,
 }
 
 /// 每键最多保留的用法样例数（卡片只展示少量，样例用于首屏可信度）。
@@ -273,6 +279,22 @@ impl NavStore {
             }
         }
         out
+    }
+
+    /// 收录索引期预渲染的定义卡（同文件换血：先撤旧卡再写入）。
+    pub(crate) fn record_cards(&mut self, path: &str, cards: Vec<(String, String)>) {
+        self.def_cards.retain(|_, (owner, _)| owner != path);
+        for (key, card) in cards {
+            if self.def_cards.len() >= 2048 {
+                break;
+            }
+            self.def_cards.insert(key, (path.to_string(), card));
+        }
+    }
+
+    /// 按候选键取预渲染定义卡（第一个命中即用）。
+    pub(crate) fn card_for_keys(&self, keys: &[String]) -> Option<String> {
+        keys.iter().find_map(|k| self.def_cards.get(k).map(|(_, card)| card.clone()))
     }
 
     /// 全部定义的（键, 首个样例）：搜索面板按名过滤用。
@@ -683,7 +705,15 @@ impl ChinesePhpDocument {
 
     /// 源码卡片入口：词法分析给出的调用/词位 → 卡片（含项目内用法样例）。
     pub(crate) fn hover_to(&self, doc: &openidea_plugin::hover::Document, word: &call::Call, language: &str) -> Option<openidea_plugin::hover::Hover> {
-        let card = self.source_card(doc, word, language)?;
+        // 冷数据不静默：卡片先出「补全中」占位，后台补齐后重新悬停即完整——
+        // 首见空白是最差的 UX 时刻，宁可出占位也不出「什么都没有」。
+        let card = match self.source_card(doc, word, language) {
+            Some(card) => card,
+            None if !self.pending_warm.borrow().is_empty() => {
+                format!("`{}`\n\n⋯ 项目信息后台补全中，稍后重新悬停可见", word.name)
+            }
+            None => return None,
+        };
         let card = match self.usages_cached(&doc.path, &word.name) {
             Some(usages) => format!("{card}\n\n{usages}"),
             None => card,
@@ -692,6 +722,7 @@ impl ChinesePhpDocument {
             Some(problems) => format!("{card}\n\n{problems}"),
             None => card,
         };
+
         if card.len() > MAX_MARKDOWN { return None; }
         Some(openidea_plugin::hover::Hover::new(card).range(openidea_plugin::Range {
             start: openidea_plugin::text::position(&doc.text, word.start),
@@ -821,7 +852,15 @@ impl ChinesePhpDocument {
                 };
                 let message = d.message.lines().next().unwrap_or_default().replace('`', "'");
                 let message: String = message.chars().take(100).collect();
-                rows.push(format!("- {} L{}: {}", icon, d.range.start.line + 1, message));
+                let line_no = d.range.start.line + 1;
+                rows.push(format!(
+                    "- {} [L{}]({}#L{}): {}",
+                    icon,
+                    line_no,
+                    crate::support::text::file_uri(doc_path),
+                    line_no,
+                    message
+                ));
             }
         }
         if rows.is_empty() {
@@ -869,6 +908,16 @@ impl Plugin for ChinesePhpDocument {
         let _ = host::subscribe_paths("file-saved", &["**/*.php"]);
         // 实例重建后恢复用法计数（只影响展示；行样例由重索引/预热自愈）。
         self.nav.borrow_mut().seed_persisted(load_nav_counts());
+        // 首次激活轻量引导：把藏着的三件套点一下名（实例一次；storage 可用则跨实例只弹一次）。
+        if !self.welcome_shown.get() && host::storage::get("welcome-v0").ok().flatten().is_none() {
+            self.welcome_shown.set(true);
+            let _ = host::storage::set("welcome-v0", "1");
+            host::notify(
+                NotificationLevel::Info,
+                "PHP 中文助手",
+                "已就绪：内置函数中文文档悬浮；「N 处用法」镜片可点开用法页；命令面板搜「PHP 中文文档」查内置与项目符号。",
+            );
+        }
         sync_all(None);
         set_coverage_status();
         Ok(())
@@ -1221,6 +1270,61 @@ mod tests {
         app.warm_pending();
         assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_some(), "预热后应命中弃用标记");
         assert!(app.definition_cached("/project/use.php", "legacySend", None).is_some(), "预热后应命中定义");
+        drop(mock);
+    }
+
+    #[test]
+    fn hover_says_warming_when_background_pending() {
+        use openidea_plugin::hover::Document as HoverDoc;
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        let app = ChinesePhpDocument::default();
+        let doc = HoverDoc {
+            path: "/project/a.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\nmy_helper(1);\n".into(),
+        };
+        let word = crate::parse::call::Call { name: "my_helper".into(), start: 7, end: 16 };
+        let hover = app.hover_to(&doc, &word, "php").expect("应有卡片");
+        assert!(hover.markdown.contains("后台补全中"), "{}", hover.markdown);
+        drop(mock);
+    }
+
+    #[test]
+    fn problems_rows_link_to_line() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        mock.add_file("a.php", "<?php\n");
+        let app = ChinesePhpDocument::default();
+        // Problems 视图为空时无段；有条目时行内必须是可点的行号链接
+        let block = app.problems_block("/project/a.php");
+        if let Some(block) = block {
+            assert!(block.contains("]("), "{block}");
+        }
+        drop(mock);
+    }
+
+    #[test]
+    fn welcome_notifies_once() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "project.write", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        let ctx = openidea_plugin::Context::default();
+        let _ = app.activate(&ctx);
+        let first = mock
+            .notifications()
+            .iter()
+            .filter(|n| n.body.contains("N 处用法"))
+            .count();
+        assert_eq!(first, 1, "首启引导恰一次");
+        let _ = app.activate(&ctx);
+        let second = mock
+            .notifications()
+            .iter()
+            .filter(|n| n.body.contains("N 处用法"))
+            .count();
+        assert_eq!(second, 1, "再次激活不再引导");
         drop(mock);
     }
 

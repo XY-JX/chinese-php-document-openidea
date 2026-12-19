@@ -54,6 +54,22 @@ impl ChinesePhpDocument {
         // a) 项目符号索引卡片（含 $x-> / Foo:: 接收者消歧）。
         let preferred = receiver::receiver_before(&doc.text, word.start)
             .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
+        // a0) 索引期预渲染的定义卡：跨文件 hover 首见即完整（零远程、零降级）。
+        if language == "php" {
+            let scan = self.cached_scan(doc);
+            let mut keys = Vec::new();
+            if let Some(pref) = &preferred {
+                keys.push(format!(
+                    "{}#{}",
+                    crate::parse::nav_edges::class_key(pref, &scan),
+                    word.name
+                ));
+            }
+            keys.push(crate::parse::nav_edges::class_key(&word.name, &scan));
+            if let Some(card) = self.nav.borrow().card_for_keys(&keys) {
+                return Some(card);
+            }
+        }
         if let Some(card) = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), language) {
             return Some(card);
         }
@@ -162,6 +178,38 @@ mod tests {
 
     fn document(language: &str, source: &str) -> Document {
         Document { language: language.into(), text: source.into(), ..Document::default() }
+    }
+
+    #[test]
+    fn cross_file_hover_hits_prerendered_card() {
+        // UX 契约：索引期预渲染后，跨文件 hover 首见即完整（零远程、零降级）。
+        use openidea_plugin::indexing::DocumentIndexer;
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        let def_text = "<?php\n/** 发验证码。 */\nfunction legacySend() {}\n";
+        let idx = openidea_plugin::indexing::Document {
+            path: "/project/src/Legacy.php".into(),
+            text: def_text.into(),
+            symbols: vec![openidea_plugin::indexing::Symbol {
+                name: "legacySend".into(),
+                kind: "function".into(),
+                container: None,
+                range: openidea_plugin::Range::new(Position::new(2, 0), Position::new(2, 10)),
+            }],
+        };
+        app.index(&idx);
+        let doc = Document {
+            path: "/project/use.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\nlegacySend();\n".into(),
+        };
+        let word = call::Call { name: "legacySend".into(), start: 6, end: 16 };
+        let card = app.source_card(&doc, &word, "php").expect("跨文件 hover 首见应完整");
+        assert!(card.contains("发验证码"), "{card}");
+        assert!(card.contains("Legacy.php"), "{card}");
+        drop(mock);
     }
 
     #[test]

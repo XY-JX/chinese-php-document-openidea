@@ -42,7 +42,8 @@ fn local_key(name: &str, scan: &PhpScan) -> String {
 }
 
 /// 引用键：名字 → 全限定键：含 `\` 的原样（去前导 `\`）；短名经导入表/命名空间解析。
-fn class_key(name: &str, scan: &PhpScan) -> String {
+/// hover 按它反查索引期预渲染的定义卡（与定义键同空间）。
+pub(crate) fn class_key(name: &str, scan: &PhpScan) -> String {
     if name.contains('\\') {
         name.trim_start_matches('\\').to_string()
     } else {

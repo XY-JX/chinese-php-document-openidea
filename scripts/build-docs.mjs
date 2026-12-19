@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { checkBaseline } from './baseline.mjs';
-import { collectEntities, expandEntities } from './entities.mjs';
+import { collectEntities, collectZhOverrides, expandEntities, makeOnMissing, overlayEntities } from './entities.mjs';
 import { collectIds, parseXml, renderAliasCard, renderConstant, renderEntry, resolveIncludes, rustTable } from './refentry.mjs';
 
 const { values } = parseArgs({ options: {
@@ -53,33 +53,15 @@ if (values['en-entities']) {
 }
 const entities = collectEntities(zhTexts, enTexts);
 
-// doc-base 构建期机制的两类缺失实体：
+// doc-base 构建期机制的两类缺失实体由 entities.mjs 的 makeOnMissing 处理：
 // 1) 文件包含实体 dir.dir.file → dir/dir/file.xml；
 // 2) 只出现在跳过章节（errors 等）的片段，登记为空串并在 coverage 中记录。
-function makeOnMissing(root, name) {
-  const includeFiles = new Map();
-  return { includeFiles, onMissing: (entityName) => {
-    const count = () => missingUsage.set(entityName, (missingUsage.get(entityName) ?? 0) + 1);
-    if (registeredMissing.has(entityName)) { count(); return registeredMissing.get(entityName); }
-    // 文件包含实体：连字符/下划线在历史上互为变体，两种拼法都试。
-    const filename = includeFiles.get(entityName)
-      ?? includeFiles.get(entityName.replaceAll('-', '_'))
-      ?? includeFiles.get(entityName.replaceAll('_', '-'));
-    if (filename) {
-      count();
-      return readSync(filename, 'utf8')
-        .replace(/<\?xml[^>]*\?>/g, '')
-        .replace(/<!--[\s\S]*?-->/g, '');
-    }
-    return null;
-  } };
-}
 const registeredMissing = new Map([
   ['errors.no.unusual.errors', ''],
   ['errors.no.unusual.warnings', ''],
 ]);
 const missingUsage = new Map();
-const zhMissing = makeOnMissing(root, 'zh');
+const zhMissing = makeOnMissing({ registered: registeredMissing, missingUsage, read: readSync });
 for (const filename of await collectFiles(path.join(root, 'reference'), name => name.endsWith('.xml'))) {
   const dotted = path.relative(root, filename).split(path.sep).join('/').replace(/\.xml$/, '').replaceAll('/', '.');
   zhMissing.includeFiles.set(dotted, filename);
