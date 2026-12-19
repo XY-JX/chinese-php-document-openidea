@@ -188,48 +188,38 @@ pub fn edges_for(text: &str, symbols: &[Symbol]) -> EdgeMap {
 /// `new X(` 的 `X`（构造调用按类引用，不当函数）；`renew X(` 等同名前缀不算。
 /// `new` 与类名之间允许空白 / `\` / 注释（`new /*c*/ \Foo(`）。
 fn is_new_target(text: &str, name_start: usize) -> bool {
-    let before = &text[..name_start];
-    let mut from = before.len();
-    while let Some(n) = before[..from].rfind("new") {
-        from = n;
-        let boundary_ok = before
-            .as_bytes()
-            .get(n.wrapping_sub(1))
-            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-        if boundary_ok && gap_allows_name(before.get(n + 3..).unwrap_or("")) {
-            return true;
+    // 向前只吃间隔（空白 / \ / 注释）再看紧邻词——O(间隔)。
+    // 曾用 rfind("new") 全前缀回扫：含大量 "new" 子串的文件 O(n²)，
+    // 烧穿 CPU fuel（0.5.21 崩溃根因）。
+    let b = text.as_bytes();
+    let mut i = name_start;
+    loop {
+        while i > 0 && (b[i - 1].is_ascii_whitespace() || b[i - 1] == b'\\') {
+            i -= 1;
         }
-        if n == 0 {
-            break;
+        // 块注释尾 */：回溯到配对 /* 再继续。
+        if i >= 2 && b[i - 2] == b'*' && b[i - 1] == b'/' {
+            let mut j = i - 2;
+            while j >= 2 && !(b[j - 2] == b'/' && b[j - 1] == b'*') {
+                j -= 1;
+            }
+            i = j.saturating_sub(2);
+            continue;
         }
+        // 行注释 # 或 //：回到行首继续。
+        if i > 0 && (b[i - 1] == b'#' || (i >= 2 && b[i - 2] == b'/' && b[i - 1] == b'/')) {
+            i = text[..i].rfind('\n').map_or(0, |pos| pos + 1);
+            continue;
+        }
+        break;
     }
-    false
+    let mut start = i;
+    while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+        start -= 1;
+    }
+    text.get(start..i) == Some("new")
 }
 
-/// `new` 与类名之间的间隔里只允许空白、`\` 与注释。
-fn gap_allows_name(gap: &str) -> bool {
-    let b = gap.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        match b[i] {
-            c if c.is_ascii_whitespace() || c == b'\\' => i += 1,
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(b.len());
-            }
-            b'#' | b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
-}
 
 /// `#[Attr]` / `#[\Attr(…)]` 属性段里的名字字节区间（含 `#` 组里的多个属性）。
 fn attribute_ranges(text: &str) -> Vec<(usize, usize)> {
@@ -557,6 +547,33 @@ mod tests {
     }
 
     #[test]
+    fn quadratic_bombs_stay_fast() {
+        // 每调用点全前缀回扫是 O(n²)：0.5.20 上 release 实测 newbomb 404ms / varbomb 793ms
+        // （45KB 就 793ms，真实文件必然烧穿 CPU fuel 被杀）；有界后各 ~3ms。
+        let mut newbomb = String::from("<?php\n");
+        for i in 0..3000 {
+            newbomb.push_str(&format!("$renew_{i} = newest_{i} + known_{i}; fn_{i}(1);\n"));
+        }
+        let mut varbomb = String::from("<?php\n");
+        for i in 0..2000 {
+            varbomb.push_str(&format!("$data = {i};\n"));
+        }
+        for _ in 0..500 {
+            varbomb.push_str("$data->m1($data); $data->m2();\n");
+        }
+        let started = std::time::Instant::now();
+        let a = edges_for(&newbomb, &[]);
+        let b = edges_for(&varbomb, &[]);
+        assert_eq!(a.references.len(), 3000, "newbomb 每个调用一个引用");
+        let _ = b;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "对抗输入不得退化为 O(n²)：{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn myfunction_call_is_not_declaration() {
         let text = "<?php\nmyfunction foo(1);\n";
         let edges = edges_for(text, &[]);
@@ -579,7 +596,7 @@ mod bench {
     #[test]
     #[ignore]
     fn bench_hot_path() {
-        for name in ["bench-normal.php", "bench-geojson.php", "bench-fnsigmap.php"] {
+        for name in ["bench-normal.php", "bench-geojson.php", "bench-fnsigmap.php", "bench-newbomb.php", "bench-varbomb.php"] {
             let Some(text) = load(name) else {
                 println!("{name}: 输入缺失，跳过");
                 continue;

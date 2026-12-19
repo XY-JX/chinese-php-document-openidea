@@ -95,9 +95,14 @@ pub fn resolve_class(source: &str, offset: usize, receiver: &Receiver) -> Option
     }
 }
 
+/// 向前回溯的上限（候选数）：类型提示、@var、new 赋值、所在类声明都紧邻调用点；
+/// 无界回扫在大文件 × 多调用点上是 O(n²)（0.5.21 fuel 崩溃根因），越界按解析不出处理（宁缺）。
+const LOOKBACK_MATCHES: usize = 16;
+
 fn enclosing_class(source: &str, offset: usize) -> Option<String> {
     let before = source.get(..offset)?;
-    for line in before.lines().rev() {
+    // 类声明总在调用点上方不远处；无界行回扫在大文件上是 O(n²)。
+    for line in before.lines().rev().take(LOOKBACK_MATCHES * 16) {
         for keyword in ["class", "trait", "interface", "enum"] {
             if let Some(at) = find_word(line, keyword, line.len()) {
                 let rest = &line[at + keyword.len()..];
@@ -114,9 +119,16 @@ fn enclosing_class(source: &str, offset: usize) -> Option<String> {
 
 fn variable_type(source: &str, offset: usize, var: &str) -> Option<String> {
     let before = source.get(..offset)?;
+    let floor = before.len().saturating_sub(8 * 1024);
     for needle in [format!("${var}"), var.to_string()] {
         let mut at = before.len();
-        while let Some(found) = find_word(before, &needle, at) {
+        let mut budget = LOOKBACK_MATCHES;
+        while budget > 0 {
+            let Some(found) = find_word(before, &needle, at) else { break };
+            budget -= 1;
+            if found < floor {
+                break;
+            }
             let line_start = before[..found].rfind('\n').map_or(0, |i| i + 1);
             let line_end = before[found..].find('\n').map_or(before.len(), |i| found + i);
             let line = &before[line_start..line_end];

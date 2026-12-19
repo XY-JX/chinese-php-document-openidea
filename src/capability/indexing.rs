@@ -10,7 +10,12 @@ use crate::app::{ChinesePhpDocument, UsageSample};
 use crate::parse::nav_edges;
 
 /// 定义 + 引用的总上限（宿主 MAX_EDGES=4096，留出余量）。
-const MAX_ANCHORS: usize = 4000;
+const MAX_ANCHORS: usize = 256;
+/// 每文件引用上限：宿主项目图关联总帽 20 万，大项目 4.5 万文件 ≈ 每文件 10 个。
+/// 超发只会把图撑爆（其余文件被整份拒绝，0.5.21 日志 6077 次 skip）。
+const MAX_REFS_PER_FILE: usize = 24;
+/// 超过该体积的文件只出定义/别名（数据大文件的调用点引用价值低、代价高）。
+const REFS_MAX_FILE_BYTES: usize = 256 * 1024;
 /// 别名上限（宿主 256）。
 const MAX_ALIASES: usize = 240;
 /// 行文本展示宽度（与用法卡片一致）。
@@ -19,6 +24,18 @@ const LINE_WIDTH: usize = 120;
 impl DocumentIndexer for ChinesePhpDocument {
     fn index(&mut self, doc: &Document) -> Edges {
         let mut map = nav_edges::edges_for(&doc.text, &doc.symbols);
+
+        // 锚点瘦身：vendor 与大文件不出调用点引用（首屏图留给项目自身代码；
+        // 宿主 20 万关联总帽下超发 = 其余文件整份进不了图，0.5.21 实测 6077 次 skip）。
+        let lean = doc.path.replace('\\', "/").contains("/vendor/")
+            || doc.text.len() > REFS_MAX_FILE_BYTES;
+        if lean {
+            map.references.clear();
+        } else {
+            // 方法键（Class#m）优先——找引用首屏的核心，再按文件顺序补满上限。
+            map.references.sort_by_key(|(key, _)| !key.contains('#'));
+            map.references.truncate(MAX_REFS_PER_FILE);
+        }
 
         // 防御性截断：先保定义，再截引用；别名单独限量。
         let overflow = map
@@ -143,6 +160,34 @@ mod tests {
         let edges = app.index(&d);
         assert!(edges.definitions.len() + edges.references.len() <= MAX_ANCHORS, "{}", edges.definitions.len() + edges.references.len());
         assert!(edges.aliases.len() <= MAX_ALIASES);
+    }
+
+    #[test]
+    fn index_diet_caps_refs_and_skips_vendor() {
+        // 引用限量 + vendor 不进引用：宿主 20 万关联总帽下这是「图能不能装下项目」的生死线。
+        let mut app = ChinesePhpDocument::default();
+        let mut text = String::from("<?php\n");
+        for i in 0..100 {
+            text.push_str(&format!("fn_{i}();\n"));
+        }
+        let mut symbols = Vec::new();
+        for i in 0..100 {
+            symbols.push(Symbol {
+                name: format!("fn_{i}"),
+                kind: "function".into(),
+                container: None,
+                range: range(1 + i as u32),
+            });
+        }
+        let d = Document { path: "/project/app.php".into(), text: text.clone(), symbols: symbols.clone() };
+        let edges = app.index(&d);
+        assert!(edges.references.len() <= MAX_REFS_PER_FILE, "{}", edges.references.len());
+        assert!(edges.definitions.len() == 100, "{}", edges.definitions.len());
+
+        let vendor = Document { path: "/project/vendor/lib.php".into(), text: text.clone(), symbols };
+        let edges = app.index(&vendor);
+        assert!(edges.references.is_empty(), "vendor 不出调用点引用：{:?}", edges.references);
+        assert_eq!(edges.definitions.len(), 100);
     }
 
     #[test]
