@@ -168,9 +168,14 @@ pub fn edges_for(text: &str, symbols: &[Symbol]) -> EdgeMap {
                     }
                 }
             }
-            // 裸调用：命名空间内函数 + 全局回退两个键（PHP 的全局回退语义）
+            // 裸调用：命名空间内函数 + 全局回退两个键（PHP 的全局回退语义）。
+            // 内置函数不进图：项目图里永远没有它们的定义（手册才是定义），
+            // 留着只占宿主 20 万关联总帽；跳内置由 LSP 瞬时完成，导航零损失。
             None => {
                 if !is_global_call(text, name_start) {
+                    return true;
+                }
+                if crate::content::docs::is_builtin(callee) {
                     return true;
                 }
                 push_ref(key_of(callee), range, &mut references);

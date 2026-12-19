@@ -68,6 +68,8 @@ pub struct ChinesePhpDocument {
     pub(crate) pending_warm: RefCell<Vec<WarmJob>>,
     /// 文档索引回填的用法反向图（`DocumentIndexer` → hover 用法段秒出）。
     pub(crate) nav: RefCell<NavStore>,
+    /// vendor 侧已发关联估计值（导航预算：vendor 封顶后归零，保用户代码的跳转弹药）。
+    pub(crate) vendor_assoc: Cell<usize>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
@@ -81,6 +83,9 @@ type ClassCache = HashMap<String, (std::time::Instant, Vec<ClassInfo>)>;
 
 /// 各类缓存的统一 TTL。
 pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 大文件降档阈值：诊断/行内提示在超过该体积时只做轻量活（导航数据不受影响）。
+pub(crate) const LARGE_FILE_BYTES: usize = 256 * 1024;
 
 /// 编辑热路径预算：进 provider 时开窗，远程查询（项目符号/读文件/全文搜索）前检查。
 /// 宿主 Limits：`edit_soft=50ms`（结果丢弃）/ `edit_hard=500ms`（调用被杀、实例重建），

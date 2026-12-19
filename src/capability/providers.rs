@@ -360,6 +360,11 @@ impl DiagnosticsProvider for ChinesePhpDocument {
         let mut out = Vec::new();
         // 弃用/移除函数警告（与注解无关，总在跑）
         out.extend(deprecated_diagnostics(doc, &file));
+        // 大文件降档：只报内置弃用（本地查表），跳过用户态解析与注解诊断——
+        // 生成/数据文件里没有可解析的用户符号，逐点入队只是噪声与后台浪费。
+        if doc.text.len() > crate::app::LARGE_FILE_BYTES {
+            return out;
+        }
         // 用户代码弃用（@deprecated docblock / #[\Deprecated] 属性）
         out.extend(self.userland_deprecated_diagnostics(doc));
         // 未知注解只在「文档或项目在用注解」时才报：

@@ -9,15 +9,19 @@ use openidea_plugin::indexing::{Document, DocumentIndexer, Edges};
 use crate::app::{ChinesePhpDocument, UsageSample};
 use crate::parse::nav_edges;
 
-/// 定义 + 引用的总上限（宿主 MAX_EDGES=4096，留出余量）。
-const MAX_ANCHORS: usize = 256;
-/// 每文件引用上限：宿主项目图关联总帽 20 万，大项目 4.5 万文件 ≈ 每文件 10 个。
-/// 超发只会把图撑爆（其余文件被整份拒绝，0.5.21 日志 6077 次 skip）。
-const MAX_REFS_PER_FILE: usize = 24;
-/// 超过该体积的文件只出定义/别名（数据大文件的调用点引用价值低、代价高）。
-const REFS_MAX_FILE_BYTES: usize = 256 * 1024;
+/// 单文件防御上限（病态文件兜底；正常文件远达不到）。
+const MAX_ANCHORS: usize = 2048;
 /// 别名上限（宿主 256）。
 const MAX_ALIASES: usize = 240;
+/// vendor 侧关联预算：小项目 vendor 全量进图；大项目 vendor 封顶后归零，
+/// 把宿主 20 万关联总帽让给用户自己的代码——**快速定位（调用点引用）优先**：
+/// 跳转靠的是引用锚点，砍引用 = 伤跳转首屏（宿主 navigation_at 按光标锚点查）。
+const VENDOR_ASSOC_BUDGET: usize = 40_000;
+/// 参与 vendor 预算判定的路径片段（Composer 依赖目录）。
+fn is_vendor_path(path: &str) -> bool {
+    let p = path.replace('\\', "/");
+    p.contains("/vendor/") || p.ends_with("/vendor")
+}
 /// 行文本展示宽度（与用法卡片一致）。
 const LINE_WIDTH: usize = 120;
 
@@ -25,16 +29,17 @@ impl DocumentIndexer for ChinesePhpDocument {
     fn index(&mut self, doc: &Document) -> Edges {
         let mut map = nav_edges::edges_for(&doc.text, &doc.symbols);
 
-        // 锚点瘦身：vendor 与大文件不出调用点引用（首屏图留给项目自身代码；
-        // 宿主 20 万关联总帽下超发 = 其余文件整份进不了图，0.5.21 实测 6077 次 skip）。
-        let lean = doc.path.replace('\\', "/").contains("/vendor/")
-            || doc.text.len() > REFS_MAX_FILE_BYTES;
-        if lean {
-            map.references.clear();
-        } else {
-            // 方法键（Class#m）优先——找引用首屏的核心，再按文件顺序补满上限。
-            map.references.sort_by_key(|(key, _)| !key.contains('#'));
-            map.references.truncate(MAX_REFS_PER_FILE);
+        // vendor 自适应预算：只影响第三方库的首屏数据，用户自己的代码永不降档
+        //（快速定位是基础功能：调用点引用 = 跳转弹药，0.5.22 起应用侧不设引用帽）。
+        if is_vendor_path(&doc.path) {
+            let own = map.definitions.len() + map.references.len() + map.aliases.len();
+            if self.vendor_assoc.get() >= VENDOR_ASSOC_BUDGET {
+                map.definitions.clear();
+                map.references.clear();
+                map.aliases.clear();
+            } else {
+                self.vendor_assoc.set(self.vendor_assoc.get().saturating_add(own));
+            }
         }
 
         // 防御性截断：先保定义，再截引用；别名单独限量。
@@ -163,31 +168,34 @@ mod tests {
     }
 
     #[test]
-    fn index_diet_caps_refs_and_skips_vendor() {
-        // 引用限量 + vendor 不进引用：宿主 20 万关联总帽下这是「图能不能装下项目」的生死线。
+    fn nav_first_diet_preserves_call_sites() {
+        // 快速定位是基础功能：跳转靠「调用点引用锚点」（宿主 navigation_at 按光标锚点查定义），
+        // 应用代码的引用一个都不能少；只剔导航零价值的内置引用，vendor 按预算自适应。
         let mut app = ChinesePhpDocument::default();
         let mut text = String::from("<?php\n");
         for i in 0..100 {
             text.push_str(&format!("fn_{i}();\n"));
         }
-        let mut symbols = Vec::new();
         for i in 0..100 {
-            symbols.push(Symbol {
-                name: format!("fn_{i}"),
-                kind: "function".into(),
-                container: None,
-                range: range(1 + i as u32),
-            });
+            text.push_str(&format!("helper_{i}(); strlen($x); array_map($f, $a);\n"));
         }
-        let d = Document { path: "/project/app.php".into(), text: text.clone(), symbols: symbols.clone() };
+        let d = Document { path: "/project/app.php".into(), text: text.clone(), symbols: Vec::new() };
         let edges = app.index(&d);
-        assert!(edges.references.len() <= MAX_REFS_PER_FILE, "{}", edges.references.len());
-        assert!(edges.definitions.len() == 100, "{}", edges.definitions.len());
+        // 200 个项目函数调用全保（跳转弹药），300 个内置调用全剔
+        assert_eq!(edges.references.len(), 200, "应用调用点引用必须全保：{}", edges.references.len());
+        assert!(edges.references.iter().all(|a| !crate::content::docs::is_builtin(a.key.rsplit('\\').next().unwrap_or(a.key.as_str()))), "{:?}", edges.references);
 
-        let vendor = Document { path: "/project/vendor/lib.php".into(), text: text.clone(), symbols };
-        let edges = app.index(&vendor);
-        assert!(edges.references.is_empty(), "vendor 不出调用点引用：{:?}", edges.references);
-        assert_eq!(edges.definitions.len(), 100);
+        // vendor 预算内正常进图；超预算后归零（用户代码的预算优先）
+        let v = Document {
+            path: "/project/vendor/lib.php".into(),
+            text: "<?php\nfunction vf() { inner(); }\n".into(),
+            symbols: Vec::new(),
+        };
+        let edges = app.index(&v);
+        assert!(!edges.definitions.is_empty() || !edges.references.is_empty(), "预算内 vendor 正常进图");
+        app.vendor_assoc.set(VENDOR_ASSOC_BUDGET);
+        let edges = app.index(&v);
+        assert!(edges.definitions.is_empty() && edges.references.is_empty() && edges.aliases.is_empty(), "超预算 vendor 归零");
     }
 
     #[test]

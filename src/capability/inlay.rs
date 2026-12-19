@@ -16,6 +16,8 @@ impl InlayHints for crate::app::ChinesePhpDocument {
         self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         if doc.text.len() > crate::app::MAX_DOCUMENT { return Vec::new(); }
+        // 大文件降档：数据/生成文件里的参数名提示是噪声，逐调用点换算也不便宜。
+        if doc.text.len() > crate::app::LARGE_FILE_BYTES { return Vec::new(); }
         // 「显示行内参数名提示」关闭时不渲染
         if !host::setting_bool(crate::app::SETTING_INLAY).unwrap_or(true) {
             return Vec::new();
