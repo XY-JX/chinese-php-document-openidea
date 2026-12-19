@@ -563,3 +563,65 @@ mod tests {
         assert!(refs(&edges).contains(&"foo"), "{:?}", edges.references);
     }
 }
+
+
+#[cfg(test)]
+mod bench {
+    //! 热路径基准（`cargo test --release bench_hot -- --ignored --nocapture`）：
+    //! 输入 D:\phpEnv\www\work\bench\*.php（真实项目大文件），测本地纯计算成本。
+    use super::*;
+    use std::time::Instant;
+
+    fn load(name: &str) -> Option<String> {
+        std::fs::read_to_string(format!(r"D:\phpEnv\www\work\bench\{name}")).ok()
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_hot_path() {
+        for name in ["bench-normal.php", "bench-geojson.php", "bench-fnsigmap.php"] {
+            let Some(text) = load(name) else {
+                println!("{name}: 输入缺失，跳过");
+                continue;
+            };
+            let n = text.len();
+            let t = Instant::now();
+            let scan = crate::parse::php_scan::scan(&text);
+            let scan_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            let t = Instant::now();
+            let edges = edges_for(&text, &[]);
+            let edges_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            let t = Instant::now();
+            let mut calls = 0u64;
+            crate::support::text::for_each_call_paren(&text, |paren| {
+                let _ = callee_name(&text, paren);
+                let _ = is_global_call(&text, paren);
+                calls += 1;
+                true
+            });
+            let walk_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            // 模拟诊断逐调用点换算 Range（LineIndex vs SDK position）
+            let t = Instant::now();
+            let ix = crate::support::text::LineIndex::new(&text);
+            let mut acc = 0u32;
+            crate::support::text::for_each_call_paren(&text, |paren| {
+                if let Some((start, name)) = callee_name(&text, paren) {
+                    let r = ix.range(&text, start, start + name.len());
+                    acc = acc.wrapping_add(r.start.line);
+                }
+                true
+            });
+            let ix_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "{name}: {n} bytes, scan {:.1}ms, edges_for {:.1}ms (defs {} refs {} aliases {}), call-walk {:.1}ms ({calls} parens), range-convert {:.1}ms",
+                scan_ms, edges_ms, edges.definitions.len(), edges.references.len(), edges.aliases.len(), walk_ms, ix_ms
+            );
+            let _ = scan;
+            let _ = acc;
+        }
+    }
+}

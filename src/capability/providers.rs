@@ -654,6 +654,9 @@ mod tests {
         assert_eq!(text1.len(), text2.len(), "复现条件：两次文本字节数相同");
         let doc1 = Document { path: "x.php".into(), language: "php".into(), version: 1, text: text1.into() };
         let doc2 = Document { path: "x.php".into(), language: "php".into(), version: 2, text: text2.into() };
+        let _ = app.code_actions(&doc1, byte_range(text1, 0, text1.len()));
+        let _ = app.code_actions(&doc2, byte_range(text2, 0, text2.len()));
+        app.warm_pending();
         let a1 = app.code_actions(&doc1, byte_range(text1, 0, text1.len()));
         let a2 = app.code_actions(&doc2, byte_range(text2, 0, text2.len()));
         assert_eq!(a1.len(), 1, "v1 应有一条导入修复");
@@ -663,6 +666,14 @@ mod tests {
         assert!(out1.contains("namespace App;\nuse Vendor\\Pkg\\Route;"), "v1：use 应在 namespace 之后：\n{out1}");
         assert!(out2.contains("namespace App {\nuse Vendor\\Pkg\\Route;"), "v2：use 应在花括号块内：\n{out2}");
         assert!(!out2.contains("namespace App \nuse"), "v2：use 不得插在 namespace 与左花括号之间：\n{out2}");
+    }
+
+    /// 编辑路径零远程的两段式：首查只入队（冷缓存），`warm_pending` 远程补齐后再查。
+    /// 直接断言首查会把「冷缓存返回空」误当成业务行为，负例尤其会假通过。
+    fn warm_then<T>(app: &mut ChinesePhpDocument, mut f: impl FnMut(&mut ChinesePhpDocument) -> T) -> T {
+        let _ = f(app);
+        app.warm_pending();
+        f(app)
     }
 
     /// 往 MockHost 种注解类（文件 + 项目符号）：`(项目相对路径, FQN)` 列表。
@@ -704,7 +715,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        let actions = warm_then(&mut app, |app| app.code_actions(&doc, byte_range(text, 0, text.len())));
         assert!(actions.is_empty(), "同名歧义时不得给导入快修：{actions:?}");
     }
 
@@ -715,7 +726,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\nuse Vendor\\Pkg\\Route;\n/** @Route */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let hits = app.definition(&doc, openidea_plugin::Position::new(2, 6));
+        let hits = warm_then(&mut app, |app| app.definition(&doc, openidea_plugin::Position::new(2, 6)));
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].path, "/project/src/Route.php", "{hits:?}");
         // 种子文件第 4 行（0 基）`class Route {}` 的名字处
@@ -730,7 +741,7 @@ mod tests {
         let text = "<?php\n/** @Ro */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         // `@Ro` 之后（第 2 行 0 基，`@` 在字符 4）
-        let items = app.completion(&doc, openidea_plugin::Position::new(1, 7), None);
+        let items = warm_then(&mut app, |app| app.completion(&doc, openidea_plugin::Position::new(1, 7), None));
         let route = items.iter().find(|i| i.label == "Route").expect("应补出 Route");
         assert_eq!(route.detail.as_deref(), Some("Vendor\\Pkg\\Route"), "{route:?}");
         assert!(!route.additional_edits.is_empty(), "应带 use 导入编辑：{route:?}");
@@ -744,7 +755,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\n/**\n * @Route\n * @\n */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let items = app.completion(&doc, openidea_plugin::Position::new(3, 4), None);
+        let items = warm_then(&mut app, |app| app.completion(&doc, openidea_plugin::Position::new(3, 4), None));
         let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(names.contains(&"Route"), "{names:?}");
     }
@@ -758,10 +769,10 @@ mod tests {
         ]);
         let mut app = ChinesePhpDocument::default();
         // 先解析 Router → 进「见过的注解」，排序应加成
-        assert!(app.class_info_cached("/project/use.php", "Router", Some("Router"), true).is_some());
+        assert!(warm_then(&mut app, |app| app.class_info_cached("/project/use.php", "Router", Some("Router"), true)).is_some());
         let text = "<?php\n/** @Ro */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let items = app.completion(&doc, openidea_plugin::Position::new(1, 7), None);
+        let items = warm_then(&mut app, |app| app.completion(&doc, openidea_plugin::Position::new(1, 7), None));
         let router = items.iter().find(|i| i.label == "Router").expect("应补出 Router");
         let route = items.iter().find(|i| i.label == "Route").expect("应补出 Route");
         let (s_router, s_route) = (router.sort_text.as_deref().unwrap_or_default(), route.sort_text.as_deref().unwrap_or_default());
@@ -816,7 +827,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\n/**\n * @Route\n * @Typo\n */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let diags = app.diagnostics(&doc);
+        let diags = warm_then(&mut app, |app| app.diagnostics(&doc));
         let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(diags.len(), 1, "{messages:?}");
         assert!(messages[0].contains("Typo"), "{messages:?}");
@@ -831,7 +842,7 @@ mod tests {
         let text = "<?php\n/** @Vendor\\Pkg\\Rou */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
         // `@Vendor\Pkg\Rou` 之后（第 2 行 0 基，`@` 在字符 4，输入到字符 19）
-        let items = app.completion(&doc, openidea_plugin::Position::new(1, 19), None);
+        let items = warm_then(&mut app, |app| app.completion(&doc, openidea_plugin::Position::new(1, 19), None));
         let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(names.contains(&"Route"), "{names:?}");
     }
@@ -864,7 +875,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
+        let actions = warm_then(&mut app, |app| app.code_actions(&doc, byte_range(text, 0, text.len())));
         assert_eq!(actions.len(), 1, "重复符号条目不得吃掉导入快修：{actions:?}");
     }
 
@@ -936,7 +947,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\n/** @\\Route */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let hits = app.definition(&doc, openidea_plugin::Position::new(1, 6));
+        let hits = warm_then(&mut app, |app| app.definition(&doc, openidea_plugin::Position::new(1, 6)));
         assert!(hits.is_empty(), "全局限定引用不得落到无关类：{hits:?}");
         let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
         assert!(actions.is_empty(), "全局限定引用不得被改写成 @Route：{actions:?}");
@@ -965,7 +976,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\nuse Vendor\\Missing\\Thing;\n/** @Thing */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let hits = app.definition(&doc, openidea_plugin::Position::new(2, 5));
+        let hits = warm_then(&mut app, |app| app.definition(&doc, openidea_plugin::Position::new(2, 5)));
         assert!(hits.is_empty(), "已导入引用不得改指同短名的无关类：{hits:?}");
         let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
         assert!(actions.is_empty(), "已导入引用不得被改写到无关类：{actions:?}");
@@ -979,7 +990,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\n/** @\\Vendor\\Pkg\\Route */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let hits = app.definition(&doc, openidea_plugin::Position::new(1, 6));
+        let hits = warm_then(&mut app, |app| app.definition(&doc, openidea_plugin::Position::new(1, 6)));
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].path, "/project/src/Route.php", "{hits:?}");
         let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
@@ -994,7 +1005,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\n/** @\\Vendor\\Route */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let diags = app.diagnostics(&doc);
+        let diags = warm_then(&mut app, |app| app.diagnostics(&doc));
         let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(diags.len(), 1, "{messages:?}");
         assert!(messages[0].contains("Vendor\\Route"), "{messages:?}");
@@ -1008,7 +1019,7 @@ mod tests {
         let mut app = ChinesePhpDocument::default();
         let text = "<?php\nnamespace App;\n/** @Route */\nclass Demo {}\n";
         let doc = Document { path: "/project/use.php".into(), language: "php".into(), version: 1, text: text.into() };
-        let hits = app.definition(&doc, openidea_plugin::Position::new(2, 5));
+        let hits = warm_then(&mut app, |app| app.definition(&doc, openidea_plugin::Position::new(2, 5)));
         assert!(hits.is_empty(), "普通类不是注解类，非限定引用不得兜底到它：{hits:?}");
         let actions = app.code_actions(&doc, byte_range(text, 0, text.len()));
         assert!(actions.is_empty(), "不得给普通类生成 Import annotation 快修：{actions:?}");
@@ -1077,7 +1088,7 @@ mod tests {
             version: 1,
             text: "<?php\nlegacySend();\noldSend();\neach($x);\n".into(),
         };
-        let diags = app.diagnostics(&doc);
+        let diags = warm_then(&mut app, |app| app.diagnostics(&doc));
         let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(diags.len(), 3, "{messages:?}");
         assert!(
@@ -1101,7 +1112,7 @@ mod tests {
             version: 1,
             text: "<?php\nGreeter::greet();\n".into(),
         };
-        let diags = app.diagnostics(&doc);
+        let diags = warm_then(&mut app, |app| app.diagnostics(&doc));
         assert_eq!(diags.len(), 1, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
         assert!(diags[0].message.contains("Greeter::greet()"), "{}", diags[0].message);
         assert!(diags[0].message.contains("用 greet2()"), "{}", diags[0].message);
@@ -1119,7 +1130,7 @@ mod tests {
             version: 1,
             text: "<?php\n$x->greet();\n".into(),
         };
-        assert!(app.diagnostics(&doc).is_empty(), "接收者解析不出时不应误报");
+        assert!(warm_then(&mut app, |app| app.diagnostics(&doc)).is_empty(), "接收者解析不出时不应误报");
     }
 
     #[test]
@@ -1134,7 +1145,7 @@ mod tests {
             version: 1,
             text: "<?php\nclass C {\n    private Greeter $g;\n    public function f() {\n        $this->g->greet();\n    }\n}\n".into(),
         };
-        let diags = app.diagnostics(&doc);
+        let diags = warm_then(&mut app, |app| app.diagnostics(&doc));
         assert_eq!(diags.len(), 1, "{:?}", diags.iter().map(|d| &d.message).collect::<Vec<_>>());
         assert!(diags[0].message.contains("Greeter::greet()"), "{}", diags[0].message);
     }
