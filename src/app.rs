@@ -832,17 +832,15 @@ impl ChinesePhpDocument {
         self.last_quick.set(Some(std::time::Instant::now()));
         let job = {
             let mut queue = self.pending_warm.borrow_mut();
-            let mut picked = None;
-            // 跳过最慢的全文搜索类（留批量通道），取最近入队的（悬停对象）
-            while let Some(job) = queue.pop() {
-                if matches!(job, WarmJob::Usages { .. }) {
+            // 只取最近一个非 Usages 任务；Usages（全文搜索）留批量通道。
+            match queue.pop() {
+                Some(job) if !matches!(job, WarmJob::Usages { .. }) => Some(job),
+                Some(job) => {
                     queue.push(job);
-                    break;
+                    None
                 }
-                picked = Some(job);
-                break;
+                None => None,
             }
-            picked
         };
         if let Some(job) = job {
             self.run_warm_job(&job);
