@@ -54,6 +54,10 @@ impl ChinesePhpDocument {
         // a) 项目符号索引卡片（含 $x-> / Foo:: 接收者消歧）。
         let preferred = receiver::receiver_before(&doc.text, word.start)
             .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
+        // 变量词不走项目符号路径（路径 b/c 专责）；也避免垃圾名字入队。
+        if crate::support::text::byte_before_dollar(&doc.text, word.start) {
+            // fall through 到 b/c
+        } else {
         // a0) 索引期预渲染的定义卡：跨文件 hover 首见即完整（零远程、零降级）。
         if language == "php" {
             let scan = self.cached_scan(doc);
@@ -66,12 +70,21 @@ impl ChinesePhpDocument {
                 ));
             }
             keys.push(crate::parse::nav_edges::class_key(&word.name, &scan));
-            if let Some(card) = self.nav.borrow().card_for_keys(&keys) {
-                return Some(card);
+            {
+                let nav = self.nav.borrow();
+                if let Some(card) = nav.card_for_keys(&keys) {
+                    return Some(card);
+                }
+                // 跨命名空间 FQN 类型提示会把接收者截成短名拼错键：唯一
+                // `#name` 后缀命中时补刀（歧义则宁缺——错类卡比空白更糟）。
+                if let Some(card) = nav.card_by_unique_suffix(&format!("#{}", word.name)) {
+                    return Some(card);
+                }
             }
         }
         if let Some(card) = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), language) {
             return Some(card);
+        }
         }
         // b) 变量 → 类型定义卡片：$this/self 所在类，或类型提示/赋值解析出的类。
         let is_variable = language != "php" || byte_before_dollar(&doc.text, word.start);
@@ -98,7 +111,6 @@ impl ChinesePhpDocument {
 
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
-        self.begin_edit_budget();
         if doc.language != "php" && !SUPPORTED_LANGUAGES.contains(&doc.language.as_str()) { return None; }
         if doc.text.len() > MAX_DOCUMENT { return None; }
         // 光标落在注解上时优先给注解卡片（比函数/符号卡片更具体）。

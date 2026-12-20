@@ -182,7 +182,6 @@ pub fn builtin_signature_help(
 
 impl LanguageFeatures for crate::app::ChinesePhpDocument {
     fn signature_help(&mut self, doc: &Document, at: Position) -> Option<SignatureHelp> {
-        self.begin_edit_budget();
         if doc.language != "php" { return None; }
         if doc.text.len() > crate::app::MAX_DOCUMENT { return None; }
         builtin_signature_help(self, doc, at)

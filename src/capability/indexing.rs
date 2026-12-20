@@ -18,6 +18,11 @@ const MAX_ALIASES: usize = 240;
 /// 把宿主 20 万关联总帽让给用户自己的代码——**快速定位（调用点引用）优先**：
 /// 跳转靠的是引用锚点，砍引用 = 伤跳转首屏（宿主 navigation_at 按光标锚点查）。
 const VENDOR_ASSOC_BUDGET: usize = 40_000;
+/// 未打开文件的每文件引用上限：20 万总帽下要给「正看的文件」留全量，
+/// 其他文件克制出引用（定义/别名照出——跳转目标不受影响）。
+const REFS_CLOSED_FILE: usize = 16;
+/// 打开中文件的每文件引用上限（跳转弹药全量保留）。
+const REFS_OPEN_FILE: usize = 256;
 /// 参与 vendor 预算判定的路径片段（Composer 依赖目录）。
 fn is_vendor_path(path: &str) -> bool {
     let p = path.replace('\\', "/");
@@ -29,6 +34,15 @@ const LINE_WIDTH: usize = 120;
 impl DocumentIndexer for ChinesePhpDocument {
     fn index(&mut self, doc: &Document) -> Edges {
         let mut map = nav_edges::edges_for(&doc.text, &doc.symbols);
+
+        // 引用预算按「是否打开」倾斜：打开中的文件全量（跳转弹药），其余克制——
+        // 0.5.24 实测：无上限的引用把 20 万总帽撑爆，排在后面的自家服务类
+        // 整份被宿主拒收（日志 code/extend/service 一整排 skip）。
+        let is_open = self.open_editor_paths().iter().any(|p| p == &doc.path);
+        let ref_cap = if is_open { REFS_OPEN_FILE } else { REFS_CLOSED_FILE };
+        if map.references.len() > ref_cap {
+            map.references.truncate(ref_cap);
+        }
 
         // vendor 自适应预算：只影响第三方库的首屏数据，用户自己的代码永不降档
         //（快速定位是基础功能：调用点引用 = 跳转弹药，0.5.22 起应用侧不设引用帽）。
@@ -103,6 +117,20 @@ impl DocumentIndexer for ChinesePhpDocument {
 }
 
 impl ChinesePhpDocument {
+    /// 打开中的编辑器路径（短 TTL）：导航预算向用户正看的文件倾斜。
+    pub(crate) fn open_editor_paths(&self) -> Vec<String> {
+        if let Some((at, paths)) = self.open_editors_cache.borrow().as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(5)
+        {
+            return paths.clone();
+        }
+        let paths: Vec<String> = host::open_editors()
+            .map(|e| e.into_iter().map(|x| x.path).collect())
+            .unwrap_or_default();
+        *self.open_editors_cache.borrow_mut() = Some((std::time::Instant::now(), paths.clone()));
+        paths
+    }
+
     /// 项目根（缓存每实例一次）：索引期渲染「来源」相对路径用。
     fn project_root_for(&self, doc_path: &str) -> String {
         if let Some(root) = self.cached_root.borrow().clone() {
@@ -247,9 +275,9 @@ mod tests {
 
     #[test]
     fn nav_first_diet_preserves_call_sites() {
-        let _mock = openidea_plugin::mock::MockHost::install();
-        // 快速定位是基础功能：跳转靠「调用点引用锚点」（宿主 navigation_at 按光标锚点查定义），
-        // 应用代码的引用一个都不能少；只剔导航零价值的内置引用，vendor 按预算自适应。
+        // 快速定位是基础功能：跳转靠「调用点引用锚点」。0.5.24 实测无上限的引用
+        // 会撑爆宿主 20 万关联总帽、自家服务类被整份拒收——预算按「是否打开」倾斜。
+        let mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
         let mut text = String::from("<?php\n");
         for i in 0..100 {
@@ -260,9 +288,18 @@ mod tests {
         }
         let d = Document { path: "/project/app.php".into(), text: text.clone(), symbols: Vec::new() };
         let edges = app.index(&d);
-        // 200 个项目函数调用全保（跳转弹药），300 个内置调用全剔
-        assert_eq!(edges.references.len(), 200, "应用调用点引用必须全保：{}", edges.references.len());
-        assert!(edges.references.iter().all(|a| !crate::content::docs::is_builtin(a.key.rsplit('\\').next().unwrap_or(a.key.as_str()))), "{:?}", edges.references);
+        // 关闭文件：引用克制（16），内置调用全剔
+        assert_eq!(edges.references.len(), REFS_CLOSED_FILE, "关闭文件引用受限：{}", edges.references.len());
+        assert!(
+            edges.references.iter().all(|a| !crate::content::docs::is_builtin(a.key.rsplit('\\').next().unwrap_or(a.key.as_str()))),
+            "{:?}",
+            edges.references
+        );
+        // 打开中文件：200 个项目调用全保（跳转弹药），300 个内置仍全剔
+        mock.open_editor("/project/app.php", "php", text.as_str(), &[]);
+        app.open_editors_cache.borrow_mut().take();
+        let edges = app.index(&d);
+        assert_eq!(edges.references.len(), 200, "打开文件调用点引用必须全保：{}", edges.references.len());
 
         // vendor 预算内正常进图；超预算后归零（用户代码的预算优先）
         let v = Document {

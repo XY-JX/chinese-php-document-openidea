@@ -62,8 +62,6 @@ pub struct ChinesePhpDocument {
     pub(crate) definition_cache: RefCell<DefinitionCache>,
     /// 弃用解析预算窗口（同用法预算：限次新 find_hits，缓存命中不计）。
     pub(crate) deprecated_budget: Cell<Option<(std::time::Instant, u32)>>,
-    /// 编辑热路径截止时刻（进 provider 时开窗 [`EDIT_BUDGET`]）；None = 非编辑调用，不设限。
-    pub(crate) edit_deadline: Cell<Option<std::time::Instant>>,
     /// 待后台预热的项目查询（编辑路径冷缓存时入队，事件里消化）。
     pub(crate) pending_warm: RefCell<Vec<WarmJob>>,
     /// 文档索引回填的用法反向图（`DocumentIndexer` → hover 用法段秒出）。
@@ -76,6 +74,8 @@ pub struct ChinesePhpDocument {
     pub(crate) last_warm: Cell<Option<std::time::Instant>>,
     /// 项目根缓存（索引期渲染「来源」相对路径用；每实例查一次）。
     pub(crate) cached_root: RefCell<Option<String>>,
+    /// 打开中编辑器缓存（导航预算倾斜用；5s 内不重查）。
+    pub(crate) open_editors_cache: RefCell<Option<(std::time::Instant, Vec<String>)>>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
@@ -93,10 +93,15 @@ pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs
 /// 大文件降档阈值：诊断/行内提示在超过该体积时只做轻量活（导航数据不受影响）。
 pub(crate) const LARGE_FILE_BYTES: usize = 256 * 1024;
 
-/// 编辑热路径预算：进 provider 时开窗，远程查询（项目符号/读文件/全文搜索）前检查。
-/// 宿主 Limits：`edit_soft=50ms`（结果丢弃）/ `edit_hard=500ms`（调用被杀、实例重建），
-/// 留出余量定 40ms——超窗就只出内置文档与缓存，不发起远程查询（l0ng-ai/openidea#11002）。
-pub(crate) const EDIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(40);
+/// 任务里的符号名（占位符判定用）。
+pub(crate) fn job_name(job: &WarmJob) -> &str {
+    match job {
+        WarmJob::Usages { name, .. }
+        | WarmJob::Definition { name, .. }
+        | WarmJob::Deprecated { name, .. }
+        | WarmJob::Classes { name, .. } => name,
+    }
+}
 
 /// 后台预热任务：编辑路径只读缓存，冷缓存项入队到这里，由 `warm_pending` 远程补齐。
 /// 这是「编辑路径零远程查询」的关键：`project.symbols`/`read_file`/`search_text`
@@ -297,6 +302,20 @@ impl NavStore {
     /// 按候选键取预渲染定义卡（第一个命中即用）。
     pub(crate) fn card_for_keys(&self, keys: &[String]) -> Option<String> {
         keys.iter().find_map(|k| self.def_cards.get(k).map(|(_, card)| card.clone()))
+    }
+
+    /// 唯一后缀命中（`#method`）才返回：跨命名空间短名拼键错位时的补刀，歧义宁缺。
+    pub(crate) fn card_by_unique_suffix(&self, suffix: &str) -> Option<String> {
+        let mut found = None;
+        for (key, (_, card)) in &self.def_cards {
+            if key.ends_with(suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(card.clone());
+            }
+        }
+        found
     }
 
     /// 全部定义的（键, 首个样例）：搜索面板按名过滤用。
@@ -707,12 +726,14 @@ impl ChinesePhpDocument {
 
     /// 源码卡片入口：词法分析给出的调用/词位 → 卡片（含项目内用法样例）。
     pub(crate) fn hover_to(&self, doc: &openidea_plugin::hover::Document, word: &call::Call, language: &str) -> Option<openidea_plugin::hover::Hover> {
-        // 冷数据不静默：卡片先出「补全中」占位，后台补齐后重新悬停即完整——
-        // 首见空白是最差的 UX 时刻，宁可出占位也不出「什么都没有」。
+        // 冷数据不静默：**仅当本符号自己**在后台队列里才出占位——
+        // 队列非空就对所有冷词弹占位是 0.5.24 的噪声源（局部变量/未知名全中招）。
         let card = match self.source_card(doc, word, language) {
             Some(card) => card,
-            None if !self.pending_warm.borrow().is_empty() => {
-                format!("`{}`\n\n⋯ 项目信息后台补全中，稍后重新悬停可见", word.name)
+            None if self.pending_warm.borrow().iter().any(|job| job_name(job) == word.name)
+                && !crate::support::text::byte_before_dollar(&doc.text, word.start) =>
+            {
+                "⋯ 项目信息后台补全中，稍后重新悬停可见".to_string()
             }
             None => return None,
         };
@@ -720,12 +741,7 @@ impl ChinesePhpDocument {
             Some(usages) => format!("{card}\n\n{usages}"),
             None => card,
         };
-        let hover_line = word.start.min(doc.text.len().saturating_sub(1));
-        let near_line = openidea_plugin::text::position(&doc.text, hover_line).line;
-        let card = match self.problems_block(&doc.path, near_line) {
-            Some(problems) => format!("{card}\n\n{problems}"),
-            None => card,
-        };
+
 
         if card.len() > MAX_MARKDOWN { return None; }
         Some(openidea_plugin::hover::Hover::new(card).range(openidea_plugin::Range {
@@ -736,16 +752,6 @@ impl ChinesePhpDocument {
 }
 
 impl ChinesePhpDocument {
-    /// 编辑热路径开窗（各 provider 入口调用）；截止前只做本地计算与缓存。
-    pub(crate) fn begin_edit_budget(&self) {
-        self.edit_deadline.set(Some(std::time::Instant::now() + EDIT_BUDGET));
-    }
-
-    /// 编辑预算是否还有余量；`None`（后台/索引调用）视为不限。
-    pub(crate) fn edit_budget_left(&self) -> bool {
-        self.edit_deadline.get().is_none_or(|deadline| std::time::Instant::now() < deadline)
-    }
-
     /// 预热入队（编辑路径冷缓存时）；同 (任务, 名字) 去重、限量 32。
     pub(crate) fn queue_warm(&self, job: WarmJob) {
         let name = match &job {
@@ -851,45 +857,6 @@ impl ChinesePhpDocument {
         refs: Vec<(String, UsageSample)>,
     ) {
         self.nav.borrow_mut().record(path, defs, refs);
-    }
-
-    /// 本文件问题段（IDE Problems 视图）：预算内才查，**只留光标行附近**的 3 条——
-    /// 大项目里把全文件 ERROR 都贴进卡片是噪声（0.5.24 用户反馈）。
-    pub(crate) fn problems_block(&self, doc_path: &str, near_line: u32) -> Option<String> {
-        if !self.edit_budget_left() {
-            return None;
-        }
-        let files = host::problems(Some(doc_path)).ok()?;
-        let mut rows = Vec::new();
-        for file in &files {
-            for d in file
-                .diagnostics
-                .iter()
-                .filter(|d| d.range.start.line.abs_diff(near_line) <= 2)
-                .take(3)
-            {
-                let icon = match d.severity {
-                    openidea_plugin::Severity::Error => "❌",
-                    openidea_plugin::Severity::Warning => "⚠️",
-                    _ => "ℹ️",
-                };
-                let message = d.message.lines().next().unwrap_or_default().replace('`', "'");
-                let message: String = message.chars().take(100).collect();
-                let line_no = d.range.start.line + 1;
-                rows.push(format!(
-                    "- {} [L{}]({}#L{}): {}",
-                    icon,
-                    line_no,
-                    crate::support::text::file_uri(doc_path),
-                    line_no,
-                    message
-                ));
-            }
-        }
-        if rows.is_empty() {
-            return None;
-        }
-        Some(format!("### 本文件问题\n\n{}", rows.join("\n")))
     }
 
     /// 图优先的用法样例（转成卡片行结构；相对路径按项目根算）。
@@ -1310,20 +1277,6 @@ mod tests {
         let word = crate::parse::call::Call { name: "my_helper".into(), start: 7, end: 16 };
         let hover = app.hover_to(&doc, &word, "php").expect("应有卡片");
         assert!(hover.markdown.contains("后台补全中"), "{}", hover.markdown);
-        drop(mock);
-    }
-
-    #[test]
-    fn problems_rows_link_to_line() {
-        use openidea_plugin::mock::MockHost;
-        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
-        mock.add_file("a.php", "<?php\n");
-        let app = ChinesePhpDocument::default();
-        // Problems 视图为空时无段；有条目时行内必须是可点的行号链接
-        let block = app.problems_block("/project/a.php", 1);
-        if let Some(block) = block {
-            assert!(block.contains("]("), "{block}");
-        }
         drop(mock);
     }
 

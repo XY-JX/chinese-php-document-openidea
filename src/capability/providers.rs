@@ -285,7 +285,6 @@ impl ChinesePhpDocument {
 
 impl Providers for ChinesePhpDocument {
     fn completion(&mut self, doc: &Document, at: openidea_plugin::Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
-        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = self.cached_scan(doc);
@@ -299,7 +298,6 @@ impl Providers for ChinesePhpDocument {
     }
 
     fn definition(&mut self, doc: &Document, at: openidea_plugin::Position) -> Vec<Location> {
-        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = self.cached_scan(doc);
@@ -319,7 +317,6 @@ impl Providers for ChinesePhpDocument {
     }
 
     fn code_actions(&mut self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
-        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let file = self.cached_scan(doc);
         let mut actions = self.deprecated_rename_actions(doc, &file, selection);
@@ -354,7 +351,6 @@ impl Providers for ChinesePhpDocument {
 
 impl DiagnosticsProvider for ChinesePhpDocument {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
-        self.begin_edit_budget();
         if doc.language != "php" { return Vec::new(); }
         let file = self.cached_scan(doc);
         let mut out = Vec::new();
