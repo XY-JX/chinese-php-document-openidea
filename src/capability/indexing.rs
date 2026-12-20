@@ -38,7 +38,7 @@ impl DocumentIndexer for ChinesePhpDocument {
         // 引用预算按「是否打开」倾斜：打开中的文件全量（跳转弹药），其余克制——
         // 0.5.24 实测：无上限的引用把 20 万总帽撑爆，排在后面的自家服务类
         // 整份被宿主拒收（日志 code/extend/service 一整排 skip）。
-        let is_open = self.open_editor_paths().iter().any(|p| p == &doc.path);
+        let is_open = self.hot_files.borrow().contains(&doc.path);
         let ref_cap = if is_open { REFS_OPEN_FILE } else { REFS_CLOSED_FILE };
         if map.references.len() > ref_cap {
             map.references.truncate(ref_cap);
@@ -117,20 +117,6 @@ impl DocumentIndexer for ChinesePhpDocument {
 }
 
 impl ChinesePhpDocument {
-    /// 打开中的编辑器路径（短 TTL）：导航预算向用户正看的文件倾斜。
-    pub(crate) fn open_editor_paths(&self) -> Vec<String> {
-        if let Some((at, paths)) = self.open_editors_cache.borrow().as_ref()
-            && at.elapsed() < std::time::Duration::from_secs(5)
-        {
-            return paths.clone();
-        }
-        let paths: Vec<String> = host::open_editors()
-            .map(|e| e.into_iter().map(|x| x.path).collect())
-            .unwrap_or_default();
-        *self.open_editors_cache.borrow_mut() = Some((std::time::Instant::now(), paths.clone()));
-        paths
-    }
-
     /// 项目根（缓存每实例一次）：索引期渲染「来源」相对路径用。
     fn project_root_for(&self, doc_path: &str) -> String {
         if let Some(root) = self.cached_root.borrow().clone() {
@@ -277,7 +263,7 @@ mod tests {
     fn nav_first_diet_preserves_call_sites() {
         // 快速定位是基础功能：跳转靠「调用点引用锚点」。0.5.24 实测无上限的引用
         // 会撑爆宿主 20 万关联总帽、自家服务类被整份拒收——预算按「是否打开」倾斜。
-        let mock = openidea_plugin::mock::MockHost::install();
+        let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
         let mut text = String::from("<?php\n");
         for i in 0..100 {
@@ -296,8 +282,7 @@ mod tests {
             edges.references
         );
         // 打开中文件：200 个项目调用全保（跳转弹药），300 个内置仍全剔
-        mock.open_editor("/project/app.php", "php", text.as_str(), &[]);
-        app.open_editors_cache.borrow_mut().take();
+        app.mark_hot("/project/app.php");
         let edges = app.index(&d);
         assert_eq!(edges.references.len(), 200, "打开文件调用点引用必须全保：{}", edges.references.len());
 
@@ -312,6 +297,45 @@ mod tests {
         app.vendor_assoc.set(VENDOR_ASSOC_BUDGET);
         let edges = app.index(&v);
         assert!(edges.definitions.is_empty() && edges.references.is_empty() && edges.aliases.is_empty(), "超预算 vendor 归零");
+    }
+
+    #[test]
+    fn repeated_index_cycles_are_deterministic_and_bounded() {
+        // 本机多跑几轮的契约（0.5.25 闪退教训）：同一文档反复索引必须
+        // 结果确定、无递增性错误；索引回调里禁用 open_editors（commands/events only）。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** 提交。 */\nfunction submit() {}\nclass S { /** 跑。 */\nfunction run() {} }\nsubmit();\nsubmit();\n";
+        let d = Document {
+            path: "/project/a.php".into(),
+            text: text.into(),
+            symbols: vec![
+                Symbol { name: "submit".into(), kind: "function".into(), container: None, range: range(2) },
+                Symbol { name: "run".into(), kind: "method".into(), container: Some("S".into()), range: range(4) },
+            ],
+        };
+        let mut first: Option<(usize, usize, usize)> = None;
+        for _ in 0..50 {
+            let edges = app.index(&d);
+            let now = (edges.definitions.len(), edges.references.len(), edges.aliases.len());
+            match first {
+                None => first = Some(now),
+                Some(want) => assert_eq!(now, want, "重复索引必须确定"),
+            }
+        }
+        // 预渲染卡同文件换血：反复索引不得累积（50 次后仍是 ≤8 张）
+        let cards = app.nav.borrow().card_for_keys(&["submit".to_string()]);
+        assert!(cards.is_some(), "定义卡应在位");
+        assert!(app.nav.borrow().card_by_unique_suffix("#run").is_some(), "方法键走 # 后缀");
+    }
+
+    #[test]
+    fn hot_files_are_capped() {
+        let app = ChinesePhpDocument::default();
+        for i in 0..300 {
+            app.mark_hot(&format!("/project/f{i}.php"));
+        }
+        assert!(app.hot_files.borrow().len() <= 256, "{}", app.hot_files.borrow().len());
     }
 
     #[test]

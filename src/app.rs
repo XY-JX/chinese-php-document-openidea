@@ -74,8 +74,10 @@ pub struct ChinesePhpDocument {
     pub(crate) last_warm: Cell<Option<std::time::Instant>>,
     /// 项目根缓存（索引期渲染「来源」相对路径用；每实例查一次）。
     pub(crate) cached_root: RefCell<Option<String>>,
-    /// 打开中编辑器缓存（导航预算倾斜用；5s 内不重查）。
-    pub(crate) open_editors_cache: RefCell<Option<(std::time::Instant, Vec<String>)>>,
+    /// 热文件集（用户正在看/最近编辑过的路径）：导航预算向它们倾斜。
+    /// **不**用 host::open_editors——该 API 仅限 commands/events 上下文，
+    /// 在索引回调里调用会把宿主打崩（0.5.25 闪退根因，0xc0000005）。
+    pub(crate) hot_files: RefCell<std::collections::HashSet<String>>,
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
@@ -92,16 +94,6 @@ pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs
 
 /// 大文件降档阈值：诊断/行内提示在超过该体积时只做轻量活（导航数据不受影响）。
 pub(crate) const LARGE_FILE_BYTES: usize = 256 * 1024;
-
-/// 任务里的符号名（占位符判定用）。
-pub(crate) fn job_name(job: &WarmJob) -> &str {
-    match job {
-        WarmJob::Usages { name, .. }
-        | WarmJob::Definition { name, .. }
-        | WarmJob::Deprecated { name, .. }
-        | WarmJob::Classes { name, .. } => name,
-    }
-}
 
 /// 后台预热任务：编辑路径只读缓存，冷缓存项入队到这里，由 `warm_pending` 远程补齐。
 /// 这是「编辑路径零远程查询」的关键：`project.symbols`/`read_file`/`search_text`
@@ -371,7 +363,16 @@ fn text_fingerprint(text: &str) -> u64 {
 
 impl ChinesePhpDocument {
     /// 取文档的扫描结果（带缓存）：文档版本与文本指纹都相同才复用。
+    pub(crate) fn mark_hot(&self, path: &str) {
+        let mut hot = self.hot_files.borrow_mut();
+        if hot.len() >= 256 {
+            hot.clear();
+        }
+        hot.insert(path.to_string());
+    }
+
     pub(crate) fn cached_scan(&self, doc: &openidea_plugin::hover::Document) -> crate::parse::php_scan::PhpScan {
+        self.mark_hot(&doc.path);
         use std::ops::Deref;
         let fingerprint = text_fingerprint(&doc.text);
         {
@@ -726,17 +727,8 @@ impl ChinesePhpDocument {
 
     /// 源码卡片入口：词法分析给出的调用/词位 → 卡片（含项目内用法样例）。
     pub(crate) fn hover_to(&self, doc: &openidea_plugin::hover::Document, word: &call::Call, language: &str) -> Option<openidea_plugin::hover::Hover> {
-        // 冷数据不静默：**仅当本符号自己**在后台队列里才出占位——
-        // 队列非空就对所有冷词弹占位是 0.5.24 的噪声源（局部变量/未知名全中招）。
-        let card = match self.source_card(doc, word, language) {
-            Some(card) => card,
-            None if self.pending_warm.borrow().iter().any(|job| job_name(job) == word.name)
-                && !crate::support::text::byte_before_dollar(&doc.text, word.start) =>
-            {
-                "⋯ 项目信息后台补全中，稍后重新悬停可见".to_string()
-            }
-            None => return None,
-        };
+        // 冷数据静默降级（下一悬停补全）：占位符两次用户测试均判噪声，撤除。
+        let card = self.source_card(doc, word, language)?;
         let card = match self.usages_cached(&doc.path, &word.name) {
             Some(usages) => format!("{card}\n\n{usages}"),
             None => card,
@@ -797,8 +789,8 @@ impl ChinesePhpDocument {
         if jobs.is_empty() {
             return;
         }
-        // 打开中的编辑器优先（用户眼前的卡片先补上）。
-        let open: Vec<String> = host::open_editors().map(|editors| editors.into_iter().map(|e| e.path).collect()).unwrap_or_default();
+        // 热文件优先（用户眼前的卡片先补上）。
+        let hot = self.hot_files.borrow().clone();
         let mut jobs = jobs;
         jobs.sort_by_key(|job| {
             let path = match job {
@@ -807,7 +799,7 @@ impl ChinesePhpDocument {
                 | WarmJob::Deprecated { doc_path, .. }
                 | WarmJob::Classes { doc_path, .. } => doc_path.as_str(),
             };
-            !open.iter().any(|o| o == path)
+            !hot.contains(path)
         });
         let task = host::begin_task("PHP 文档：预热项目解析", true);
         for (done, job) in jobs.iter().enumerate() {
@@ -1263,7 +1255,8 @@ mod tests {
     }
 
     #[test]
-    fn hover_says_warming_when_background_pending() {
+    fn cold_hover_is_silent_not_placeholder() {
+        // 占位符两次用户测试均判噪声：冷悬停静默返回 None（下一悬停补全）。
         use openidea_plugin::hover::Document as HoverDoc;
         use openidea_plugin::mock::MockHost;
         let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
@@ -1275,8 +1268,7 @@ mod tests {
             text: "<?php\nmy_helper(1);\n".into(),
         };
         let word = crate::parse::call::Call { name: "my_helper".into(), start: 7, end: 16 };
-        let hover = app.hover_to(&doc, &word, "php").expect("应有卡片");
-        assert!(hover.markdown.contains("后台补全中"), "{}", hover.markdown);
+        assert!(app.hover_to(&doc, &word, "php").is_none(), "冷悬停不得弹占位");
         drop(mock);
     }
 
