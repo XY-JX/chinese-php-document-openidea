@@ -350,9 +350,9 @@ impl Providers for ChinesePhpDocument {
     }
 }
 
-impl DiagnosticsProvider for ChinesePhpDocument {
-    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
-        if doc.language != "php" { return Vec::new(); }
+impl ChinesePhpDocument {
+    /// 诊断重算（去抖未命中时）：结果依赖暖缓存，预热写缓存后去抖表会被清空。
+    fn compute_diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
         let file = self.cached_scan(doc);
         let mut out = Vec::new();
         // 弃用/移除函数警告（与注解无关，总在跑）
@@ -402,6 +402,19 @@ impl DiagnosticsProvider for ChinesePhpDocument {
                 );
             }
         }
+        out
+    }
+}
+
+impl DiagnosticsProvider for ChinesePhpDocument {
+    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        if doc.language != "php" { return Vec::new(); }
+        // 输入去抖（VSCode 做法）：同版本短路 + 300ms 键入爆发期回缓存，键入风暴不再重算。
+        if let Some(hit) = self.diag_debounced(&doc.path, doc.version) {
+            return hit;
+        }
+        let out = self.compute_diagnostics(doc);
+        self.diag_remember(&doc.path, doc.version, &out);
         out
     }
 }
@@ -1311,7 +1324,7 @@ mbereg($p);\n";
                 }
             }
             let doc = Document {
-                path: "/project/fuzz.php".into(),
+                path: format!("/project/fuzz-{round}.php"),
                 language: "php".into(),
                 version: round as u64,
                 text: text.clone(),

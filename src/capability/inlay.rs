@@ -21,6 +21,10 @@ impl InlayHints for crate::app::ChinesePhpDocument {
         if !host::setting_bool(crate::app::SETTING_INLAY).unwrap_or(true) {
             return Vec::new();
         }
+        // 输入去抖：同版本同视窗短路 + 250ms 键入爆发期回缓存；滚动换视窗立即重算。
+        if let Some(hit) = self.inlay_debounced(&doc.path, doc.version, range) {
+            return hit;
+        }
         let start = text::offset(&doc.text, range.start).unwrap_or(0);
         let end = text::offset(&doc.text, range.end).unwrap_or(doc.text.len());
         let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
@@ -41,6 +45,7 @@ impl InlayHints for crate::app::ChinesePhpDocument {
             }
             true
         });
+        self.inlay_remember(&doc.path, doc.version, range, &hints);
         hints
     }
 }

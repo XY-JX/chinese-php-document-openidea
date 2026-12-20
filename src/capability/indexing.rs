@@ -101,6 +101,10 @@ impl DocumentIndexer for ChinesePhpDocument {
             .collect();
         self.record_nav(&doc.path, defs, refs);
         self.record_def_cards(doc);
+        // 状态栏透明化：索引进度计数（status_sync 1s 节流，回调内至多每秒一次 UI 写）。
+        self.indexed_docs.set(self.indexed_docs.get().wrapping_add(1));
+        self.last_index_at.set(Some(std::time::Instant::now()));
+        self.status_sync(false);
 
         let to_anchor = |(key, range): (String, openidea_plugin::Range)| openidea_plugin::indexing::Anchor { key, range };
         Edges {

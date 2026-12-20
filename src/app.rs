@@ -69,6 +69,17 @@ pub struct ChinesePhpDocument {
     pub(crate) vendor_assoc: Cell<usize>,
     /// 首启引导已发（实例级；storage 可用时跨实例持久）。
     pub(crate) welcome_shown: Cell<bool>,
+    /// 索引活动（状态栏透明化）：计数与最近一次 index 时刻。
+    pub(crate) indexed_docs: Cell<u64>,
+    pub(crate) last_index_at: Cell<Option<std::time::Instant>>,
+    /// 状态栏节流。
+    pub(crate) last_status: Cell<Option<std::time::Instant>>,
+    /// 诊断去抖（VSCode 同款：键入爆发期 300ms 内回缓存，不做重算）。
+    pub(crate) diag_debounce: RefCell<DiagDebounce>,
+    /// 行内提示去抖（250ms）：(时刻, 版本, 视窗, 提示)——同视窗才命中，滚动立即重算。
+    pub(crate) inlay_debounce: RefCell<InlayDebounce>,
+    /// 持久化卡片距上次落盘时刻（≥5 分钟才再写，storage 不做无谓抖动）。
+    pub(crate) last_cards_save: Cell<Option<std::time::Instant>>,
     /// 上次预热时刻（冷却：大项目上不能每开一个文件就跑一遍全量预热）。
     pub(crate) last_warm: Cell<Option<std::time::Instant>>,
     /// 上次快暖时刻（光标停稳触发；3s 微冷却）。
@@ -93,6 +104,10 @@ type TtlCache = HashMap<String, (std::time::Instant, Option<String>)>;
 type DefinitionCache = HashMap<String, (std::time::Instant, Option<crate::parse::source_docs::Definition>)>;
 /// 类解析缓存槽：键（路径\0小写短名）→ (构建时间, 同名类候选)。
 type ClassCache = HashMap<String, (std::time::Instant, Vec<ClassInfo>)>;
+/// 诊断去抖槽：路径 → (时刻, 文档版本, 结果)。
+type DiagDebounce = HashMap<String, (std::time::Instant, u64, Vec<openidea_plugin::Diagnostic>)>;
+/// 行内去抖槽：路径 → (时刻, 文档版本, 视窗, 提示)。
+type InlayDebounce = HashMap<String, (std::time::Instant, u64, openidea_plugin::Range, Vec<openidea_plugin::inlay_hints::InlayHint>)>;
 
 /// 各类缓存的统一 TTL。
 pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -328,6 +343,27 @@ impl NavStore {
         found
     }
 
+    /// 导出定义卡（键, 定义文件, 卡片）：持久化用，按键排序保证落盘稳定。
+    pub(crate) fn export_cards(&self) -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = self
+            .def_cards
+            .iter()
+            .map(|(key, (owner, card))| (key.clone(), owner.clone(), card.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// 恢复持久化定义卡（重启后首悬即热）；沿用收录上限防内存膨胀。
+    pub(crate) fn restore_cards(&mut self, cards: Vec<(String, String, String)>) {
+        for (key, owner, card) in cards {
+            if self.def_cards.len() >= 2048 {
+                break;
+            }
+            self.def_cards.insert(key, (owner, card));
+        }
+    }
+
     /// 全部定义的（键, 首个样例）：搜索面板按名过滤用。
     pub(crate) fn defs_all(&self) -> Vec<(String, UsageSample)> {
         self.defs
@@ -402,6 +438,113 @@ impl ChinesePhpDocument {
         }
         cache.insert(key, (std::time::Instant::now(), hits.clone()));
         hits
+    }
+
+    /// 状态栏同步（1s 节流）：索引/补全进度透明化——「索引没好前底部要有个交代」。
+    /// 同一条目三态：索引中（计数）→ 补全中（队列）→ 就绪（中译覆盖率）。
+    pub(crate) fn status_sync(&self, force: bool) {
+        let now = std::time::Instant::now();
+        if !force
+            && let Some(last) = self.last_status.get()
+            && last.elapsed() < std::time::Duration::from_secs(1)
+        {
+            return;
+        }
+        self.last_status.set(Some(now));
+        let indexing = self
+            .last_index_at
+            .get()
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
+        let queued = self.pending_warm.borrow().len();
+        let (text, tooltip) = if indexing {
+            let n = self.indexed_docs.get();
+            (
+                format!("索引中… {n} 份"),
+                format!("正在解析项目 PHP 文件（已 {n} 份）。此期间悬停到的冷数据会在后台补齐，稍后重新悬停即完整。"),
+            )
+        } else if queued > 0 {
+            (
+                format!("补全中… {queued} 项"),
+                "后台正在补齐悬停数据（每批让出线程，不挡编辑）。稍后重新悬停即完整。".to_string(),
+            )
+        } else {
+            let total = crate::content::docs::BUILTIN_NAMES.len();
+            let translated = crate::content::docs::translated_count();
+            let pct = translated.saturating_mul(100).checked_div(total).unwrap_or(0);
+            (
+                format!("中译 {pct}%"),
+                format!("PHP 内置文档：{translated}/{total} 已翻译为中文"),
+            )
+        };
+        host::set_status_item(
+            "php-doc-coverage",
+            &StatusItem { text, tooltip: Some(tooltip), command: None },
+        );
+    }
+
+    /// 诊断去抖命中：同版本短路 + 键入爆发期 300ms 内回缓存（VSCode 做法）。
+    /// 预热写缓存时 `run_warm_job` 清表——结果随暖数据变准，不锁死冷结果。
+    pub(crate) fn diag_debounced(&self, path: &str, version: u64) -> Option<Vec<openidea_plugin::Diagnostic>> {
+        let cache = self.diag_debounce.borrow();
+        let (at, ver, out) = cache.get(path)?;
+        if *ver == version || at.elapsed() < std::time::Duration::from_millis(300) {
+            Some(out.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn diag_remember(&self, path: &str, version: u64, out: &[openidea_plugin::Diagnostic]) {
+        let mut cache = self.diag_debounce.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), (std::time::Instant::now(), version, out.to_vec()));
+    }
+
+    /// 行内去抖命中：同版本**同视窗**短路 + 250ms 爆发期回缓存；滚动换视窗立即重算。
+    pub(crate) fn inlay_debounced(
+        &self,
+        path: &str,
+        version: u64,
+        range: openidea_plugin::Range,
+    ) -> Option<Vec<openidea_plugin::inlay_hints::InlayHint>> {
+        let cache = self.inlay_debounce.borrow();
+        let (at, ver, cached_range, out) = cache.get(path)?;
+        if *cached_range == range && (*ver == version || at.elapsed() < std::time::Duration::from_millis(250)) {
+            Some(out.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn inlay_remember(
+        &self,
+        path: &str,
+        version: u64,
+        range: openidea_plugin::Range,
+        out: &[openidea_plugin::inlay_hints::InlayHint],
+    ) {
+        let mut cache = self.inlay_debounce.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), (std::time::Instant::now(), version, range, out.to_vec()));
+    }
+
+    /// 定义卡落盘（≥5 分钟节流）：重启后首悬即热；丢了由预热自愈，不做无谓抖动。
+    pub(crate) fn maybe_save_cards(&self) {
+        if let Some(last) = self.last_cards_save.get()
+            && last.elapsed() < std::time::Duration::from_secs(300)
+        {
+            return;
+        }
+        let cards = self.nav.borrow().export_cards();
+        if cards.is_empty() {
+            return;
+        }
+        self.last_cards_save.set(Some(std::time::Instant::now()));
+        save_nav_cards(&cards);
     }
 
     pub(crate) fn mark_hot(&self, path: &str) {
@@ -864,11 +1007,15 @@ impl ChinesePhpDocument {
         }
         if self.pending_warm.borrow().is_empty() {
             save_nav_counts(&self.nav.borrow().export_counts());
+            self.maybe_save_cards();
         }
     }
 
     /// 跑一个预热任务（后台通道专用；热路径禁入）。
     fn run_warm_job(&mut self, job: &WarmJob) {
+        // 预热写缓存后，去抖缓存的结果已过期（弃用标记/类解析都会变）。
+        self.diag_debounce.borrow_mut().clear();
+        self.inlay_debounce.borrow_mut().clear();
         match job {
             WarmJob::Usages { doc_path, name } => {
                 let key = name.to_ascii_lowercase();
@@ -950,9 +1097,13 @@ impl Plugin for ChinesePhpDocument {
         host::subscribe(EventKind::FileSaved)?;
         host::subscribe(EventKind::FilesChanged)?;
         host::subscribe(EventKind::CaretMoved)?;
+        // 打开文件即快暖：悬停前先把定义卡补热（LIFO 1 任务/轮，3s 微冷却）。
+        host::subscribe(EventKind::FileOpened)?;
         let _ = host::subscribe_paths("file-saved", &["**/*.php"]);
         // 实例重建后恢复用法计数（只影响展示；行样例由重索引/预热自愈）。
         self.nav.borrow_mut().seed_persisted(load_nav_counts());
+        // 重启即热：恢复上次落盘的定义卡（代数不符时 load 已整批丢弃）。
+        self.nav.borrow_mut().restore_cards(load_nav_cards());
         // 首次激活轻量引导：把藏着的三件套点一下名（实例一次；storage 可用则跨实例只弹一次）。
         if !self.welcome_shown.get() && host::storage::get("welcome-v0").ok().flatten().is_none() {
             self.welcome_shown.set(true);
@@ -964,7 +1115,7 @@ impl Plugin for ChinesePhpDocument {
             );
         }
         sync_all(None);
-        set_coverage_status();
+        self.status_sync(true);
         Ok(())
     }
 
@@ -976,7 +1127,13 @@ impl Plugin for ChinesePhpDocument {
                     self.hide_lsp.set(None);
                     self.source_cache.borrow_mut().clear();
                     self.parse_cache.borrow_mut().take();
+                    self.diag_debounce.borrow_mut().clear();
+                    self.inlay_debounce.borrow_mut().clear();
                     sync_all(Some(ctx));
+                }
+                Event::FileOpened(path) => {
+                    self.mark_hot(path);
+                    self.warm_quick();
                 }
                 Event::FileSaved(_) | Event::FilesChanged(_) => warm = true,
                 Event::Other { kind, data } if kind == "caret-moved" => {
@@ -990,6 +1147,8 @@ impl Plugin for ChinesePhpDocument {
                     self.definition_cache.borrow_mut().clear();
                     self.source_cache.borrow_mut().clear();
                     self.class_cache.borrow_mut().clear();
+                    self.diag_debounce.borrow_mut().clear();
+                    self.inlay_debounce.borrow_mut().clear();
                 }
                 _ => {}
             }
@@ -998,6 +1157,8 @@ impl Plugin for ChinesePhpDocument {
         if warm {
             self.warm_pending();
         }
+        self.status_sync(false);
+        self.maybe_save_cards();
     }
 
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -1080,6 +1241,100 @@ fn load_nav_counts() -> std::collections::HashMap<String, usize> {
         {
             out.insert(name.to_ascii_lowercase(), count);
         }
+    }
+    out
+}
+
+/// 定义卡持久化：帧格式 `\u{2}键\u{3}定义文件\u{3}卡片`，64KB 分块 + meta 头（代数一致性）。
+const NAV_CARDS_META_KEY: &str = "nav-cards-meta";
+const NAV_CARDS_PREFIX: &str = "nav-cards-";
+const NAV_CARDS_CHUNK: usize = 64 * 1024;
+/// 单卡落盘上限与总预算：超预算丢卡（预热自愈），storage 不做无谓膨胀。
+const NAV_CARD_MAX: usize = 32 * 1024;
+const NAV_CARDS_BUDGET: usize = 2 * 1024 * 1024;
+
+/// 把定义卡写入持久化存储（帧 + 64KB 分块）；先清旧块防残块错拼。
+fn save_nav_cards(cards: &[(String, String, String)]) {
+    let mut frames: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (key, owner, card) in cards {
+        let clipped;
+        let mut body = card.as_str();
+        if body.len() > NAV_CARD_MAX {
+            let mut cut = NAV_CARD_MAX;
+            while cut > 0 && !body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            clipped = format!("{}\n\n…（落盘截断）", &body[..cut]);
+            body = &clipped;
+        }
+        let frame = format!("\u{2}{key}\u{3}{owner}\u{3}{body}");
+        if used + frame.len() > NAV_CARDS_BUDGET {
+            break;
+        }
+        used += frame.len();
+        frames.push(frame);
+    }
+    if let Ok(keys) = host::storage::keys(NAV_CARDS_PREFIX) {
+        for key in keys {
+            let _ = host::storage::delete(&key);
+        }
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for frame in frames {
+        if !cur.is_empty() && cur.len() + frame.len() > NAV_CARDS_CHUNK {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(&frame);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    for (i, chunk) in chunks.iter().enumerate() {
+        let _ = host::storage::set(&format!("{NAV_CARDS_PREFIX}{i}"), chunk);
+    }
+    let _ = host::storage::set(
+        NAV_CARDS_META_KEY,
+        &format!("v1 {}\n{}", project_generation_tag(), chunks.len()),
+    );
+}
+
+/// 读取持久化定义卡；代数不符或格式不对则整批丢弃（宁缺勿错拼）。
+fn load_nav_cards() -> Vec<(String, String, String)> {
+    let Ok(Some(meta)) = host::storage::get(NAV_CARDS_META_KEY) else {
+        return Vec::new();
+    };
+    let mut lines = meta.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let Some(tag) = header.strip_prefix("v1 ") else {
+        return Vec::new();
+    };
+    if tag.trim().parse::<u64>().ok() != Some(project_generation_tag()) {
+        return Vec::new();
+    }
+    let chunks: usize = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let mut body = String::new();
+    for i in 0..chunks {
+        if let Ok(Some(chunk)) = host::storage::get(&format!("{NAV_CARDS_PREFIX}{i}")) {
+            body.push_str(&chunk);
+        }
+    }
+    let mut out = Vec::new();
+    for part in body.split('\u{2}') {
+        if part.is_empty() {
+            continue;
+        }
+        let mut fields = part.splitn(3, '\u{3}');
+        let (Some(key), Some(owner), Some(card)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        out.push((key.to_string(), owner.to_string(), card.to_string()));
     }
     out
 }
@@ -1170,20 +1425,6 @@ fn sync_all(ctx: Option<&Invocation>) {
     }
 }
 
-/// 状态栏显示内置函数文档翻译覆盖率。
-fn set_coverage_status() {
-    let total = crate::content::docs::BUILTIN_NAMES.len();
-    let translated = crate::content::docs::translated_count();
-    let pct = translated.saturating_mul(100).checked_div(total).unwrap_or(0);
-    host::set_status_item(
-        "php-doc-coverage",
-        &StatusItem {
-            text: format!("中译 {pct}%"),
-            tooltip: Some(format!("PHP 内置函数文档：{translated}/{total} 已翻译为中文")),
-            command: None,
-        },
-    );
-}
 
 #[cfg(test)]
 mod tests {
@@ -1430,5 +1671,162 @@ mod tests {
         assert_eq!(app.nav.borrow().count_for_name("k"), 2, "旧文件贡献必须先失效");
         let rows = app.nav.borrow().samples_for_name("k", 24);
         assert!(rows.iter().all(|s| s.line_no != 1), "{rows:?}");
+    }
+
+    #[test]
+    fn status_bar_three_states() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        let app = ChinesePhpDocument::default();
+        // 索引中：计数在走
+        app.indexed_docs.set(12);
+        app.last_index_at.set(Some(std::time::Instant::now()));
+        app.status_sync(true);
+        let item = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
+        assert!(item.contains("索引中") && item.contains("12"), "{item}");
+        // 补全中：索引停摆但预热队列有余量
+        app.last_index_at.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(30)));
+        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "f".into() });
+        app.status_sync(true);
+        let item = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
+        assert!(item.contains("补全中") && item.contains("1"), "{item}");
+        // 就绪：回中译覆盖率
+        app.pending_warm.borrow_mut().clear();
+        app.status_sync(true);
+        let item = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
+        assert!(item.contains("中译"), "{item}");
+    }
+
+    #[test]
+    fn status_sync_throttles_one_second() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        let app = ChinesePhpDocument::default();
+        app.indexed_docs.set(1);
+        app.last_index_at.set(Some(std::time::Instant::now()));
+        app.status_sync(false);
+        let first = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
+        app.indexed_docs.set(99);
+        app.status_sync(false);
+        let second = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
+        assert_eq!(first, second, "1s 节流期内不得重绘");
+        app.status_sync(true);
+        let third = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
+        assert!(third.contains("99"), "force 绕过节流：{third}");
+    }
+
+    #[test]
+    fn diag_debounce_hits_cache_then_expires() {
+        // 同版本短路：第二次直接回缓存（同一 Vec，连指针级都可比内容）
+        let app = ChinesePhpDocument::default();
+        let v1 = vec![
+            openidea_plugin::Diagnostic::new(
+                openidea_plugin::Range { start: openidea_plugin::Position::new(0, 0), end: openidea_plugin::Position::new(0, 1) },
+                openidea_plugin::Severity::Warning,
+                "x",
+            ),
+        ];
+        app.diag_remember("/project/a.php", 1, &v1);
+        assert_eq!(app.diag_debounced("/project/a.php", 1), Some(v1.clone()), "同版本短路");
+        assert_eq!(app.diag_debounced("/project/a.php", 2), Some(v1.clone()), "300ms 爆发期回缓存");
+        // 越过窗口 + 换版本 → 未命中（时间无法快进，这里验证「版本不同且需窗口」的另一支：清表后必未命中）
+        app.diag_debounce.borrow_mut().clear();
+        assert_eq!(app.diag_debounced("/project/a.php", 1), None);
+    }
+
+    #[test]
+    fn inlay_debounce_same_viewport_only() {
+        let app = ChinesePhpDocument::default();
+        let full = openidea_plugin::Range { start: openidea_plugin::Position::new(0, 0), end: openidea_plugin::Position::new(2, 0) };
+        let scrolled = openidea_plugin::Range { start: openidea_plugin::Position::new(2, 0), end: openidea_plugin::Position::new(4, 0) };
+        let v = vec![openidea_plugin::inlay_hints::InlayHint::new(openidea_plugin::Position::new(1, 3), "→haystack")];
+        app.inlay_remember("/project/a.php", 1, full, &v);
+        assert_eq!(app.inlay_debounced("/project/a.php", 1, full), Some(v.clone()), "同视窗短路");
+        assert_eq!(app.inlay_debounced("/project/a.php", 1, scrolled), None, "滚动换视窗必须重算");
+    }
+
+    #[test]
+    fn nav_cards_persist_roundtrip() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        let app = ChinesePhpDocument::default();
+        app.nav.borrow_mut().record_cards(
+            "/project/a.php",
+            vec![
+                ("App\\Svc#run".to_string(), "### run\n\n运行入口".to_string()),
+                ("helper".to_string(), "### helper\n\n工具函数".to_string()),
+            ],
+        );
+        assert!(!app.nav.borrow().export_cards().is_empty());
+        app.maybe_save_cards();
+        // 模拟重启：新实例恢复
+        let fresh = ChinesePhpDocument::default();
+        fresh.nav.borrow_mut().restore_cards(load_nav_cards());
+        assert_eq!(
+            fresh.nav.borrow().card_for_keys(&["App\\Svc#run".to_string()]),
+            Some("### run\n\n运行入口".to_string()),
+            "重启后首悬即热"
+        );
+        assert_eq!(
+            fresh.nav.borrow().card_for_keys(&["helper".to_string()]),
+            Some("### helper\n\n工具函数".to_string()),
+        );
+        drop(mock);
+    }
+
+    #[test]
+    fn nav_cards_persist_rejects_stale_generation() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        let app = ChinesePhpDocument::default();
+        app.nav.borrow_mut().record_cards("/project/a.php", vec![("k".to_string(), "c".to_string())]);
+        app.maybe_save_cards();
+        // 伪造过期代数：整批丢弃而非错拼
+        let Ok(Some(meta)) = host::storage::get("nav-cards-meta") else { panic!("meta 应已落盘") };
+        let stale = meta.replacen(&format!("v1 {}", project_generation_tag()), "v1 999999", 1);
+        let _ = host::storage::set("nav-cards-meta", &stale);
+        let fresh = ChinesePhpDocument::default();
+        fresh.nav.borrow_mut().restore_cards(load_nav_cards());
+        assert!(fresh.nav.borrow().export_cards().is_empty(), "代数不符必须整批丢弃");
+        drop(mock);
+    }
+
+    #[test]
+    fn file_opened_quick_warms_and_marks_hot() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "f".into(), preferred: None });
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "g".into(), preferred: None });
+        let ctx = mock.invocation();
+        app.handle_events(&[Event::FileOpened("/project/a.php".into())], &ctx);
+        assert!(app.hot_files.borrow().contains("/project/a.php"), "打开文件应入热集");
+        assert_eq!(app.pending_warm.borrow().len(), 1, "快暖每轮只消化 1 个任务");
+        assert!(app.last_quick.get().is_some(), "快暖应推进冷却钟");
+        drop(mock);
+    }
+
+    #[test]
+    fn run_warm_job_invalidates_debounce_caches() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        app.diag_remember("/project/a.php", 1, &[]);
+        app.inlay_remember(
+            "/project/a.php",
+            1,
+            openidea_plugin::Range { start: openidea_plugin::Position::new(0, 0), end: openidea_plugin::Position::new(1, 0) },
+            &[],
+        );
+        assert!(app.diag_debounced("/project/a.php", 1).is_some());
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "f".into(), preferred: None });
+        app.warm_pending_now();
+        assert!(app.diag_debounced("/project/a.php", 1).is_none(), "预热写缓存后去抖表必须失效");
+        assert!(
+            app.inlay_debounced("/project/a.php", 1, openidea_plugin::Range { start: openidea_plugin::Position::new(0, 0), end: openidea_plugin::Position::new(1, 0) })
+                .is_none(),
+            "行内去抖表同步失效"
+        );
+        drop(mock);
     }
 }
