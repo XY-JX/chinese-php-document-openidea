@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use openidea_plugin::host::Project;
 use openidea_plugin::{
@@ -49,11 +50,9 @@ pub struct ChinesePhpDocument {
     pub(crate) seen_annotations: RefCell<std::collections::BTreeSet<String>>,
     /// 「项目在用注解」探测缓存：项目根 → (构建时间, 是否)。
     pub(crate) annotation_probe: RefCell<HashMap<String, (std::time::Instant, bool)>>,
-    /// 文档扫描缓存：同一文档同一内容不重复全文扫描（悬浮热路径）。
-    /// 键为 (path, 文档版本, 文本指纹)——文本一变即失效，同长度改写也不例外。
-    pub(crate) scan_cache: RefCell<Option<(String, u64, u64, crate::parse::php_scan::PhpScan)>>,
-    /// 分词缓存：避免每次 hover 都全文分词并分配 Token 向量（键同上）。
-    pub(crate) tokens_cache: RefCell<TokensCache>,
+    /// 解析缓存（扫描+分词一体）：一次指纹、一次解析，Rc 共享——
+    /// 0.5.27 前两个缓存各哈希一遍全文、各深克隆一遍结果（2MB 文件每击 2~4ms 白耗）。
+    pub(crate) parse_cache: RefCell<ParseSlot>,
     /// 用户代码弃用缓存：`(类短名\0函数名)` → (构建时间, 弃用消息)。
     pub(crate) deprecated_cache: RefCell<TtlCache>,
     /// 项目内用法缓存：函数名 → (构建时间, 卡片段)。
@@ -76,6 +75,9 @@ pub struct ChinesePhpDocument {
     pub(crate) last_quick: Cell<Option<std::time::Instant>>,
     /// 项目根缓存（索引期渲染「来源」相对路径用；每实例查一次）。
     pub(crate) cached_root: RefCell<Option<String>>,
+    /// 符号查询前缀缓存：补全逐键触发 project.symbols，30s 内同前缀不重查。
+    pub(crate) symbols_cache: RefCell<HashMap<String, (std::time::Instant, Vec<openidea_plugin::SymbolInfo>)>>,
+
     /// 热文件集（用户正在看/最近编辑过的路径）：导航预算向它们倾斜。
     /// **不**用 host::open_editors——该 API 仅限 commands/events 上下文，
     /// 在索引回调里调用会把宿主打崩（0.5.25 闪退根因，0xc0000005）。
@@ -83,7 +85,8 @@ pub struct ChinesePhpDocument {
 }
 
 /// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
-type TokensCache = Option<(String, u64, u64, Vec<crate::parse::call::Token>)>;
+/// 解析缓存槽：(路径, 版本, 指纹, 扫描, 分词)。
+type ParseSlot = Option<(String, u64, u64, Rc<crate::parse::php_scan::PhpScan>, Rc<Vec<crate::parse::call::Token>>)>;
 /// TTL 字符串缓存槽：键 → (构建时间, 值)。
 type TtlCache = HashMap<String, (std::time::Instant, Option<String>)>;
 /// 定义缓存槽：键 → (构建时间, 结构化定义)。
@@ -93,6 +96,20 @@ type ClassCache = HashMap<String, (std::time::Instant, Vec<ClassInfo>)>;
 
 /// 各类缓存的统一 TTL。
 pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 卡片装不下时截断而非丢弃——0.5.27 前超长 docblock 的函数反而整卡消失。
+pub(crate) fn fit_markdown(md: String) -> String {
+    if md.len() <= MAX_MARKDOWN {
+        return md;
+    }
+    let mut cut = MAX_MARKDOWN.saturating_sub(64);
+    while cut > 0 && !md.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = md[..cut].to_string();
+    out.push_str("\n\n…（文档过长已截断）");
+    out
+}
 
 /// 大文件降档阈值：诊断/行内提示在超过该体积时只做轻量活（导航数据不受影响）。
 pub(crate) const LARGE_FILE_BYTES: usize = 256 * 1024;
@@ -192,11 +209,6 @@ impl NavStore {
         self.by_path.insert(path.to_string(), touched);
     }
 
-    /// 键的用法样例（引用侧）。
-    pub(crate) fn usages_of(&self, key: &str) -> Vec<UsageSample> {
-        self.refs.get(key).map(|(_, samples)| samples.clone()).unwrap_or_default()
-    }
-
     /// 键的用法总命中数（样例被截断时以计数为准）。
     pub(crate) fn count_of(&self, key: &str) -> usize {
         self.refs.get(key).map(|(n, _)| *n).unwrap_or(0)
@@ -218,16 +230,20 @@ impl NavStore {
         }
     }
 
-    /// 按裸名取用法样例（跨键并集，定义行不算——定义在 defs 侧）。
-    pub(crate) fn samples_for_name(&self, name: &str) -> Vec<UsageSample> {
+    /// 按裸名取用法样例（跨键并集，限量——只克隆要用的，不整表复制）。
+    pub(crate) fn samples_for_name(&self, name: &str, limit: usize) -> Vec<UsageSample> {
         let Some(keys) = self.by_name.get(&name.to_ascii_lowercase()) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for key in keys {
-            out.extend(self.usages_of(key));
-            if out.len() >= NAV_PER_KEY {
-                break;
+        'keys: for key in keys {
+            if let Some((_, samples)) = self.refs.get(key) {
+                for sample in samples {
+                    out.push(sample.clone());
+                    if out.len() >= limit {
+                        break 'keys;
+                    }
+                }
             }
         }
         out
@@ -365,6 +381,29 @@ fn text_fingerprint(text: &str) -> u64 {
 
 impl ChinesePhpDocument {
     /// 取文档的扫描结果（带缓存）：文档版本与文本指纹都相同才复用。
+    /// 符号查询（带 30s 前缀缓存）：docblock 里敲 `@` 时每键一次 project.symbols，
+    /// 0.5.27 排查实测这是补全路径上最大的 RPC 浪费。
+    pub(crate) fn symbols_cached(
+        &self,
+        project: &openidea_plugin::host::Project,
+        query: &str,
+        limit: u32,
+    ) -> Vec<openidea_plugin::SymbolInfo> {
+        let key = format!("{limit}\u{1}{}", query.to_ascii_lowercase());
+        if let Some((at, hits)) = self.symbols_cache.borrow().get(&key)
+            && at.elapsed() <= std::time::Duration::from_secs(30)
+        {
+            return hits.clone();
+        }
+        let hits = project.symbols(query, limit).unwrap_or_default();
+        let mut cache = self.symbols_cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, (std::time::Instant::now(), hits.clone()));
+        hits
+    }
+
     pub(crate) fn mark_hot(&self, path: &str) {
         let mut hot = self.hot_files.borrow_mut();
         if hot.len() >= 256 {
@@ -373,42 +412,38 @@ impl ChinesePhpDocument {
         hot.insert(path.to_string());
     }
 
-    pub(crate) fn cached_scan(&self, doc: &openidea_plugin::hover::Document) -> crate::parse::php_scan::PhpScan {
-        self.mark_hot(&doc.path);
+    /// 解析缓存主入口：一次指纹 + 一次扫描 + 一次分词，两个 Rc 共享。
+    fn cached_parse(
+        &self,
+        doc: &openidea_plugin::hover::Document,
+    ) -> (Rc<crate::parse::php_scan::PhpScan>, Rc<Vec<crate::parse::call::Token>>) {
         use std::ops::Deref;
         let fingerprint = text_fingerprint(&doc.text);
         {
-            let cache = self.scan_cache.borrow();
-            if let Some((path, version, fp, scan)) = cache.deref()
+            let cache = self.parse_cache.borrow();
+            if let Some((path, version, fp, scan, tokens)) = cache.deref()
                 && path == &doc.path
                 && *version == doc.version
                 && *fp == fingerprint
             {
-                return scan.clone();
+                return (scan.clone(), tokens.clone());
             }
         }
-        let scan = crate::parse::php_scan::scan(&doc.text);
-        *self.scan_cache.borrow_mut() = Some((doc.path.clone(), doc.version, fingerprint, scan.clone()));
-        scan
+        let scan = Rc::new(crate::parse::php_scan::scan(&doc.text));
+        let tokens = Rc::new(crate::parse::call::tokenize(&doc.text));
+        *self.parse_cache.borrow_mut() =
+            Some((doc.path.clone(), doc.version, fingerprint, scan.clone(), tokens.clone()));
+        (scan, tokens)
+    }
+
+    pub(crate) fn cached_scan(&self, doc: &openidea_plugin::hover::Document) -> Rc<crate::parse::php_scan::PhpScan> {
+        self.mark_hot(&doc.path);
+        self.cached_parse(doc).0
     }
 
     /// 取文档的分词结果（带缓存）：文档版本与文本指纹都相同才复用。
-    pub(crate) fn cached_tokens(&self, doc: &openidea_plugin::hover::Document) -> Vec<crate::parse::call::Token> {
-        use std::ops::Deref;
-        let fingerprint = text_fingerprint(&doc.text);
-        {
-            let cache = self.tokens_cache.borrow();
-            if let Some((path, version, fp, tokens)) = cache.deref()
-                && path == &doc.path
-                && *version == doc.version
-                && *fp == fingerprint
-            {
-                return tokens.clone();
-            }
-        }
-        let tokens = crate::parse::call::tokenize(&doc.text);
-        *self.tokens_cache.borrow_mut() = Some((doc.path.clone(), doc.version, fingerprint, tokens.clone()));
-        tokens
+    pub(crate) fn cached_tokens(&self, doc: &openidea_plugin::hover::Document) -> Rc<Vec<crate::parse::call::Token>> {
+        self.cached_parse(doc).1
     }
 
     /// 项目符号是否标记弃用（`@deprecated` docblock 或 `#[\Deprecated]` 属性）。
@@ -737,7 +772,7 @@ impl ChinesePhpDocument {
         };
 
 
-        if card.len() > MAX_MARKDOWN { return None; }
+        let card = fit_markdown(card);
         Some(openidea_plugin::hover::Hover::new(card).range(openidea_plugin::Range {
             start: openidea_plugin::text::position(&doc.text, word.start),
             end: openidea_plugin::text::position(&doc.text, word.end),
@@ -794,13 +829,19 @@ impl ChinesePhpDocument {
             return;
         }
         self.last_quick.set(Some(std::time::Instant::now()));
-        let mut jobs: Vec<WarmJob> = {
+        let jobs: Vec<WarmJob> = {
             let mut queue = self.pending_warm.borrow_mut();
-            let take = queue.len().min(4);
-            let at = queue.len() - take;
-            queue.split_off(at)
+            // 事件处理器只有 5s 预算：最多暖 2 个、跳过最慢的全文搜索类
+            //（留在队里交给批量通道）——快暖不得自伤事件投递。
+            let mut picked = Vec::new();
+            while picked.len() < 2 {
+                match queue.last() {
+                    Some(WarmJob::Usages { .. }) | None => break,
+                    Some(_) => picked.push(queue.pop().expect("checked")),
+                }
+            }
+            picked // 已是 LIFO：最近入队（悬停对象）在前
         };
-        jobs.reverse(); // LIFO：最近入队（悬停对象）先暖
         for job in jobs {
             match job {
                 WarmJob::Usages { doc_path, name } => {
@@ -902,7 +943,7 @@ impl ChinesePhpDocument {
 
     /// 图优先的用法样例（转成卡片行结构；相对路径按项目根算）。
     pub(crate) fn nav_usages(&self, doc_path: &str, name: &str) -> Vec<crate::content::usages::Usage> {
-        let samples = self.nav.borrow().samples_for_name(name);
+        let samples = self.nav.borrow().samples_for_name(name, crate::content::usages::MAX_SAMPLES);
         if samples.is_empty() {
             return Vec::new();
         }
@@ -961,8 +1002,7 @@ impl Plugin for ChinesePhpDocument {
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.hide_lsp.set(None);
                     self.source_cache.borrow_mut().clear();
-                    self.scan_cache.borrow_mut().take();
-                    self.tokens_cache.borrow_mut().take();
+                    self.parse_cache.borrow_mut().take();
                     sync_all(Some(ctx));
                 }
                 Event::FileSaved(_) | Event::FilesChanged(_) => warm = true,
@@ -1312,20 +1352,32 @@ mod tests {
 
     #[test]
     fn quick_warm_drains_lifo_without_task_shell() {
-        // 光标停稳快暖：最近入队的（悬停对象）先暖；3s 微冷却防刷。
+        // 光标停稳快暖：LIFO（悬停对象先暖）、每轮最多 2 个、Usages 留给批量通道、
+        // 3s 微冷却防刷——事件处理器只有 5s 预算，快暖不得自伤。
         use openidea_plugin::mock::MockHost;
         let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
         let mut app = ChinesePhpDocument::default();
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "old_job".into(), preferred: None });
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "new_job".into(), preferred: None });
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "newer_job".into(), preferred: None });
+        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "slow_search".into() });
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "older".into(), preferred: None });
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "newer".into(), preferred: None });
         app.warm_quick();
-        // 一次最多暖 4 个、LIFO：三个都在这轮暖掉
-        assert!(app.pending_warm.borrow().is_empty(), "快暖应消化小队列");
-        // 微冷却期内再入队不暖
-        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "later".into() });
+        // Usages 不动（留给批量），定义类按 LIFO 暖 2 个
+        let left: Vec<String> = app
+            .pending_warm
+            .borrow()
+            .iter()
+            .map(|j| match j {
+                WarmJob::Usages { name, .. }
+                | WarmJob::Definition { name, .. }
+                | WarmJob::Deprecated { name, .. }
+                | WarmJob::Classes { name, .. } => name.clone(),
+            })
+            .collect();
+        assert_eq!(left, vec!["slow_search".to_string()], "Usages 留队、两个定义被暖：{left:?}");
+        // 微冷却期内不重复快暖
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "later".into(), preferred: None });
         app.warm_quick();
-        assert_eq!(app.pending_warm.borrow().len(), 1, "3s 冷却期内不重复快暖");
+        assert_eq!(app.pending_warm.borrow().len(), 2, "3s 冷却期内不重复快暖");
         drop(mock);
     }
 
@@ -1395,7 +1447,7 @@ mod tests {
         assert_eq!(app.nav.borrow().count_for_name("k"), 1);
         app.record_nav("/project/a.php", vec![], vec![("k".to_string(), sample(2)), ("k".to_string(), sample(3))]);
         assert_eq!(app.nav.borrow().count_for_name("k"), 2, "旧文件贡献必须先失效");
-        let rows = app.nav.borrow().usages_of("k");
+        let rows = app.nav.borrow().samples_for_name("k", 24);
         assert!(rows.iter().all(|s| s.line_no != 1), "{rows:?}");
     }
 }

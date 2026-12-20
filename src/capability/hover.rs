@@ -3,7 +3,7 @@
 use openidea_plugin::hover::{Document, Hover, HoverProvider};
 use openidea_plugin::{Position, Range, text};
 
-use crate::app::{ChinesePhpDocument, MAX_DOCUMENT, MAX_MARKDOWN, PHP_KEYWORDS, SUPPORTED_LANGUAGES};
+use crate::app::{ChinesePhpDocument, MAX_DOCUMENT, PHP_KEYWORDS, SUPPORTED_LANGUAGES};
 use crate::parse::call;
 use crate::content::docs;
 use crate::parse::php_scan;
@@ -137,7 +137,7 @@ impl HoverProvider for ChinesePhpDocument {
                     docs::is_builtin(&call.name),
                     usages.as_deref(),
                 ) {
-                    if markdown.len() > MAX_MARKDOWN { return None; }
+                    let markdown = crate::app::fit_markdown(markdown);
                     return Some(Hover::new(markdown).range(Range {
                         start: text::position(&doc.text, call.start),
                         end: text::position(&doc.text, call.end),
@@ -149,7 +149,7 @@ impl HoverProvider for ChinesePhpDocument {
             if docs::is_constant(&word.name) {
                 let usages = self.usages_cached(&doc.path, &word.name);
                 if let Some(markdown) = docs::constant_content(&word.name, hide_lsp, usages.as_deref()) {
-                    if markdown.len() > MAX_MARKDOWN { return None; }
+                    let markdown = crate::app::fit_markdown(markdown);
                     return Some(Hover::new(markdown).range(Range {
                         start: text::position(&doc.text, word.start),
                         end: text::position(&doc.text, word.end),
@@ -163,7 +163,7 @@ impl HoverProvider for ChinesePhpDocument {
                         Some(usages) => format!("{card}\n\n{usages}"),
                         None => card,
                     };
-                    if markdown.len() > MAX_MARKDOWN { return None; }
+                    let markdown = crate::app::fit_markdown(markdown);
                     return Some(Hover::new(markdown).range(Range {
                         start: text::position(&doc.text, word.start),
                         end: text::position(&doc.text, word.end),

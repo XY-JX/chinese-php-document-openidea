@@ -138,7 +138,8 @@ impl ChinesePhpDocument {
             && let Ok(projects) = host::projects()
             && let Some(project) = crate::content::source::locate_project(&projects, &doc.path) {
                 let tail = php_scan::short_name(typed.trim_start_matches('\\'));
-                if let Ok(symbols) = project.symbols(tail, 32) {
+                let symbols = self.symbols_cached(project, tail, 32);
+                {
                     let mut asked = BTreeSet::new();
                     for s in &symbols {
                         if asked.len() >= 20 { break; }
@@ -291,7 +292,7 @@ impl Providers for ChinesePhpDocument {
         let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else {
             // 代码区：内置函数 + 项目符号补全（中文说明）
             let mut items = builtin_completions(&doc.text, cursor);
-            items.extend(symbol_completions(&doc.path, &doc.text, cursor));
+            items.extend(symbol_completions(self, &doc.path, &doc.text, cursor));
             return items;
         };
         self.annotation_completions(doc, &file, &typed)
@@ -502,7 +503,7 @@ fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan
 
 
 /// 项目符号补全：查当前文档类声明与项目符号索引，给出 docblock 摘要。
-fn symbol_completions(doc_path: &str, text: &str, cursor: usize) -> Vec<CompletionItem> {
+fn symbol_completions(app: &ChinesePhpDocument, doc_path: &str, text: &str, cursor: usize) -> Vec<CompletionItem> {
     use openidea_plugin::host;
     let b = text.as_bytes();
     let start = crate::support::text::word_start_before(b, cursor.min(b.len()));
@@ -525,8 +526,8 @@ fn symbol_completions(doc_path: &str, text: &str, cursor: usize) -> Vec<Completi
     }
     // 2. 项目符号索引（跨文件）
     if let Ok(projects) = host::projects()
-        && let Some(project) = crate::content::source::locate_project(&projects, doc_path)
-            && let Ok(symbols) = project.symbols(typed, 16) {
+        && let Some(project) = crate::content::source::locate_project(&projects, doc_path) {
+            let symbols = app.symbols_cached(project, typed, 16);
                 for s in &symbols {
                     if !s.name.to_ascii_lowercase().starts_with(&lower) { continue; }
                     if !seen.insert(s.name.clone()) { continue; }
@@ -586,7 +587,8 @@ mod tests {
     fn edge_symbol_completion_includes_local_class() {
         let _mock = openidea_plugin::mock::MockHost::install();
         let text = "<?php\n/** 订单服务 */\nclass OrderService {}\nOrd";
-        let items = symbol_completions("", text, text.len());
+        let app = ChinesePhpDocument::default();
+        let items = symbol_completions(&app, "", text, text.len());
         let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(names.contains(&"OrderService"), "{names:?}");
         // 应带 docblock 摘要
@@ -597,7 +599,8 @@ mod tests {
     #[test]
     fn edge_symbol_completion_no_prefix_empty() {
         let _mock = openidea_plugin::mock::MockHost::install();
-        assert!(symbol_completions("", "<?php\n(", 7).is_empty());
+        let app = ChinesePhpDocument::default();
+        assert!(symbol_completions(&app, "", "<?php\n(", 7).is_empty());
     }
 
     #[test]

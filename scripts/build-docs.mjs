@@ -6,7 +6,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { checkBaseline } from './baseline.mjs';
 import { collectEntities, collectZhOverrides, expandEntities, makeOnMissing, overlayEntities } from './entities.mjs';
-import { collectIds, parseXml, renderAliasCard, renderConstant, renderEntry, resolveIncludes, rustTable } from './refentry.mjs';
+import { collectIds, parseXml, renderAliasCard, renderConstant, renderEntry, resolveIncludes, rustTable, rustZTable } from './refentry.mjs';
 
 const { values } = parseArgs({ options: {
   source: { type: 'string' },
@@ -308,14 +308,16 @@ const out = path.resolve(values.out);
 await mkdir(out, { recursive: true });
 await writeFile(path.join(out, 'functions.json'),
   JSON.stringify(Object.fromEntries(sorted.map(name => [name, index[name]])), null, 2) + '\n', 'utf8');
-await writeFile(path.join(out, 'functions.rs'),
-  rustTable(sorted.map(name => [name, index[name].markdown])), 'utf8');
-await writeFile(path.join(out, 'functions_en.rs'),
-  rustTable(sortedEn.map(name => [name, indexEn[name].markdown]), 'DOCUMENTS_EN'), 'utf8');
-await writeFile(path.join(out, 'constants.rs'),
-  rustTable(sortedConst.map(name => [name, constantsZh.get(name)]), 'CONSTANTS'), 'utf8');
-await writeFile(path.join(out, 'constants_en.rs'),
-  rustTable(sortedConstEn.map(name => [name, constantsEn.get(name)]), 'CONSTANTS_EN'), 'utf8');
+for (const [file, blob, symbol, rows] of [
+  ['functions.rs', 'functions.z', 'DOCUMENTS', sorted.map(name => [name, index[name].markdown])],
+  ['functions_en.rs', 'functions_en.z', 'DOCUMENTS_EN', sortedEn.map(name => [name, indexEn[name].markdown])],
+  ['constants.rs', 'constants.z', 'CONSTANTS', sortedConst.map(name => [name, constantsZh.get(name)])],
+  ['constants_en.rs', 'constants_en.z', 'CONSTANTS_EN', sortedConstEn.map(name => [name, constantsEn.get(name)])],
+]) {
+  const z = rustZTable(rows, symbol, blob);
+  await writeFile(path.join(out, file), z.rs, 'utf8');
+  await writeFile(path.join(out, blob), z.blob);
+}
 await writeFile(path.join(out, 'builtins.rs'),
   '// 自动生成，请勿手工编辑。PHP 内置函数名单，来自 php/doc-en 函数页。\n'
   + 'pub(crate) static BUILTIN_NAMES: &[&str] = &[\n'

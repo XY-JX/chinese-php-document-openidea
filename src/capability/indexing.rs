@@ -241,7 +241,7 @@ mod tests {
         assert!(edges.references.iter().any(|a| a.key == "helper"), "{:?}", edges.references);
         assert!(edges.markers.is_empty());
         // 反向图：裸名可反查，行文本已存（hover 不再读文件）。
-        let samples = app.nav.borrow().samples_for_name("helper");
+        let samples = app.nav.borrow().samples_for_name("helper", 24);
         assert!(samples.iter().any(|s| s.line == "helper(1);"), "{samples:?}");
         assert!(samples.iter().any(|s| s.line_no == 3), "{samples:?}");
     }
@@ -360,7 +360,7 @@ mod tests {
         let nav = app.nav.borrow();
         for i in 0..12 {
             let key = format!("no{i}");
-            assert!(nav.card_for_keys(&[key.clone()]).is_some(), "no{i} 应有预渲染卡");
+            assert!(nav.card_for_keys(std::slice::from_ref(&key)).is_some(), "no{i} 应有预渲染卡");
         }
     }
 

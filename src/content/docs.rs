@@ -1,8 +1,48 @@
+#![allow(clippy::indexing_slicing)] // 压缩块表头是手写字节游标（有界，同解析器豁免政策）
 //! 内置文档表封装：生成表的查询接口与卡片内容选择。
 //!
 //! 表由 Node 构建器从 php/doc-zh / php/doc-en 生成（`data/*.rs`），编译期嵌入。
 
-// 中文函数文档（有序二分表）。
+// 压缩数据块（48KB 原文块 raw-deflate；0.5.27：9MB 表 → 1.3MB，wasm 与内存同步瘦身）。
+static FUNCTIONS_Z: &[u8] = include_bytes!("../../data/functions.z");
+static FUNCTIONS_EN_Z: &[u8] = include_bytes!("../../data/functions_en.z");
+static CONSTANTS_Z: &[u8] = include_bytes!("../../data/constants.z");
+static CONSTANTS_EN_Z: &[u8] = include_bytes!("../../data/constants_en.z");
+
+/// 条目取值：块只解压一次（泄漏为 'static 供切片；活跃块有限）。
+fn z_entry(blob: &'static [u8], block: u32, start: u32, end: u32) -> &'static str {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<(usize, u32), &'static str>> = RefCell::new(HashMap::new());
+    }
+    let text: &'static str = CACHE.with(|c| {
+        let key = (blob.as_ptr() as usize, block);
+        let mut cache = c.borrow_mut();
+        if let Some(hit) = cache.get(&key) {
+            return *hit;
+        }
+        let word = |at: usize| -> usize {
+            u32::from_le_bytes(
+                blob.get(at..at + 4).unwrap_or(&[0; 4]).try_into().unwrap_or([0; 4]),
+            ) as usize
+        };
+        let nblocks = word(0);
+        let mut off = 4 + 4 * nblocks;
+        for i in 0..block as usize {
+            off += word(4 + 4 * i);
+        }
+        let compressed = blob.get(off..off + word(4 + 4 * block as usize)).unwrap_or(&[]);
+        let raw = miniz_oxide::inflate::decompress_to_vec(compressed).expect("文档块解压失败");
+        let owned = String::from_utf8(raw).expect("文档块不是 UTF-8");
+        let text: &'static str = Box::leak(owned.into_boxed_str());
+        cache.insert(key, text);
+        text
+    });
+    text.get(start as usize..end as usize).unwrap_or_default()
+}
+
+// 中文函数文档（有序二分索引 + 压缩块）。
 include!("../../data/functions.rs");
 // 未收录中文翻译的内置函数，保留 php/doc-en 官方英文原文。
 include!("../../data/functions_en.rs");
@@ -19,26 +59,30 @@ const ATTRIBUTION_EN: &str = "\n\n---\nPHP Manual · PHP Documentation Group（C
 
 /// 内置函数中文文档。
 pub fn document_for(name: &str) -> Option<&'static str> {
-    let at = DOCUMENTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    DOCUMENTS.get(at).map(|e| e.1)
+    let at = DOCUMENTS.binary_search_by_key(&name, |(key, _, _, _)| *key).ok()?;
+    let (_, block, start, end) = *DOCUMENTS.get(at)?;
+    Some(z_entry(FUNCTIONS_Z, block, start, end))
 }
 
 /// 内置函数英文原文。
 pub fn original_for(name: &str) -> Option<&'static str> {
-    let at = DOCUMENTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    DOCUMENTS_EN.get(at).map(|e| e.1)
+    let at = DOCUMENTS_EN.binary_search_by_key(&name, |(key, _, _, _)| *key).ok()?;
+    let (_, block, start, end) = *DOCUMENTS_EN.get(at)?;
+    Some(z_entry(FUNCTIONS_EN_Z, block, start, end))
 }
 
 /// 内置常量中文文档。
 pub fn constant_for(name: &str) -> Option<&'static str> {
-    let at = CONSTANTS.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    CONSTANTS.get(at).map(|e| e.1)
+    let at = CONSTANTS.binary_search_by_key(&name, |(key, _, _, _)| *key).ok()?;
+    let (_, block, start, end) = *CONSTANTS.get(at)?;
+    Some(z_entry(CONSTANTS_Z, block, start, end))
 }
 
 /// 内置常量英文原文。
 fn constant_original_for(name: &str) -> Option<&'static str> {
-    let at = CONSTANTS_EN.binary_search_by_key(&name, |(key, _)| *key).ok()?;
-    CONSTANTS_EN.get(at).map(|e| e.1)
+    let at = CONSTANTS_EN.binary_search_by_key(&name, |(key, _, _, _)| *key).ok()?;
+    let (_, block, start, end) = *CONSTANTS_EN.get(at)?;
+    Some(z_entry(CONSTANTS_EN_Z, block, start, end))
 }
 
 /// 已翻译为中文的内置函数数量。

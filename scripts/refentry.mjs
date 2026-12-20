@@ -512,6 +512,41 @@ export function renderConstant(entry, { language = 'zh', pageId } = {}) {
   return { name, markdown: parts.join('\n\n') };
 }
 
+import zlib from 'node:zlib';
+
+// 生成压缩表：48KB 原文块 → raw-deflate，条目记录 (块号, 块内起, 块内止)。
+// 实测 48KB 分块压缩率 ~21%（逐条仅 59%）：wasm 数据段 6.1MB → 1.3MB，
+// 激活/重启实例化与线性内存同步受益（0.5.27）。返回 { rs, blob }。
+export function rustZTable(rows, symbol, blobName) {
+  const BLOCK = 48 * 1024;
+  const blocks = [];
+  const index = [];
+  let acc = Buffer.alloc(0);
+  const flush = () => {
+    if (acc.length === 0) return;
+    blocks.push(zlib.deflateRawSync(acc, { level: 6 }));
+    acc = Buffer.alloc(0);
+  };
+  for (const [name, markdown] of rows) {
+    const bytes = Buffer.from(markdown.replaceAll('\r', ''), 'utf8');
+    const start = acc.length;
+    acc = Buffer.concat([acc, bytes]);
+    index.push([name, blocks.length, start, acc.length]);
+    if (acc.length >= BLOCK) flush();
+  }
+  flush();
+  const lens = blocks.map(b => b.length);
+  const header = Buffer.alloc(4 + 4 * lens.length);
+  header.writeUInt32LE(lens.length, 0);
+  lens.forEach((l, i) => header.writeUInt32LE(l, 4 + 4 * i));
+  const blob = Buffer.concat([header, ...blocks]);
+  const lines = index.map(([n, b, st, en]) => `    (${JSON.stringify(n)}, ${b}, ${st}, ${en}),`);
+  const rs = '// 自动生成，请勿手工编辑。数据来源与许可见 NOTICE.md。\n'
+    + `// 压缩块见 ${blobName}（48KB 原文块 raw-deflate；查找时按块解压一次、块内切片）。\n`
+    + `pub(crate) static ${symbol}: &[(&str, u32, u32, u32)] = &[\n` + lines.join('\n') + '\n];\n';
+  return { rs, blob };
+}
+
 // 生成 Rust 静态表；动态围栏避免文档内容提前闭合原始字符串。
 export function rustTable(rows, symbol = 'DOCUMENTS') {
   const raw = value => {
