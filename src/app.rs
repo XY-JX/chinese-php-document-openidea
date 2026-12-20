@@ -72,6 +72,8 @@ pub struct ChinesePhpDocument {
     pub(crate) welcome_shown: Cell<bool>,
     /// 上次预热时刻（冷却：大项目上不能每开一个文件就跑一遍全量预热）。
     pub(crate) last_warm: Cell<Option<std::time::Instant>>,
+    /// 上次快暖时刻（光标停稳触发；3s 微冷却）。
+    pub(crate) last_quick: Cell<Option<std::time::Instant>>,
     /// 项目根缓存（索引期渲染「来源」相对路径用；每实例查一次）。
     pub(crate) cached_root: RefCell<Option<String>>,
     /// 热文件集（用户正在看/最近编辑过的路径）：导航预算向它们倾斜。
@@ -780,6 +782,53 @@ impl ChinesePhpDocument {
         self.warm_pending_now();
     }
 
+    /// 光标停稳触发的快暖：小队列直接跑（LIFO，悬停对象优先）、不起状态栏任务、
+    /// 3 秒微冷却——把「稍后重新悬停」的窗口压到接近零（0.5.26 优化核心）。
+    pub(crate) fn warm_quick(&mut self) {
+        if self.pending_warm.borrow().is_empty() {
+            return;
+        }
+        if let Some(last) = self.last_quick.get()
+            && last.elapsed() < std::time::Duration::from_secs(3)
+        {
+            return;
+        }
+        self.last_quick.set(Some(std::time::Instant::now()));
+        let mut jobs: Vec<WarmJob> = {
+            let mut queue = self.pending_warm.borrow_mut();
+            let take = queue.len().min(4);
+            let at = queue.len() - take;
+            queue.split_off(at)
+        };
+        jobs.reverse(); // LIFO：最近入队（悬停对象）先暖
+        for job in jobs {
+            match job {
+                WarmJob::Usages { doc_path, name } => {
+                    let key = name.to_ascii_lowercase();
+                    if self.usage_cache.borrow().contains_key(&key) {
+                        continue;
+                    }
+                    let value = crate::content::usages::usages_block(&doc_path, &name);
+                    let mut cache = self.usage_cache.borrow_mut();
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(key, (std::time::Instant::now(), value));
+                }
+                WarmJob::Definition { doc_path, name, preferred } => {
+                    self.definition_remote(&doc_path, &name, preferred.as_deref());
+                    self.source_hover_remote(&doc_path, &name, preferred.as_deref(), "php");
+                }
+                WarmJob::Deprecated { doc_path, name, preferred } => {
+                    self.userland_deprecated_remote(&doc_path, &name, preferred.as_deref());
+                }
+                WarmJob::Classes { doc_path, name } => {
+                    self.class_infos_remote(&doc_path, &name);
+                }
+            }
+        }
+    }
+
     /// 立即预热（无冷却）：显式调用与后台通道用。
     pub(crate) fn warm_pending_now(&mut self) {
         let jobs: Vec<WarmJob> = {
@@ -886,6 +935,7 @@ impl Plugin for ChinesePhpDocument {
         // 能力——预热不值得多要能力，用 EditorFocused 顶上即可（0.5.19 激活失败教训）。
         host::subscribe(EventKind::FileSaved)?;
         host::subscribe(EventKind::FilesChanged)?;
+        host::subscribe(EventKind::CaretMoved)?;
         let _ = host::subscribe_paths("file-saved", &["**/*.php"]);
         // 实例重建后恢复用法计数（只影响展示；行样例由重索引/预热自愈）。
         self.nav.borrow_mut().seed_persisted(load_nav_counts());
@@ -916,6 +966,12 @@ impl Plugin for ChinesePhpDocument {
                     sync_all(Some(ctx));
                 }
                 Event::FileSaved(_) | Event::FilesChanged(_) => warm = true,
+                Event::Other { kind, data } if kind == "caret-moved" => {
+                    // 光标停稳即快暖（悬停前必有停顿）；`settled` 在 JSON 里标记。
+                    if data.contains("\"settled\":true") || data.contains("\"settled\": true") {
+                        self.warm_quick();
+                    }
+                }
                 Event::WatchedFilesChanged(_) => {
                     // 被监视的类定义文件变了：解析缓存整体失效（定义/源卡/类解析）。
                     self.definition_cache.borrow_mut().clear();
@@ -1251,6 +1307,25 @@ mod tests {
         app.warm_pending_now();
         assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_some(), "预热后应命中弃用标记");
         assert!(app.definition_cached("/project/use.php", "legacySend", None).is_some(), "预热后应命中定义");
+        drop(mock);
+    }
+
+    #[test]
+    fn quick_warm_drains_lifo_without_task_shell() {
+        // 光标停稳快暖：最近入队的（悬停对象）先暖；3s 微冷却防刷。
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "old_job".into(), preferred: None });
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "new_job".into(), preferred: None });
+        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "newer_job".into(), preferred: None });
+        app.warm_quick();
+        // 一次最多暖 4 个、LIFO：三个都在这轮暖掉
+        assert!(app.pending_warm.borrow().is_empty(), "快暖应消化小队列");
+        // 微冷却期内再入队不暖
+        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "later".into() });
+        app.warm_quick();
+        assert_eq!(app.pending_warm.borrow().len(), 1, "3s 冷却期内不重复快暖");
         drop(mock);
     }
 

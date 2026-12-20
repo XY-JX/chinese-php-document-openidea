@@ -132,8 +132,9 @@ impl ChinesePhpDocument {
     /// 索引期预渲染定义卡：跨文件 hover 首见即完整（消除冷缓存降级）。
     /// 本文件定义的函数/方法就地抽签名与 docblock，渲染成与远程路径同布局的卡片。
     fn record_def_cards(&mut self, doc: &Document) {
-        // fuel 安全：预提取每符号要全文件扫一遍——大文件/多符号会把 index() 拖爆
-        // CPU 预算（0.5.23 实机：崩溃循环、hover 全空）。只对中小文件、少量符号做。
+        // fuel 安全：>256KB 的文件不预提取（hover 回落缓存/后台补）。
+        // 0.5.26 起每个定义都预渲染：窗口截取（符号周围 2KB）代替全文件扫，
+        // 单文件成本 O(字节) 而非 O(符号×字节)——首悬完整性与 fuel 两全。
         if doc.text.len() > crate::app::LARGE_FILE_BYTES {
             return;
         }
@@ -155,11 +156,20 @@ impl ChinesePhpDocument {
             if !seen.insert(symbol.name.clone()) {
                 continue;
             }
-            if cards.len() >= 8 {
+            if cards.len() >= 64 {
                 break;
             }
+            // 窗口截取：签名与 docblock 都在符号近旁，没必要全文件找。
+            let start = openidea_plugin::text::offset(&doc.text, symbol.range.start)
+                .unwrap_or(0)
+                .saturating_sub(2048);
+            let end = openidea_plugin::text::offset(&doc.text, symbol.range.end)
+                .unwrap_or(doc.text.len())
+                .saturating_add(2048)
+                .min(doc.text.len());
+            let window = doc.text.get(start..end).unwrap_or(&doc.text);
             let Some(definition) =
-                crate::parse::source_docs::extract_definition_for(&doc.text, &symbol.name, "php")
+                crate::parse::source_docs::extract_definition_for(window, &symbol.name, "php")
             else {
                 continue;
             };
@@ -327,6 +337,31 @@ mod tests {
         let cards = app.nav.borrow().card_for_keys(&["submit".to_string()]);
         assert!(cards.is_some(), "定义卡应在位");
         assert!(app.nav.borrow().card_by_unique_suffix("#run").is_some(), "方法键走 # 后缀");
+    }
+
+    #[test]
+    fn prerender_covers_all_defs_with_window_extraction() {
+        // 首悬完整性优化（0.5.26）：每个定义都预渲染，不再只有 8 张卡。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let mut text = String::from("<?php\n/** 编号。 */\nfunction no0() {}\n");
+        let mut symbols = vec![Symbol { name: "no0".into(), kind: "function".into(), container: None, range: range(2) }];
+        for i in 1..12 {
+            text.push_str(&format!("/** 编号{i}。 */\nfunction no{i}() {{}}\n"));
+            symbols.push(Symbol {
+                name: format!("no{i}"),
+                kind: "function".into(),
+                container: None,
+                range: range(2 + (i as u32) * 2),
+            });
+        }
+        let d = Document { path: "/project/a.php".into(), text: text.clone(), symbols };
+        app.index(&d);
+        let nav = app.nav.borrow();
+        for i in 0..12 {
+            let key = format!("no{i}");
+            assert!(nav.card_for_keys(&[key.clone()]).is_some(), "no{i} 应有预渲染卡");
+        }
     }
 
     #[test]
