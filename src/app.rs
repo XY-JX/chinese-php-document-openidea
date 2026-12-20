@@ -817,8 +817,9 @@ impl ChinesePhpDocument {
         self.warm_pending_now();
     }
 
-    /// 光标停稳触发的快暖：小队列直接跑（LIFO，悬停对象优先）、不起状态栏任务、
-    /// 3 秒微冷却——把「稍后重新悬停」的窗口压到接近零（0.5.26 优化核心）。
+    /// 光标停稳触发的快暖：LIFO 取 1 个任务直暖——**actor 单线程**，
+    /// 任务里的 RPC 会阻塞 hover 调用排队（0.5.27「半天出不来」根因），
+    /// 必须留缝：每轮一个任务，余量由后续事件消化。
     pub(crate) fn warm_quick(&mut self) {
         if self.pending_warm.borrow().is_empty() {
             return;
@@ -829,106 +830,71 @@ impl ChinesePhpDocument {
             return;
         }
         self.last_quick.set(Some(std::time::Instant::now()));
-        let jobs: Vec<WarmJob> = {
+        let job = {
             let mut queue = self.pending_warm.borrow_mut();
-            // 事件处理器只有 5s 预算：最多暖 2 个、跳过最慢的全文搜索类
-            //（留在队里交给批量通道）——快暖不得自伤事件投递。
-            let mut picked = Vec::new();
-            while picked.len() < 2 {
-                match queue.last() {
-                    Some(WarmJob::Usages { .. }) | None => break,
-                    Some(_) => picked.push(queue.pop().expect("checked")),
+            let mut picked = None;
+            // 跳过最慢的全文搜索类（留批量通道），取最近入队的（悬停对象）
+            while let Some(job) = queue.pop() {
+                if matches!(job, WarmJob::Usages { .. }) {
+                    queue.push(job);
+                    break;
                 }
+                picked = Some(job);
+                break;
             }
-            picked // 已是 LIFO：最近入队（悬停对象）在前
+            picked
         };
-        for job in jobs {
-            match job {
-                WarmJob::Usages { doc_path, name } => {
-                    let key = name.to_ascii_lowercase();
-                    if self.usage_cache.borrow().contains_key(&key) {
-                        continue;
-                    }
-                    let value = crate::content::usages::usages_block(&doc_path, &name);
-                    let mut cache = self.usage_cache.borrow_mut();
-                    if cache.len() >= 512 {
-                        cache.clear();
-                    }
-                    cache.insert(key, (std::time::Instant::now(), value));
-                }
-                WarmJob::Definition { doc_path, name, preferred } => {
-                    self.definition_remote(&doc_path, &name, preferred.as_deref());
-                    self.source_hover_remote(&doc_path, &name, preferred.as_deref(), "php");
-                }
-                WarmJob::Deprecated { doc_path, name, preferred } => {
-                    self.userland_deprecated_remote(&doc_path, &name, preferred.as_deref());
-                }
-                WarmJob::Classes { doc_path, name } => {
-                    self.class_infos_remote(&doc_path, &name);
-                }
-            }
+        if let Some(job) = job {
+            self.run_warm_job(&job);
         }
     }
 
-    /// 立即预热（无冷却）：显式调用与后台通道用。
+    /// 立即预热（无冷却）：**每轮最多 2 个任务**——整队消化会把 hover 堵几十秒，
+    /// 余量留队由后续事件分批消化；小切片不起状态栏任务（典型 <2s）。
     pub(crate) fn warm_pending_now(&mut self) {
         let jobs: Vec<WarmJob> = {
             let mut queue = self.pending_warm.borrow_mut();
-            std::mem::take(&mut *queue)
+            let take = queue.len().min(2);
+            let at = queue.len() - take;
+            queue.split_off(at)
         };
         if jobs.is_empty() {
             return;
         }
-        // 热文件优先（用户眼前的卡片先补上）。
-        let hot = self.hot_files.borrow().clone();
-        let mut jobs = jobs;
-        jobs.sort_by_key(|job| {
-            let path = match job {
-                WarmJob::Usages { doc_path, .. }
-                | WarmJob::Definition { doc_path, .. }
-                | WarmJob::Deprecated { doc_path, .. }
-                | WarmJob::Classes { doc_path, .. } => doc_path.as_str(),
-            };
-            !hot.contains(path)
-        });
-        let task = host::begin_task("PHP 文档：预热项目解析", true);
-        for (done, job) in jobs.iter().enumerate() {
-            if task.is_cancelled() {
-                break;
+        for job in &jobs {
+            self.run_warm_job(job);
+        }
+        if self.pending_warm.borrow().is_empty() {
+            save_nav_counts(&self.nav.borrow().export_counts());
+        }
+    }
+
+    /// 跑一个预热任务（后台通道专用；热路径禁入）。
+    fn run_warm_job(&mut self, job: &WarmJob) {
+        match job {
+            WarmJob::Usages { doc_path, name } => {
+                let key = name.to_ascii_lowercase();
+                if self.usage_cache.borrow().contains_key(&key) {
+                    return;
+                }
+                let value = crate::content::usages::usages_block(doc_path, name);
+                let mut cache = self.usage_cache.borrow_mut();
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(key, (std::time::Instant::now(), value));
             }
-            let label = match job {
-                WarmJob::Usages { name, .. }
-                | WarmJob::Definition { name, .. }
-                | WarmJob::Deprecated { name, .. }
-                | WarmJob::Classes { name, .. } => name.as_str(),
-            };
-            task.report(done as u32, Some(jobs.len() as u32), Some(label));
-            match job {
-                WarmJob::Usages { doc_path, name } => {
-                    let key = name.to_ascii_lowercase();
-                    if self.usage_cache.borrow().contains_key(&key) {
-                        continue;
-                    }
-                    let value = crate::content::usages::usages_block(doc_path, name);
-                    let mut cache = self.usage_cache.borrow_mut();
-                    if cache.len() >= 512 {
-                        cache.clear();
-                    }
-                    cache.insert(key, (std::time::Instant::now(), value));
-                }
-                WarmJob::Definition { doc_path, name, preferred } => {
-                    self.definition_remote(doc_path, name, preferred.as_deref());
-                    self.source_hover_remote(doc_path, name, preferred.as_deref(), "php");
-                }
-                WarmJob::Deprecated { doc_path, name, preferred } => {
-                    self.userland_deprecated_remote(doc_path, name, preferred.as_deref());
-                }
-                WarmJob::Classes { doc_path, name } => {
-                    self.class_infos_remote(doc_path, name);
-                }
+            WarmJob::Definition { doc_path, name, preferred } => {
+                self.definition_remote(doc_path, name, preferred.as_deref());
+                self.source_hover_remote(doc_path, name, preferred.as_deref(), "php");
+            }
+            WarmJob::Deprecated { doc_path, name, preferred } => {
+                self.userland_deprecated_remote(doc_path, name, preferred.as_deref());
+            }
+            WarmJob::Classes { doc_path, name } => {
+                self.class_infos_remote(doc_path, name);
             }
         }
-        save_nav_counts(&self.nav.borrow().export_counts());
     }
 
     /// `DocumentIndexer` 回填：按文件换血进反向图。
@@ -947,10 +913,19 @@ impl ChinesePhpDocument {
         if samples.is_empty() {
             return Vec::new();
         }
-        let projects = host::projects().unwrap_or_default();
-        let root = crate::content::source::locate_project(&projects, doc_path)
-            .and_then(|project| project.root().ok())
-            .unwrap_or_default();
+        // 项目根实例级缓存：此前每次悬停都发 host::projects()（0.5.27 排查：p95 的 RPC 大头之一）。
+        let root = {
+            if let Some(root) = self.cached_root.borrow().clone() {
+                root
+            } else {
+                let projects = host::projects().unwrap_or_default();
+                let root = crate::content::source::locate_project(&projects, doc_path)
+                    .and_then(|project| project.root().ok())
+                    .unwrap_or_default();
+                *self.cached_root.borrow_mut() = Some(root.clone());
+                root
+            }
+        };
         samples
             .into_iter()
             .take(crate::content::usages::MAX_SAMPLES)
@@ -1271,9 +1246,11 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "hover 热路径不得触发 search_text");
         assert_eq!(app.pending_warm.borrow().len(), 12, "全部入队待预热");
         // 后台预热消化队列，结果进缓存；重查不再触发搜索。
-        app.warm_pending_now();
+        while !app.pending_warm.borrow().is_empty() {
+            app.warm_pending_now(); // 每轮 ≤2 任务：actor 留缝，分批消化
+        }
         assert!(calls.load(Ordering::SeqCst) > 0, "预热应触发搜索");
-        assert!(app.pending_warm.borrow().is_empty(), "队列应被消化");
+        assert!(app.pending_warm.borrow().is_empty(), "队列应被分批消化");
         let fired = calls.load(Ordering::SeqCst);
         for i in 0..12 {
             app.usages_cached("/project/a.php", &format!("fn{i}"));
@@ -1344,7 +1321,9 @@ mod tests {
         assert!(app.source_hover_cached("/project/use.php", "legacySend", None, "php").is_none());
         assert_eq!(app.pending_warm.borrow().len(), 3, "定义/弃用/类三类任务（定义与源码卡同任务去重）");
         // 预热后命中
-        app.warm_pending_now();
+        while !app.pending_warm.borrow().is_empty() {
+            app.warm_pending_now();
+        }
         assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_some(), "预热后应命中弃用标记");
         assert!(app.definition_cached("/project/use.php", "legacySend", None).is_some(), "预热后应命中定义");
         drop(mock);
@@ -1373,11 +1352,15 @@ mod tests {
                 | WarmJob::Classes { name, .. } => name.clone(),
             })
             .collect();
-        assert_eq!(left, vec!["slow_search".to_string()], "Usages 留队、两个定义被暖：{left:?}");
+        assert_eq!(
+            left,
+            vec!["slow_search".to_string(), "older".to_string()],
+            "Usages 留队、每轮只暖一个（actor 留缝）：{left:?}"
+        );
         // 微冷却期内不重复快暖
         app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "later".into(), preferred: None });
         app.warm_quick();
-        assert_eq!(app.pending_warm.borrow().len(), 2, "3s 冷却期内不重复快暖");
+        assert_eq!(app.pending_warm.borrow().len(), 3, "3s 冷却期内不重复快暖");
         drop(mock);
     }
 

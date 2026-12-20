@@ -104,6 +104,13 @@ impl ChinesePhpDocument {
                     return Some(card);
                 }
         // c) 文件内定义卡片（解析出的类型降级为卡片头部标注）。
+        // 变量词没有「源码定义」可言，且 extract 是全文扫——0.5.27 实测每个变量
+        // 悬停都付 O(n)。大文件同理跳过（预渲染卡已覆盖已索引定义）。
+        if crate::support::text::byte_before_dollar(&doc.text, word.start)
+            || (language == "php" && doc.text.len() > crate::app::LARGE_FILE_BYTES)
+        {
+            return None;
+        }
         let definition = crate::parse::source_docs::extract_definition_for(&doc.text, &word.name, language)?;
         Some(crate::content::card::render_source_block(&container, &definition, &doc.path, &doc.path, language))
     }
@@ -120,12 +127,17 @@ impl HoverProvider for ChinesePhpDocument {
             }
         let hide_lsp = self.hide_lsp();
         if doc.language == "php" {
-            // 用缓存分词，避免每次 hover 都全文 tokenize
-            let tokens = self.cached_tokens(doc);
+            // 大文件跳过分词（1.3MB 实测分词 5~6ms，wasm 翻倍）：走行/列回退解析，
+            // 缓存分词只给中小文件（0.5.27「还是慢」排查）。
             let offset = text::offset(&doc.text, at);
-            let analysis = match offset {
-                Some(off) => call::analyze_at(&doc.text, off, &tokens),
-                None => call::analyze(&doc.text, at.line, at.character),
+            let analysis = if doc.text.len() > crate::app::LARGE_FILE_BYTES {
+                call::analyze(&doc.text, at.line, at.character)
+            } else {
+                let tokens = self.cached_tokens(doc);
+                match offset {
+                    Some(off) => call::analyze_at(&doc.text, off, &tokens),
+                    None => call::analyze(&doc.text, at.line, at.character),
+                }
             };
             if let Some(call) = &analysis.call {
                 let usages = self.usages_cached(&doc.path, &call.name);

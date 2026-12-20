@@ -613,6 +613,11 @@ mod bench {
             let scan_ms = t.elapsed().as_secs_f64() * 1000.0;
 
             let t = Instant::now();
+            let tokens = crate::parse::call::tokenize(&text);
+            let tok_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let tok_n = tokens.len();
+
+            let t = Instant::now();
             let edges = edges_for(&text, &[]);
             let edges_ms = t.elapsed().as_secs_f64() * 1000.0;
 
@@ -640,8 +645,8 @@ mod bench {
             let ix_ms = t.elapsed().as_secs_f64() * 1000.0;
 
             println!(
-                "{name}: {n} bytes, scan {:.1}ms, edges_for {:.1}ms (defs {} refs {} aliases {}), call-walk {:.1}ms ({calls} parens), range-convert {:.1}ms",
-                scan_ms, edges_ms, edges.definitions.len(), edges.references.len(), edges.aliases.len(), walk_ms, ix_ms
+                "{name}: {n} bytes, scan {:.1}ms, tokenize {:.1}ms ({tok_n} tokens), edges_for {:.1}ms (defs {} refs {} aliases {}), call-walk {:.1}ms ({calls} parens), range-convert {:.1}ms",
+                scan_ms, tok_ms, edges_ms, edges.definitions.len(), edges.references.len(), edges.aliases.len(), walk_ms, ix_ms
             );
             let _ = scan;
             let _ = acc;
