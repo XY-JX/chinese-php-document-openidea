@@ -220,6 +220,25 @@ mod tests {
     }
 
     #[test]
+    fn tables_round_trip_every_entry() {
+        // 全表回环（0.5.27 数据压缩的安全网）：每条都解得出来、内容非空——
+        // 块边界、空块、头解析错误都由这条兜住。
+        for (key, _, _, _) in DOCUMENTS {
+            let body = document_for(key).unwrap_or_else(|| panic!("中文表解不出 {key}"));
+            assert!(!body.is_empty(), "{key} 中文内容为空");
+        }
+        for (key, _, _, _) in DOCUMENTS_EN {
+            assert!(original_for(key).is_some(), "英文表解不出 {key}");
+        }
+        for (key, _, _, _) in CONSTANTS {
+            assert!(constant_for(key).is_some(), "常量中文表解不出 {key}");
+        }
+        for (key, _, _, _) in CONSTANTS_EN {
+            assert!(constant_original_for(key).is_some(), "常量英文表解不出 {key}");
+        }
+    }
+
+    #[test]
     fn representative_functions_have_chinese_documents() {
         for name in ["strlen", "strpos", "array_map", "json_encode", "mb_strlen"] {
             let text = document_for(name).unwrap_or_else(|| panic!("缺失文档：{name}"));
