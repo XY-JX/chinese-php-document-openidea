@@ -181,6 +181,25 @@ mod tests {
     }
 
     #[test]
+    fn builtin_construct_empty_gets_chinese_card() {
+        // 0.5.24 用户实录：empty 有中译却回退到 LSP 英文卡——关键字护栏挡掉了手册卡。
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        let doc = Document {
+            path: "/project/a.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: "<?php\n$x = empty($y);\n".into(),
+        };
+        let at = Position::new(1, 5); // `empty` 词中
+        let hover = app.hover(&doc, at).expect("empty 应出卡");
+        assert!(hover.markdown.contains("检查变量是否为空") || hover.markdown.contains("说明"), "{}", hover.markdown);
+        assert!(!hover.markdown.contains("no source declaration"), "不得是构造占位文案");
+        drop(mock);
+    }
+
+    #[test]
     fn cross_file_hover_hits_prerendered_card() {
         // UX 契约：索引期预渲染后，跨文件 hover 首见即完整（零远程、零降级）。
         use openidea_plugin::indexing::DocumentIndexer;

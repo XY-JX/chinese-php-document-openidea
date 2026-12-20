@@ -677,7 +677,7 @@ mod tests {
     /// 直接断言首查会把「冷缓存返回空」误当成业务行为，负例尤其会假通过。
     fn warm_then<T>(app: &mut ChinesePhpDocument, mut f: impl FnMut(&mut ChinesePhpDocument) -> T) -> T {
         let _ = f(app);
-        app.warm_pending();
+        app.warm_pending_now();
         f(app)
     }
 

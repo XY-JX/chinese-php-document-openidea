@@ -72,6 +72,8 @@ pub struct ChinesePhpDocument {
     pub(crate) vendor_assoc: Cell<usize>,
     /// 首启引导已发（实例级；storage 可用时跨实例持久）。
     pub(crate) welcome_shown: Cell<bool>,
+    /// 上次预热时刻（冷却：大项目上不能每开一个文件就跑一遍全量预热）。
+    pub(crate) last_warm: Cell<Option<std::time::Instant>>,
     /// 项目根缓存（索引期渲染「来源」相对路径用；每实例查一次）。
     pub(crate) cached_root: RefCell<Option<String>>,
 }
@@ -718,7 +720,9 @@ impl ChinesePhpDocument {
             Some(usages) => format!("{card}\n\n{usages}"),
             None => card,
         };
-        let card = match self.problems_block(&doc.path) {
+        let hover_line = word.start.min(doc.text.len().saturating_sub(1));
+        let near_line = openidea_plugin::text::position(&doc.text, hover_line).line;
+        let card = match self.problems_block(&doc.path, near_line) {
             Some(problems) => format!("{card}\n\n{problems}"),
             None => card,
         };
@@ -766,7 +770,20 @@ impl ChinesePhpDocument {
     /// 后台消化预热队列：远程解析并写缓存（事件回调里跑，带任务壳、可取消）。
     /// 编辑路径的项目查询全部走这里——`project.symbols`/`read_file`/`search_text`
     /// 在大项目上 30~500ms 级，绝不能出现在 hover/诊断/补全的调用里（0.5.19 实测）。
+    /// 事件触发的预热（带 30s 冷却：大项目上不能每开一个文件就跑全量预热）。
     pub(crate) fn warm_pending(&mut self) {
+        if let Some(last) = self.last_warm.get()
+            && last.elapsed() < std::time::Duration::from_secs(30)
+            && self.pending_warm.borrow().len() < 24
+        {
+            return;
+        }
+        self.last_warm.set(Some(std::time::Instant::now()));
+        self.warm_pending_now();
+    }
+
+    /// 立即预热（无冷却）：显式调用与后台通道用。
+    pub(crate) fn warm_pending_now(&mut self) {
         let jobs: Vec<WarmJob> = {
             let mut queue = self.pending_warm.borrow_mut();
             std::mem::take(&mut *queue)
@@ -836,15 +853,21 @@ impl ChinesePhpDocument {
         self.nav.borrow_mut().record(path, defs, refs);
     }
 
-    /// 本文件问题段（IDE Problems 视图）：预算内才查，每文件最多 8 条。
-    pub(crate) fn problems_block(&self, doc_path: &str) -> Option<String> {
+    /// 本文件问题段（IDE Problems 视图）：预算内才查，**只留光标行附近**的 3 条——
+    /// 大项目里把全文件 ERROR 都贴进卡片是噪声（0.5.24 用户反馈）。
+    pub(crate) fn problems_block(&self, doc_path: &str, near_line: u32) -> Option<String> {
         if !self.edit_budget_left() {
             return None;
         }
         let files = host::problems(Some(doc_path)).ok()?;
         let mut rows = Vec::new();
         for file in &files {
-            for d in file.diagnostics.iter().take(8) {
+            for d in file
+                .diagnostics
+                .iter()
+                .filter(|d| d.range.start.line.abs_diff(near_line) <= 2)
+                .take(3)
+            {
                 let icon = match d.severity {
                     openidea_plugin::Severity::Error => "❌",
                     openidea_plugin::Severity::Warning => "⚠️",
@@ -904,7 +927,6 @@ impl Plugin for ChinesePhpDocument {
         // 能力——预热不值得多要能力，用 EditorFocused 顶上即可（0.5.19 激活失败教训）。
         host::subscribe(EventKind::FileSaved)?;
         host::subscribe(EventKind::FilesChanged)?;
-        host::subscribe(EventKind::EditorFocused)?;
         let _ = host::subscribe_paths("file-saved", &["**/*.php"]);
         // 实例重建后恢复用法计数（只影响展示；行样例由重索引/预热自愈）。
         self.nav.borrow_mut().seed_persisted(load_nav_counts());
@@ -934,7 +956,7 @@ impl Plugin for ChinesePhpDocument {
                     self.tokens_cache.borrow_mut().take();
                     sync_all(Some(ctx));
                 }
-                Event::FileSaved(_) | Event::FilesChanged(_) | Event::EditorFocused(_) => warm = true,
+                Event::FileSaved(_) | Event::FilesChanged(_) => warm = true,
                 Event::WatchedFilesChanged(_) => {
                     // 被监视的类定义文件变了：解析缓存整体失效（定义/源卡/类解析）。
                     self.definition_cache.borrow_mut().clear();
@@ -1194,7 +1216,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "hover 热路径不得触发 search_text");
         assert_eq!(app.pending_warm.borrow().len(), 12, "全部入队待预热");
         // 后台预热消化队列，结果进缓存；重查不再触发搜索。
-        app.warm_pending();
+        app.warm_pending_now();
         assert!(calls.load(Ordering::SeqCst) > 0, "预热应触发搜索");
         assert!(app.pending_warm.borrow().is_empty(), "队列应被消化");
         let fired = calls.load(Ordering::SeqCst);
@@ -1267,7 +1289,7 @@ mod tests {
         assert!(app.source_hover_cached("/project/use.php", "legacySend", None, "php").is_none());
         assert_eq!(app.pending_warm.borrow().len(), 3, "定义/弃用/类三类任务（定义与源码卡同任务去重）");
         // 预热后命中
-        app.warm_pending();
+        app.warm_pending_now();
         assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_some(), "预热后应命中弃用标记");
         assert!(app.definition_cached("/project/use.php", "legacySend", None).is_some(), "预热后应命中定义");
         drop(mock);
@@ -1298,10 +1320,27 @@ mod tests {
         mock.add_file("a.php", "<?php\n");
         let app = ChinesePhpDocument::default();
         // Problems 视图为空时无段；有条目时行内必须是可点的行号链接
-        let block = app.problems_block("/project/a.php");
+        let block = app.problems_block("/project/a.php", 1);
         if let Some(block) = block {
             assert!(block.contains("]("), "{block}");
         }
+        drop(mock);
+    }
+
+    #[test]
+    fn warm_respects_cooldown() {
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "f1".into() });
+        app.warm_pending();
+        assert!(app.last_warm.get().is_some());
+        let queued_at = app.last_warm.get();
+        // 冷却期内只攒不跑：任务留队、时间戳不推进
+        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "f2".into() });
+        app.warm_pending();
+        assert_eq!(app.last_warm.get(), queued_at, "30s 冷却期内不得重复预热");
+        assert_eq!(app.pending_warm.borrow().len(), 1, "任务应留在队列里");
         drop(mock);
     }
 

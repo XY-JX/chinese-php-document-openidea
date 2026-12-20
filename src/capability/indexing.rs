@@ -118,6 +118,11 @@ impl ChinesePhpDocument {
     /// 索引期预渲染定义卡：跨文件 hover 首见即完整（消除冷缓存降级）。
     /// 本文件定义的函数/方法就地抽签名与 docblock，渲染成与远程路径同布局的卡片。
     fn record_def_cards(&mut self, doc: &Document) {
+        // fuel 安全：预提取每符号要全文件扫一遍——大文件/多符号会把 index() 拖爆
+        // CPU 预算（0.5.23 实机：崩溃循环、hover 全空）。只对中小文件、少量符号做。
+        if doc.text.len() > crate::app::LARGE_FILE_BYTES {
+            return;
+        }
         let mut cards: Vec<(String, String)> = Vec::new();
         let scan = crate::parse::php_scan::scan(&doc.text);
         let root = self.project_root_for(&doc.path);
@@ -136,7 +141,7 @@ impl ChinesePhpDocument {
             if !seen.insert(symbol.name.clone()) {
                 continue;
             }
-            if cards.len() >= 64 {
+            if cards.len() >= 8 {
                 break;
             }
             let Some(definition) =

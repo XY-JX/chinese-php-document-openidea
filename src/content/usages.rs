@@ -56,6 +56,11 @@ pub fn find_usages(doc_path: &str, name: &str) -> Vec<Usage> {
             .unwrap_or(&m.location.path)
             .trim_start_matches(['/', '\\'])
             .to_string();
+        // 文件隔离：只收 PHP 家族（.php/.phtml/.inc/.phpN）——语言混写模板
+        // （blade.php、.phtml、Twig 里嵌 PHP）都落在这些后缀里，js/css/md 命中丢弃。
+        if !is_php_path(&m.location.path) {
+            continue;
+        }
         out.push(Usage {
             relative,
             absolute: m.location.path.clone(),
@@ -94,6 +99,18 @@ pub fn format_usages_block(usages: &[Usage]) -> Option<String> {
         })
         .collect();
     Some(format!("### 项目内用法\n\n{}", rows.join("\n")))
+}
+
+/// 是否 PHP 家族路径（语言混写模板兼容：后缀家族覆盖 blade.php / .phtml / .inc）。
+fn is_php_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".php") || lower.ends_with(".phtml") || lower.ends_with(".inc") {
+        return true;
+    }
+    // 历史多版本后缀：.php3 … .php8
+    lower
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.strip_prefix("php").is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())))
 }
 
 /// 该行是否是 `name` 的定义（`function foo(` / `def foo(` 之类），而非调用。
@@ -140,6 +157,20 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::{Location, Position, Range, TextMatch, TextSearch};
+
+    #[test]
+    fn php_path_isolation_allows_mixed_templates() {
+        // 文件隔离：js/css/md 命中丢弃；语言混写模板（blade.php / .phtml / .inc / .php8）保留。
+        assert!(is_php_path("D:/app/Service.php"));
+        assert!(is_php_path("/x/y.blade.php"));
+        assert!(is_php_path("/views/index.phtml"));
+        assert!(is_php_path("/legacy/util.inc"));
+        assert!(is_php_path("/old/a.php8"));
+        assert!(!is_php_path("/static/app.js"));
+        assert!(!is_php_path("/readme.md"));
+        assert!(!is_php_path("/style.css"));
+        assert!(!is_php_path("/tpl.html.twig"));
+    }
 
     #[test]
     fn filters_definition_lines_and_escapes_regex() {
