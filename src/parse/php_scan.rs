@@ -855,19 +855,6 @@ pub fn function_at(text: &str, name: &str) -> Option<usize> {
     let pattern = format!("function {name}");
     text.find(&pattern).map(|at| at + "function ".len())
 }
-
-/// 类声明位置：`class Name` / `interface Name` / `trait Name` / `enum Name`。
-pub fn class_at(text: &str, name: &str) -> Option<usize> {
-    for kw in ["class", "interface", "trait", "enum"] {
-        let pattern = format!("{kw} {name}");
-        if let Some(at) = text.find(&pattern) {
-            return Some(at + kw.len() + 1);
-        }
-    }
-    None
-}
-
-/// 去掉字符串两侧引号。
 pub fn unquote(s: &str) -> Option<String> {
     let s = s.trim();
     if s.len() >= 2 {

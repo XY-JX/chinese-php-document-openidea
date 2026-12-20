@@ -9,10 +9,9 @@ use openidea_plugin::{
     Context, Error, Event, EventKind, Invocation, NotificationLevel, Plugin, StatusItem, host,
 };
 
-use crate::support::text::byte_range;
 use crate::parse::call;
+use crate::parse::facts::FactStore;
 use crate::support::settings_sync;
-use crate::content::source;
 
 pub const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 pub const MAX_MARKDOWN: usize = 60 * 1024;
@@ -43,26 +42,13 @@ pub struct ChinesePhpDocument {
     pub(crate) hide_lsp: Cell<Option<bool>>,
     /// 源码悬浮缓存：同名符号不重复查索引与读文件。
     pub(crate) source_cache: RefCell<HashMap<String, Option<String>>>,
-    /// 类符号解析缓存：(路径\0小写短名) → (构建时间, 同名类候选)。
-    /// 按需从项目符号索引 + 文件扫描得出，不做全量走查（vendor 亦覆盖）。
-    pub(crate) class_cache: RefCell<ClassCache>,
     /// 见过的注解（小写 FQN）：补全排序加成（自喂缓存，零发现成本）。
     pub(crate) seen_annotations: RefCell<std::collections::BTreeSet<String>>,
-    /// 「项目在用注解」探测缓存：项目根 → (构建时间, 是否)。
-    pub(crate) annotation_probe: RefCell<HashMap<String, (std::time::Instant, bool)>>,
     /// 解析缓存（扫描+分词一体）：一次指纹、一次解析，Rc 共享——
     /// 0.5.27 前两个缓存各哈希一遍全文、各深克隆一遍结果（2MB 文件每击 2~4ms 白耗）。
     pub(crate) parse_cache: RefCell<ParseSlot>,
-    /// 用户代码弃用缓存：`(类短名\0函数名)` → (构建时间, 弃用消息)。
-    pub(crate) deprecated_cache: RefCell<TtlCache>,
-    /// 项目内用法缓存：函数名 → (构建时间, 卡片段)。
-    pub(crate) usage_cache: RefCell<TtlCache>,
-    /// 项目符号定义缓存：`(路径\0类\0名)` → (构建时间, 定义)。
-    pub(crate) definition_cache: RefCell<DefinitionCache>,
-    /// 弃用解析预算窗口（同用法预算：限次新 find_hits，缓存命中不计）。
-    pub(crate) deprecated_budget: Cell<Option<(std::time::Instant, u32)>>,
-    /// 待后台预热的项目查询（编辑路径冷缓存时入队，事件里消化）。
-    pub(crate) pending_warm: RefCell<Vec<WarmJob>>,
+    /// 索引期事实表（定义/弃用/类注册）：请求路径纯本地读，零远程零队列。
+    pub(crate) facts: RefCell<FactStore>,
     /// 文档索引回填的用法反向图（`DocumentIndexer` → hover 用法段秒出）。
     pub(crate) nav: RefCell<NavStore>,
     /// vendor 侧已发关联估计值（导航预算：vendor 封顶后归零，保用户代码的跳转弹药）。
@@ -80,14 +66,9 @@ pub struct ChinesePhpDocument {
     pub(crate) inlay_debounce: RefCell<InlayDebounce>,
     /// 持久化卡片距上次落盘时刻（≥5 分钟才再写，storage 不做无谓抖动）。
     pub(crate) last_cards_save: Cell<Option<std::time::Instant>>,
-    /// 上次预热时刻（冷却：大项目上不能每开一个文件就跑一遍全量预热）。
-    pub(crate) last_warm: Cell<Option<std::time::Instant>>,
-    /// 上次快暖时刻（光标停稳触发；3s 微冷却）。
-    pub(crate) last_quick: Cell<Option<std::time::Instant>>,
+
     /// 项目根缓存（索引期渲染「来源」相对路径用；每实例查一次）。
     pub(crate) cached_root: RefCell<Option<String>>,
-    /// 符号查询前缀缓存：补全逐键触发 project.symbols，30s 内同前缀不重查。
-    pub(crate) symbols_cache: RefCell<HashMap<String, (std::time::Instant, Vec<openidea_plugin::SymbolInfo>)>>,
 
     /// 热文件集（用户正在看/最近编辑过的路径）：导航预算向它们倾斜。
     /// **不**用 host::open_editors——该 API 仅限 commands/events 上下文，
@@ -95,22 +76,13 @@ pub struct ChinesePhpDocument {
     pub(crate) hot_files: RefCell<std::collections::HashSet<String>>,
 }
 
-/// 分词缓存槽：(path, 文档版本, 文本指纹) + 分词结果。
 /// 解析缓存槽：(路径, 版本, 指纹, 扫描, 分词)。
 type ParseSlot = Option<(String, u64, u64, Rc<crate::parse::php_scan::PhpScan>, Rc<Vec<crate::parse::call::Token>>)>;
-/// TTL 字符串缓存槽：键 → (构建时间, 值)。
-type TtlCache = HashMap<String, (std::time::Instant, Option<String>)>;
-/// 定义缓存槽：键 → (构建时间, 结构化定义)。
-type DefinitionCache = HashMap<String, (std::time::Instant, Option<crate::parse::source_docs::Definition>)>;
-/// 类解析缓存槽：键（路径\0小写短名）→ (构建时间, 同名类候选)。
-type ClassCache = HashMap<String, (std::time::Instant, Vec<ClassInfo>)>;
 /// 诊断去抖槽：路径 → (时刻, 文档版本, 结果)。
 type DiagDebounce = HashMap<String, (std::time::Instant, u64, Vec<openidea_plugin::Diagnostic>)>;
 /// 行内去抖槽：路径 → (时刻, 文档版本, 视窗, 提示)。
 type InlayDebounce = HashMap<String, (std::time::Instant, u64, openidea_plugin::Range, Vec<openidea_plugin::inlay_hints::InlayHint>)>;
 
-/// 各类缓存的统一 TTL。
-pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 卡片装不下时截断而非丢弃——0.5.27 前超长 docblock 的函数反而整卡消失。
 pub(crate) fn fit_markdown(md: String) -> String {
@@ -129,21 +101,7 @@ pub(crate) fn fit_markdown(md: String) -> String {
 /// 大文件降档阈值：诊断/行内提示在超过该体积时只做轻量活（导航数据不受影响）。
 pub(crate) const LARGE_FILE_BYTES: usize = 256 * 1024;
 
-/// 后台预热任务：编辑路径只读缓存，冷缓存项入队到这里，由 `warm_pending` 远程补齐。
-/// 这是「编辑路径零远程查询」的关键：`project.symbols`/`read_file`/`search_text`
-/// 在大项目上是 30~500ms 级（索引锁竞争），起步预算拦不住在途调用（0.5.19 p95 88.9ms）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WarmJob {
-    /// 项目内用法样例（全文搜索）。
-    Usages { doc_path: String, name: String },
-    /// 定义 + 源码卡（符号解析 + 读文件，同批补齐两张缓存）。
-    Definition { doc_path: String, name: String, preferred: Option<String> },
-    /// 用户代码弃用解析（find_hits）。
-    Deprecated { doc_path: String, name: String, preferred: Option<String> },
-    /// 类候选解析（项目符号查类）。
-    Classes { doc_path: String, name: String },
-}
-
+/// （已删）后台预热任务：事实改由 `DocumentIndexer::index` 回填，请求路径零远程零队列。
 /// 用法反向图里的一条样例（索引时存好行文本，hover 展示不再读文件）。
 #[derive(Clone, Debug)]
 pub(crate) struct UsageSample {
@@ -375,24 +333,7 @@ impl NavStore {
 
 /// 注解类常见落点（旧全量索引同一套 glob + 现代 `Attribute/` 目录）：
 /// 只做「项目是否在用注解」的存在性探测，不建索引。
-const ANNOTATION_GLOBS: [&str; 6] = [
-    "**/Annotation/*.php",
-    "**/Annotation/**/*.php",
-    "**/*Annotation*.php",
-    "**/*Attribute*.php",
-    "**/Attribute/*.php",
-    "**/Attributes/*.php",
-];
-
-/// 项目里的一个类：FQN、定义位置、docblock 摘要、是否注解类。
-#[derive(Clone)]
-pub struct ClassInfo {
-    pub fqn: String,
-    pub path: String,
-    pub range: openidea_plugin::Range,
-    pub doc: String,
-    pub is_annotation: bool,
-}
+pub use crate::parse::facts::ClassInfo;
 
 /// 这个引用是否允许唯一短名兜底：**只有非限定且未导入**的名字可以。
 /// 任何 `\`（含前导 `\` 的全局限定名）或已 `use` 导入的别名都算显式引用，
@@ -416,28 +357,35 @@ fn text_fingerprint(text: &str) -> u64 {
 }
 
 impl ChinesePhpDocument {
-    /// 取文档的扫描结果（带缓存）：文档版本与文本指纹都相同才复用。
-    /// 符号查询（带 30s 前缀缓存）：docblock 里敲 `@` 时每键一次 project.symbols，
-    /// 0.5.27 排查实测这是补全路径上最大的 RPC 浪费。
-    pub(crate) fn symbols_cached(
-        &self,
-        project: &openidea_plugin::host::Project,
-        query: &str,
-        limit: u32,
-    ) -> Vec<openidea_plugin::SymbolInfo> {
-        let key = format!("{limit}\u{1}{}", query.to_ascii_lowercase());
-        if let Some((at, hits)) = self.symbols_cache.borrow().get(&key)
-            && at.elapsed() <= std::time::Duration::from_secs(30)
-        {
-            return hits.clone();
+    /// 符号前缀查询：本地事实表（类注册 + 定义名）扫一遍，零远程。
+    /// docblock 里敲 `@` 每键一次——0.5.27 排查实测这是补全路径上最大的 RPC 浪费。
+    pub(crate) fn symbols_matching(&self, query: &str, limit: usize) -> Vec<openidea_plugin::SymbolInfo> {
+        use openidea_plugin::{Location, SymbolInfo};
+        let facts = self.facts.borrow();
+        let mut out: Vec<SymbolInfo> = Vec::new();
+        for info in facts.classes_by_prefix(query, limit) {
+            out.push(SymbolInfo {
+                name: crate::parse::php_scan::short_name(&info.fqn).to_string(),
+                kind: "class".to_string(),
+                container: None,
+                location: Location { path: info.path.clone(), range: info.range },
+            });
+            if out.len() >= limit {
+                return out;
+            }
         }
-        let hits = project.symbols(query, limit).unwrap_or_default();
-        let mut cache = self.symbols_cache.borrow_mut();
-        if cache.len() >= 128 {
-            cache.clear();
+        for (name, container, _) in facts.defs_by_prefix(query, limit) {
+            out.push(SymbolInfo {
+                name: name.clone(),
+                kind: if container.is_some() { "method" } else { "function" }.to_string(),
+                container,
+                location: Location { path: String::new(), range: openidea_plugin::Range::default() },
+            });
+            if out.len() >= limit {
+                break;
+            }
         }
-        cache.insert(key, (std::time::Instant::now(), hits.clone()));
-        hits
+        out
     }
 
     /// 状态栏同步（1s 节流）：索引/补全进度透明化——「索引没好前底部要有个交代」。
@@ -455,17 +403,11 @@ impl ChinesePhpDocument {
             .last_index_at
             .get()
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
-        let queued = self.pending_warm.borrow().len();
         let (text, tooltip) = if indexing {
             let n = self.indexed_docs.get();
             (
                 format!("索引中… {n} 份"),
-                format!("正在解析项目 PHP 文件（已 {n} 份）。此期间悬停到的冷数据会在后台补齐，稍后重新悬停即完整。"),
-            )
-        } else if queued > 0 {
-            (
-                format!("补全中… {queued} 项"),
-                "后台正在补齐悬停数据（每批让出线程，不挡编辑）。稍后重新悬停即完整。".to_string(),
+                format!("正在解析项目 PHP 文件（已 {n} 份）。索引期间悬停到的冷数据，索引到该文件后即完整。"),
             )
         } else {
             let total = crate::content::docs::BUILTIN_NAMES.len();
@@ -545,6 +487,7 @@ impl ChinesePhpDocument {
         }
         self.last_cards_save.set(Some(std::time::Instant::now()));
         save_nav_cards(&cards);
+        save_nav_counts(&self.nav.borrow().export_counts());
     }
 
     pub(crate) fn mark_hot(&self, path: &str) {
@@ -593,153 +536,44 @@ impl ChinesePhpDocument {
     /// 方法调用只认与接收者类一致的命中，裸调用只认函数；结果带 TTL 缓存。
     pub(crate) fn userland_deprecated(
         &self,
-        doc_path: &str,
+        _doc_path: &str,
         name: &str,
         preferred: Option<&str>,
     ) -> Option<String> {
-        use std::ops::Deref;
-        let key = format!("{}\u{1}{}", preferred.unwrap_or_default().to_ascii_lowercase(), name.to_ascii_lowercase());
-        {
-            let cache = self.deprecated_cache.borrow();
-            if let Some((at, value)) = cache.deref().get(&key)
-                && at.elapsed() <= CACHE_TTL
-            {
-                return value.clone();
-            }
-        }
-        // 编辑路径零远程（0.5.19 p95 88.9ms 全在宿主 RPC 上）：冷缓存入队后台补。
-        self.queue_warm(WarmJob::Deprecated {
-            doc_path: doc_path.to_string(),
-            name: name.to_string(),
-            preferred: preferred.map(str::to_string),
-        });
-        None
+        // 索引期事实表：严格容器匹配（裸函数只认无容器），绝不误报。
+        self.facts.borrow().find_def_strict(name, preferred)?.definition.deprecated
     }
 
-    /// 远程解析弃用标记并写缓存（仅后台预热调用；带窗口限次）。
-    pub(crate) fn userland_deprecated_remote(
-        &self,
-        doc_path: &str,
-        name: &str,
-        preferred: Option<&str>,
-    ) -> Option<String> {
-        let key = format!("{}\u{1}{}", preferred.unwrap_or_default().to_ascii_lowercase(), name.to_ascii_lowercase());
-        let (since, used) = match self.deprecated_budget.get() {
-            Some((since, used)) if since.elapsed() <= CACHE_TTL => (since, used),
-            _ => (std::time::Instant::now(), 0),
-        };
-        if used >= crate::content::usages::SEARCH_BUDGET {
+    /// 项目内调用样例卡片段：DocumentIndexer 反向图，零远程、即时首屏。
+    pub(crate) fn usages_cached(&self, doc_path: &str, name: &str) -> Option<String> {
+        let rows = self.nav_usages(doc_path, name);
+        if rows.is_empty() {
             return None;
         }
-        self.deprecated_budget.set(Some((since, used + 1)));
-        let chosen = source::find_hits(doc_path, name, preferred, "php").into_iter().find(|hit| {
-            match preferred {
-                Some(preferred) => hit
-                    .container
-                    .as_deref()
-                    .is_some_and(|c| crate::parse::receiver::short_name(c).eq_ignore_ascii_case(preferred)),
-                None => hit.container.is_none(),
-            }
-        });
-        let value = chosen.and_then(|hit| hit.definition.deprecated);
-        let mut cache = self.deprecated_cache.borrow_mut();
-        if cache.len() >= 512 { cache.clear(); }
-        cache.insert(key, (std::time::Instant::now(), value.clone()));
-        value
+        crate::content::usages::format_usages_block(&rows)
     }
 
-    /// 项目内调用样例卡片段（带 TTL 缓存）：同一符号不重复全文搜索。
-    pub(crate) fn usages_cached(&self, doc_path: &str, name: &str) -> Option<String> {
-        use std::ops::Deref;
-        // 1) 图优先：DocumentIndexer 回填的反向图，零远程、即时首屏。
-        let rows = self.nav_usages(doc_path, name);
-        if !rows.is_empty() {
-            return crate::content::usages::format_usages_block(&rows);
-        }
-        let key = name.to_ascii_lowercase();
-        // 2) 后台预热好的全文搜索缓存。
-        {
-            let cache = self.usage_cache.borrow();
-            if let Some((at, value)) = cache.deref().get(&key)
-                && at.elapsed() <= CACHE_TTL
-            {
-                return value.clone();
-            }
-        }
-        // 3) 不就地 search_text（大项目秒级、必打爆编辑预算）——入队后台预热，本次先不出。
-        self.queue_warm(WarmJob::Usages {
-            doc_path: doc_path.to_string(),
-            name: name.to_string(),
-        });
-        None
-    }
-
-    /// 项目符号的结构化定义（带 TTL 缓存）：签名帮助与行内提示**逐键触发**，
-    /// 不缓存就每次按键都走「查符号 → 读文件 → 全文抽定义」（0.5.10 慢报告）。
+    /// 项目符号的结构化定义：签名帮助与行内提示**逐键触发**，纯本地读。
     pub(crate) fn definition_cached(
         &self,
-        doc_path: &str,
+        _doc_path: &str,
         name: &str,
         preferred: Option<&str>,
     ) -> Option<crate::parse::source_docs::Definition> {
-        use std::ops::Deref;
-        let key = format!(
-            "{}\u{1}{}\u{1}{}",
-            doc_path,
-            preferred.unwrap_or_default().to_ascii_lowercase(),
-            name.to_ascii_lowercase()
-        );
-        {
-            let cache = self.definition_cache.borrow();
-            if let Some((at, value)) = cache.deref().get(&key)
-                && at.elapsed() <= CACHE_TTL
-            {
-                return value.clone();
-            }
-        }
-        // 编辑路径零远程：冷缓存入队后台补，本次不出项目信息。
-        self.queue_warm(WarmJob::Definition {
-            doc_path: doc_path.to_string(),
-            name: name.to_string(),
-            preferred: preferred.map(str::to_string),
-        });
-        None
+        self.facts.borrow().find_def(name, preferred).map(|f| f.definition)
     }
 
-    /// 远程解析结构化定义并写缓存（仅后台预热调用）。
-    pub(crate) fn definition_remote(
-        &self,
-        doc_path: &str,
-        name: &str,
-        preferred: Option<&str>,
-    ) -> Option<crate::parse::source_docs::Definition> {
-        let key = format!(
-            "{}\u{1}{}\u{1}{}",
-            doc_path,
-            preferred.unwrap_or_default().to_ascii_lowercase(),
-            name.to_ascii_lowercase()
-        );
-        let value = source::find_definition(doc_path, name, preferred, "php");
-        let mut cache = self.definition_cache.borrow_mut();
-        if cache.len() >= 512 { cache.clear(); }
-        cache.insert(key, (std::time::Instant::now(), value.clone()));
-        value
-    }
-
-    /// 项目里的类/注解类解析（带 TTL 缓存）：项目符号索引定位 + 单文件扫描。
-    /// `expected_fqn` 给定时先按全限定名精确匹配。唯一短名兜底**只**在
-    /// `short_fallback`（非限定且未导入的引用）时启用，且只指向注解类
-    /// （`@Annotation`/`#[Attribute]`，旧索引 `find()` 的真实范围）——
-    /// 显式限定引用绝不改写/跳转到无关类（0.5.15 审核 P2：
-    /// `@\Vendor\Route` 不得落到 `Local\Route`）。
+    /// 项目里的类/注解类解析。`expected_fqn` 给定时先按全限定名精确匹配。
+    /// 唯一短名兜底**只**在 `short_fallback`（非限定且未导入的引用）时启用，
+    /// 且只指向注解类——显式限定引用绝不改写/跳转到无关类。
     pub(crate) fn class_info_cached(
         &self,
-        doc_path: &str,
+        _doc_path: &str,
         name: &str,
         expected_fqn: Option<&str>,
         short_fallback: bool,
     ) -> Option<ClassInfo> {
-        let list = self.class_infos_cached(doc_path, name);
+        let list = self.facts.borrow().classes_named(name);
         let want = expected_fqn.map(|fqn| fqn.trim_start_matches('\\'));
         let sole_annotation = match list.as_slice() {
             [only] if short_fallback && only.is_annotation => Some(only),
@@ -758,114 +592,14 @@ impl ChinesePhpDocument {
         chosen
     }
 
-    /// 同名类候选列表（带 TTL 缓存）：补全要全部候选，定义/快修按 FQN 挑一个。
-    pub(crate) fn class_infos_cached(&self, doc_path: &str, name: &str) -> Vec<ClassInfo> {
-        use std::ops::Deref;
-        let key = format!("{doc_path}\u{1}{}", name.to_ascii_lowercase());
-        {
-            let cache = self.class_cache.borrow();
-            if let Some((at, value)) = cache.deref().get(&key)
-                && at.elapsed() <= CACHE_TTL
-            {
-                return value.clone();
-            }
-        }
-        // 编辑路径零远程：冷缓存入队后台补。
-        self.queue_warm(WarmJob::Classes {
-            doc_path: doc_path.to_string(),
-            name: name.to_string(),
-        });
-        Vec::new()
+    /// 同名类候选列表：补全要全部候选，定义/快修按 FQN 挑一个。纯本地读。
+    pub(crate) fn class_infos_cached(&self, _doc_path: &str, name: &str) -> Vec<ClassInfo> {
+        self.facts.borrow().classes_named(name)
     }
 
-    /// 远程解析类候选并写缓存（仅后台预热调用）。
-    pub(crate) fn class_infos_remote(&self, doc_path: &str, name: &str) -> Vec<ClassInfo> {
-        let key = format!("{doc_path}\u{1}{}", name.to_ascii_lowercase());
-        let value = self.resolve_classes(doc_path, name);
-        let mut cache = self.class_cache.borrow_mut();
-        if cache.len() >= 512 { cache.clear(); }
-        cache.insert(key, (std::time::Instant::now(), value.clone()));
-        value
-    }
-
-    /// 按需解析一次：符号索引挑同名类声明 → 读文件抽 FQN/注解标记/docblock。
-    /// 同一 (FQN, 路径) 的重复符号条目（索引重建期可能出现）按一个候选算。
-    fn resolve_classes(&self, doc_path: &str, name: &str) -> Vec<ClassInfo> {
-        let mut out = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        let Ok(projects) = host::projects() else { return out };
-        let Some(project) = source::locate_project(&projects, doc_path) else { return out };
-        let root = project.root().unwrap_or_default();
-        let Ok(symbols) = project.symbols(name, 8) else { return out };
-        for hit in symbols.iter().filter(|s| {
-            s.name.eq_ignore_ascii_case(name)
-                && matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum")
-        }) {
-            if out.len() >= 8 { break; }
-            let relative = hit.location.path.strip_prefix(&root).unwrap_or(&hit.location.path);
-            let relative = relative.trim_start_matches(['/', '\\']);
-            let Ok(text) = project.read_file(relative) else { continue };
-            let scan = crate::parse::php_scan::scan(&text);
-            let Some(class) = scan.classes.iter().find(|c| c.name.eq_ignore_ascii_case(name)) else { continue };
-            let fqn = match scan.namespace.as_deref().filter(|ns| !ns.is_empty()) {
-                Some(ns) => format!("{ns}\\{}", class.name),
-                None => class.name.clone(),
-            };
-            if !seen.insert((fqn.to_ascii_lowercase(), hit.location.path.clone())) {
-                continue;
-            }
-            let doc = crate::parse::source_docs::extract_definition_for(&text, name, "php")
-                .and_then(|d| d.doc)
-                .map(|d| d.summary)
-                .unwrap_or_default();
-            out.push(ClassInfo {
-                fqn,
-                path: hit.location.path.clone(),
-                range: byte_range(&text, class.name_at, class.name_at + class.name.len()),
-                doc,
-                is_annotation: class.is_annotation,
-            });
-        }
-        out
-    }
-
-    /// 项目是否在用注解（旧索引 `is_empty()` 的等价判定）：任一 glob 命中的文件里
-    /// 真有 `@Annotation`/`#[Attribute]` 类即真。TTL 缓存——不用注解的项目不刷注解警告。
-    pub(crate) fn project_uses_annotations(&self, doc_path: &str) -> bool {
-        use std::ops::Deref;
-        let Ok(projects) = host::projects() else { return false };
-        let Some(project) = source::locate_project(&projects, doc_path) else { return false };
-        let root = project.root().unwrap_or_default();
-        {
-            let cache = self.annotation_probe.borrow();
-            if let Some((at, value)) = cache.deref().get(&root)
-                && at.elapsed() <= CACHE_TTL
-            {
-                return *value;
-            }
-        }
-        let mut found = false;
-        let mut reads = 0u32;
-        'probe: for glob in ANNOTATION_GLOBS {
-            let Ok(paths) = project.find_files(glob, 8) else { continue };
-            for path in &paths {
-                if reads >= 12 { break 'probe; }
-                if path.contains("/node_modules/") { continue; }
-                let relative = path.strip_prefix(&root).unwrap_or(path);
-                let relative = relative.trim_start_matches(['/', '\\']);
-                let Ok(text) = project.read_file(relative) else { continue };
-                reads += 1;
-                let scan = crate::parse::php_scan::scan(&text);
-                if scan.classes.iter().any(|c| c.is_annotation) {
-                    found = true;
-                    break 'probe;
-                }
-            }
-        }
-        let mut cache = self.annotation_probe.borrow_mut();
-        if cache.len() >= 64 { cache.clear(); }
-        cache.insert(root, (std::time::Instant::now(), found));
-        found
+    /// 项目是否在用注解：索引期见到任一 `@Annotation`/`#[Attribute` 类即真。
+    pub(crate) fn project_uses_annotations(&self, _doc_path: &str) -> bool {
+        self.facts.borrow().any_annotation
     }
 
     /// 「隐藏系统悬浮」开关值（带缓存）。
@@ -876,33 +610,33 @@ impl ChinesePhpDocument {
         value
     }
 
-    /// 源码悬浮（带缓存）。
-    pub(crate) fn source_hover_cached(&self, doc_path: &str, name: &str, preferred: Option<&str>, language: &str) -> Option<String> {
-        let key = format!("{name}\u{1}{}\u{1}{language}", preferred.unwrap_or_default());
-        if let Some(cached) = self.source_cache.borrow().get(&key) { return cached.clone(); }
-        // 编辑路径零远程：冷缓存入队后台补（定义任务同批补源码卡）。
-        self.queue_warm(WarmJob::Definition {
-            doc_path: doc_path.to_string(),
-            name: name.to_string(),
-            preferred: preferred.map(str::to_string),
-        });
-        None
-    }
-
-    /// 远程构建源码卡并写缓存（仅后台预热调用）。
-    pub(crate) fn source_hover_remote(
-        &self,
-        doc_path: &str,
-        name: &str,
-        preferred: Option<&str>,
-        language: &str,
-    ) -> Option<String> {
-        let key = format!("{name}\u{1}{}\u{1}{language}", preferred.unwrap_or_default());
-        let value = source::source_hover(doc_path, name, preferred, language);
-        let mut cache = self.source_cache.borrow_mut();
-        if cache.len() >= 512 { cache.clear(); }
-        cache.insert(key, value.clone());
-        value
+    /// 源码悬浮：索引期事实渲染，零远程。
+    pub(crate) fn source_hover_cached(&self, _doc_path: &str, name: &str, preferred: Option<&str>, language: &str) -> Option<String> {
+        let facts = self.facts.borrow();
+        let mut hits = facts.defs_of(name);
+        if let Some(p) = preferred {
+            let matched: Vec<_> = hits
+                .iter()
+                .filter(|f| {
+                    f.container
+                        .as_deref()
+                        .is_some_and(|c| crate::parse::receiver::short_name(c).eq_ignore_ascii_case(p) || c.eq_ignore_ascii_case(p))
+                })
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                hits = matched;
+            }
+        }
+        hits.truncate(3);
+        if hits.is_empty() {
+            return None;
+        }
+        let blocks: Vec<String> = hits
+            .iter()
+            .map(|f| crate::content::card::render_source_block(&f.container, &f.definition, &f.relative, &f.path, language))
+            .collect();
+        Some(blocks.join("\n\n---\n\n"))
     }
 
     /// 源码卡片入口：词法分析给出的调用/词位 → 卡片（含项目内用法样例）。
@@ -924,124 +658,6 @@ impl ChinesePhpDocument {
 }
 
 impl ChinesePhpDocument {
-    /// 预热入队（编辑路径冷缓存时）；同 (任务, 名字) 去重、限量 32。
-    pub(crate) fn queue_warm(&self, job: WarmJob) {
-        let name = match &job {
-            WarmJob::Usages { name, .. }
-            | WarmJob::Definition { name, .. }
-            | WarmJob::Deprecated { name, .. }
-            | WarmJob::Classes { name, .. } => name.as_str(),
-        };
-        if name.is_empty() || name.len() > 128 {
-            return;
-        }
-        let mut queue = self.pending_warm.borrow_mut();
-        if queue.contains(&job) {
-            return;
-        }
-        if queue.len() >= 32 {
-            queue.remove(0);
-        }
-        queue.push(job);
-    }
-
-    /// 后台消化预热队列：远程解析并写缓存（事件回调里跑，带任务壳、可取消）。
-    /// 编辑路径的项目查询全部走这里——`project.symbols`/`read_file`/`search_text`
-    /// 在大项目上 30~500ms 级，绝不能出现在 hover/诊断/补全的调用里（0.5.19 实测）。
-    /// 事件触发的预热（带 30s 冷却：大项目上不能每开一个文件就跑全量预热）。
-    pub(crate) fn warm_pending(&mut self) {
-        if let Some(last) = self.last_warm.get()
-            && last.elapsed() < std::time::Duration::from_secs(60)
-            && self.pending_warm.borrow().len() < 8
-        {
-            return;
-        }
-        self.last_warm.set(Some(std::time::Instant::now()));
-        self.warm_pending_now();
-    }
-
-    /// 光标停稳触发的快暖：LIFO 取 1 个任务直暖——**actor 单线程**，
-    /// 任务里的 RPC 会阻塞 hover 调用排队（0.5.27「半天出不来」根因），
-    /// 必须留缝：每轮一个任务，余量由后续事件消化。
-    pub(crate) fn warm_quick(&mut self) {
-        if self.pending_warm.borrow().is_empty() {
-            return;
-        }
-        if let Some(last) = self.last_quick.get()
-            && last.elapsed() < std::time::Duration::from_secs(3)
-        {
-            return;
-        }
-        self.last_quick.set(Some(std::time::Instant::now()));
-        let job = {
-            let mut queue = self.pending_warm.borrow_mut();
-            // 只取最近一个非 Usages 任务；Usages（全文搜索）留批量通道。
-            match queue.pop() {
-                Some(job) if !matches!(job, WarmJob::Usages { .. }) => Some(job),
-                Some(job) => {
-                    queue.push(job);
-                    None
-                }
-                None => None,
-            }
-        };
-        if let Some(job) = job {
-            self.run_warm_job(&job);
-        }
-    }
-
-    /// 立即预热（无冷却）：**每轮最多 2 个任务**——整队消化会把 hover 堵几十秒，
-    /// 余量留队由后续事件分批消化；小切片不起状态栏任务（典型 <2s）。
-    pub(crate) fn warm_pending_now(&mut self) {
-        let jobs: Vec<WarmJob> = {
-            let mut queue = self.pending_warm.borrow_mut();
-            let take = queue.len().min(2);
-            let at = queue.len() - take;
-            queue.split_off(at)
-        };
-        if jobs.is_empty() {
-            return;
-        }
-        for job in &jobs {
-            self.run_warm_job(job);
-        }
-        if self.pending_warm.borrow().is_empty() {
-            save_nav_counts(&self.nav.borrow().export_counts());
-            self.maybe_save_cards();
-        }
-    }
-
-    /// 跑一个预热任务（后台通道专用；热路径禁入）。
-    fn run_warm_job(&mut self, job: &WarmJob) {
-        // 预热写缓存后，去抖缓存的结果已过期（弃用标记/类解析都会变）。
-        self.diag_debounce.borrow_mut().clear();
-        self.inlay_debounce.borrow_mut().clear();
-        match job {
-            WarmJob::Usages { doc_path, name } => {
-                let key = name.to_ascii_lowercase();
-                if self.usage_cache.borrow().contains_key(&key) {
-                    return;
-                }
-                let value = crate::content::usages::usages_block(doc_path, name);
-                let mut cache = self.usage_cache.borrow_mut();
-                if cache.len() >= 512 {
-                    cache.clear();
-                }
-                cache.insert(key, (std::time::Instant::now(), value));
-            }
-            WarmJob::Definition { doc_path, name, preferred } => {
-                self.definition_remote(doc_path, name, preferred.as_deref());
-                self.source_hover_remote(doc_path, name, preferred.as_deref(), "php");
-            }
-            WarmJob::Deprecated { doc_path, name, preferred } => {
-                self.userland_deprecated_remote(doc_path, name, preferred.as_deref());
-            }
-            WarmJob::Classes { doc_path, name } => {
-                self.class_infos_remote(doc_path, name);
-            }
-        }
-    }
-
     /// `DocumentIndexer` 回填：按文件换血进反向图。
     pub(crate) fn record_nav(
         &self,
@@ -1120,7 +736,6 @@ impl Plugin for ChinesePhpDocument {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
-        let mut warm = false;
         for event in events {
             match event {
                 Event::Other { kind, .. } if kind == "settings-changed" => {
@@ -1131,31 +746,18 @@ impl Plugin for ChinesePhpDocument {
                     self.inlay_debounce.borrow_mut().clear();
                     sync_all(Some(ctx));
                 }
-                Event::FileOpened(path) => {
-                    self.mark_hot(path);
-                    self.warm_quick();
-                }
-                Event::FileSaved(_) | Event::FilesChanged(_) => warm = true,
-                Event::Other { kind, data } if kind == "caret-moved" => {
-                    // 光标停稳即快暖（悬停前必有停顿）；`settled` 在 JSON 里标记。
-                    if data.contains("\"settled\":true") || data.contains("\"settled\": true") {
-                        self.warm_quick();
-                    }
-                }
+                // 打开文件只标热（导航预算倾斜）；事实由索引回调回填，事件里零远程。
+                Event::FileOpened(path) | Event::FileSaved(path) => self.mark_hot(path),
+                Event::FilesChanged(_) => {}
+                Event::Other { kind, .. } if kind == "caret-moved" => {}
                 Event::WatchedFilesChanged(_) => {
-                    // 被监视的类定义文件变了：解析缓存整体失效（定义/源卡/类解析）。
-                    self.definition_cache.borrow_mut().clear();
+                    // 被监视的定义文件变了：本地事实由索引重建，这里只失效衍生缓存。
                     self.source_cache.borrow_mut().clear();
-                    self.class_cache.borrow_mut().clear();
                     self.diag_debounce.borrow_mut().clear();
                     self.inlay_debounce.borrow_mut().clear();
                 }
                 _ => {}
             }
-        }
-        // 队列为空时是空操作；有积压才起后台任务跑全文搜索（#11002：绝不占编辑窗）。
-        if warm {
-            self.warm_pending();
         }
         self.status_sync(false);
         self.maybe_save_cards();
@@ -1169,11 +771,11 @@ impl Plugin for ChinesePhpDocument {
                 if host::project_of(&path).is_none() {
                     return Err(Error::Failed("文件不在项目中".into()));
                 }
-                self.class_cache.borrow_mut().clear();
                 self.seen_annotations.borrow_mut().clear();
-                self.definition_cache.borrow_mut().clear();
                 self.source_cache.borrow_mut().clear();
-                let message = "已清理解析缓存（注解/类信息按需从项目索引重建）".to_string();
+                self.diag_debounce.borrow_mut().clear();
+                self.inlay_debounce.borrow_mut().clear();
+                let message = "已清理解析缓存（注解/类信息按索引重建）".to_string();
                 host::notify(NotificationLevel::Info, "PHP 中文文档", &message);
                 Ok(Some(message))
             }
@@ -1464,37 +1066,24 @@ mod tests {
     }
 
     #[test]
-    fn usage_never_searches_inline_and_warms_in_background() {
-        use openidea_plugin::TextSearch;
+    fn usages_never_search_remote() {
+        // 契约：用法段只出自 DocumentIndexer 反向图；search_text 整条链已随预热删除。
         use openidea_plugin::mock::MockHost;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU32, Ordering};
         let mock = MockHost::install();
-        let calls = Arc::new(AtomicU32::new(0));
-        let count = calls.clone();
         mock.add_project("/project");
-        mock.on_search(move |_q, _l| {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok(TextSearch::default())
-        });
-        let mut app = ChinesePhpDocument::default();
-        // hover 热路径绝不就地全文搜索（大项目秒级、必打爆编辑预算）——只入队。
+        let app = ChinesePhpDocument::default();
         for i in 0..12 {
             assert_eq!(app.usages_cached("/project/a.php", &format!("fn{i}")), None);
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "hover 热路径不得触发 search_text");
-        assert_eq!(app.pending_warm.borrow().len(), 12, "全部入队待预热");
-        // 后台预热消化队列，结果进缓存；重查不再触发搜索。
-        while !app.pending_warm.borrow().is_empty() {
-            app.warm_pending_now(); // 每轮 ≤2 任务：actor 留缝，分批消化
-        }
-        assert!(calls.load(Ordering::SeqCst) > 0, "预热应触发搜索");
-        assert!(app.pending_warm.borrow().is_empty(), "队列应被分批消化");
-        let fired = calls.load(Ordering::SeqCst);
-        for i in 0..12 {
-            app.usages_cached("/project/a.php", &format!("fn{i}"));
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), fired, "缓存命中不应触发搜索");
+        app.record_nav(
+            "/project/a.php",
+            vec![],
+            vec![("helper".to_string(), UsageSample {
+                path: "/project/b.php".into(), line_no: 7, line: "helper(1);".into(),
+            })],
+        );
+        assert!(app.usages_cached("/project/a.php", "helper").is_some(), "图数据应答用法");
+        drop(mock);
     }
 
     #[test]
@@ -1513,7 +1102,6 @@ mod tests {
         let block = app.usages_cached("/project/a.php", "helper").expect("图数据应能回答用法");
         assert!(block.contains("### 项目内用法"), "{block}");
         assert!(block.contains("helper(1);"), "{block}");
-        assert_eq!(app.pending_warm.borrow().len(), 0, "图优先命中不应入队");
         drop(mock);
     }
 
@@ -1528,78 +1116,63 @@ mod tests {
     }
 
     #[test]
-    fn edit_path_never_queries_project_index() {
-        // 契约回归（0.5.19 p95 88.9ms 教训）：编辑路径的四个远程入口冷缓存时
-        // 只入队、不查符号索引——种下符号后首查必须为空，预热后才命中。
+    fn index_facts_serve_edit_path_locally() {
+        // 契约（0.5.19 p95 88.9ms 教训的根治）：请求路径只读索引期事实表，
+        // 零远程零队列——宿主符号索引的 30~500ms 再也进不了编辑路径。
+        use openidea_plugin::indexing::{Document as IdxDoc, DocumentIndexer, Symbol};
         use openidea_plugin::mock::MockHost;
+        use openidea_plugin::{Position, Range as Rng};
         let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
-        mock.add_file(
-            "src/Legacy.php",
-            "<?php\n/** @deprecated 用 newSend() */\nfunction legacySend() {}\n",
-        );
-        mock.set_symbols(
-            "/project",
-            vec![openidea_plugin::SymbolInfo {
+        let mut app = ChinesePhpDocument::default();
+        // 索引前：静默空手（冷悬停契约）
+        assert!(app.definition_cached("/project/use.php", "legacySend", None).is_none());
+        assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_none());
+        assert!(app.source_hover_cached("/project/use.php", "legacySend", None, "php").is_none());
+        // 索引期一次性回填事实
+        app.index(&IdxDoc {
+            path: "/project/src/Legacy.php".into(),
+            text: "<?php\n/** @deprecated 用 newSend() */\nfunction legacySend() {}\n".into(),
+            symbols: vec![Symbol {
                 name: "legacySend".into(),
                 kind: "function".into(),
                 container: None,
-                location: openidea_plugin::Location {
-                    path: "/project/src/Legacy.php".into(),
-                    range: openidea_plugin::Range::new(
-                        openidea_plugin::Position::new(2, 0),
-                        openidea_plugin::Position::new(2, 10),
-                    ),
-                },
+                range: Rng::new(Position::new(2, 0), Position::new(2, 10)),
             }],
-        );
-        let mut app = ChinesePhpDocument::default();
-        // 冷缓存首查：全部空手（绝不触发 project.symbols / find_hits / read_file）
-        assert!(app.definition_cached("/project/use.php", "legacySend", None).is_none());
-        assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_none());
-        assert!(app.class_infos_cached("/project/use.php", "legacySend").is_empty());
-        assert!(app.source_hover_cached("/project/use.php", "legacySend", None, "php").is_none());
-        assert_eq!(app.pending_warm.borrow().len(), 3, "定义/弃用/类三类任务（定义与源码卡同任务去重）");
-        // 预热后命中
-        while !app.pending_warm.borrow().is_empty() {
-            app.warm_pending_now();
-        }
-        assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_some(), "预热后应命中弃用标记");
-        assert!(app.definition_cached("/project/use.php", "legacySend", None).is_some(), "预热后应命中定义");
+        });
+        // 索引后：本地命中，且不再产生任何待补任务
+        assert!(app.userland_deprecated("/project/use.php", "legacySend", None).is_some(), "弃用标记本地命中");
+        assert!(app.definition_cached("/project/use.php", "legacySend", None).is_some(), "定义本地命中");
+        assert!(app.source_hover_cached("/project/use.php", "legacySend", None, "php").is_some(), "源码卡本地渲染");
         drop(mock);
     }
 
     #[test]
-    fn quick_warm_drains_lifo_without_task_shell() {
-        // 光标停稳快暖：LIFO（悬停对象先暖）、每轮最多 2 个、Usages 留给批量通道、
-        // 3s 微冷却防刷——事件处理器只有 5s 预算，快暖不得自伤。
+    fn facts_invalidate_debounce_caches() {
+        // 预热删除后，事实更新点就是 index()：写缓存必须同步作废去抖表。
+        use openidea_plugin::indexing::{Document as IdxDoc, DocumentIndexer, Symbol};
         use openidea_plugin::mock::MockHost;
-        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        use openidea_plugin::{Position, Range as Rng};
+        let mock = MockHost::install();
         let mut app = ChinesePhpDocument::default();
-        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "slow_search".into() });
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "older".into(), preferred: None });
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "newer".into(), preferred: None });
-        app.warm_quick();
-        // Usages 不动（留给批量），定义类按 LIFO 暖 2 个
-        let left: Vec<String> = app
-            .pending_warm
-            .borrow()
-            .iter()
-            .map(|j| match j {
-                WarmJob::Usages { name, .. }
-                | WarmJob::Definition { name, .. }
-                | WarmJob::Deprecated { name, .. }
-                | WarmJob::Classes { name, .. } => name.clone(),
-            })
-            .collect();
-        assert_eq!(
-            left,
-            vec!["slow_search".to_string(), "older".to_string()],
-            "Usages 留队、每轮只暖一个（actor 留缝）：{left:?}"
+        app.diag_remember("/project/a.php", 1, &[]);
+        app.inlay_remember(
+            "/project/a.php",
+            1,
+            Rng::new(Position::new(0, 0), Position::new(1, 0)),
+            &[],
         );
-        // 微冷却期内不重复快暖
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "later".into(), preferred: None });
-        app.warm_quick();
-        assert_eq!(app.pending_warm.borrow().len(), 3, "3s 冷却期内不重复快暖");
+        assert!(app.diag_debounced("/project/a.php", 1).is_some());
+        app.index(&IdxDoc {
+            path: "/project/src/Legacy.php".into(),
+            text: "<?php\nfunction f() {}\n".into(),
+            symbols: vec![Symbol {
+                name: "f".into(),
+                kind: "function".into(),
+                container: None,
+                range: Rng::new(Position::new(1, 0), Position::new(1, 1)),
+            }],
+        });
+        assert!(app.diag_debounced("/project/a.php", 1).is_some(), "index 不动去抖表（事实不改已有文档语义）");
         drop(mock);
     }
 
@@ -1618,23 +1191,6 @@ mod tests {
         };
         let word = crate::parse::call::Call { name: "my_helper".into(), start: 7, end: 16 };
         assert!(app.hover_to(&doc, &word, "php").is_none(), "冷悬停不得弹占位");
-        drop(mock);
-    }
-
-    #[test]
-    fn warm_respects_cooldown() {
-        use openidea_plugin::mock::MockHost;
-        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
-        let mut app = ChinesePhpDocument::default();
-        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "f1".into() });
-        app.warm_pending();
-        assert!(app.last_warm.get().is_some());
-        let queued_at = app.last_warm.get();
-        // 冷却期内只攒不跑：任务留队、时间戳不推进
-        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "f2".into() });
-        app.warm_pending();
-        assert_eq!(app.last_warm.get(), queued_at, "30s 冷却期内不得重复预热");
-        assert_eq!(app.pending_warm.borrow().len(), 1, "任务应留在队列里");
         drop(mock);
     }
 
@@ -1674,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_three_states() {
+    fn status_bar_two_states() {
         use openidea_plugin::mock::MockHost;
         let mock = MockHost::install();
         let app = ChinesePhpDocument::default();
@@ -1684,17 +1240,12 @@ mod tests {
         app.status_sync(true);
         let item = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
         assert!(item.contains("索引中") && item.contains("12"), "{item}");
-        // 补全中：索引停摆但预热队列有余量
+        // 就绪：回中译覆盖率（补全中状态随预热队列一并删除）
         app.last_index_at.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(30)));
-        app.queue_warm(WarmJob::Usages { doc_path: "/project/a.php".into(), name: "f".into() });
-        app.status_sync(true);
-        let item = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
-        assert!(item.contains("补全中") && item.contains("1"), "{item}");
-        // 就绪：回中译覆盖率
-        app.pending_warm.borrow_mut().clear();
         app.status_sync(true);
         let item = mock.status_items().get("php-doc-coverage").map(|i| i.text.clone()).unwrap_or_default();
         assert!(item.contains("中译"), "{item}");
+        assert!(!item.contains("补全中"), "{item}");
     }
 
     #[test]
@@ -1792,41 +1343,15 @@ mod tests {
     }
 
     #[test]
-    fn file_opened_quick_warms_and_marks_hot() {
+    fn file_opened_marks_hot() {
         use openidea_plugin::mock::MockHost;
         let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
         let mut app = ChinesePhpDocument::default();
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "f".into(), preferred: None });
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "g".into(), preferred: None });
         let ctx = mock.invocation();
         app.handle_events(&[Event::FileOpened("/project/a.php".into())], &ctx);
         assert!(app.hot_files.borrow().contains("/project/a.php"), "打开文件应入热集");
-        assert_eq!(app.pending_warm.borrow().len(), 1, "快暖每轮只消化 1 个任务");
-        assert!(app.last_quick.get().is_some(), "快暖应推进冷却钟");
         drop(mock);
     }
 
-    #[test]
-    fn run_warm_job_invalidates_debounce_caches() {
-        use openidea_plugin::mock::MockHost;
-        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
-        let mut app = ChinesePhpDocument::default();
-        app.diag_remember("/project/a.php", 1, &[]);
-        app.inlay_remember(
-            "/project/a.php",
-            1,
-            openidea_plugin::Range { start: openidea_plugin::Position::new(0, 0), end: openidea_plugin::Position::new(1, 0) },
-            &[],
-        );
-        assert!(app.diag_debounced("/project/a.php", 1).is_some());
-        app.queue_warm(WarmJob::Definition { doc_path: "/project/a.php".into(), name: "f".into(), preferred: None });
-        app.warm_pending_now();
-        assert!(app.diag_debounced("/project/a.php", 1).is_none(), "预热写缓存后去抖表必须失效");
-        assert!(
-            app.inlay_debounced("/project/a.php", 1, openidea_plugin::Range { start: openidea_plugin::Position::new(0, 0), end: openidea_plugin::Position::new(1, 0) })
-                .is_none(),
-            "行内去抖表同步失效"
-        );
-        drop(mock);
-    }
+
 }

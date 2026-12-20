@@ -8,7 +8,9 @@ use openidea_plugin::host;
 use openidea_plugin::indexing::{Document, DocumentIndexer, Edges};
 
 use crate::app::{ChinesePhpDocument, UsageSample};
+use crate::parse::facts::{ClassInfo, DefFact};
 use crate::parse::nav_edges;
+use crate::support::text::byte_range;
 
 /// 单文件防御上限（病态文件兜底；正常文件远达不到）。
 const MAX_ANCHORS: usize = 2048;
@@ -143,6 +145,7 @@ impl ChinesePhpDocument {
             return;
         }
         let mut cards: Vec<(String, String)> = Vec::new();
+        let mut defs: Vec<(String, DefFact)> = Vec::new();
         let scan = crate::parse::php_scan::scan(&doc.text);
         let root = self.project_root_for(&doc.path);
         let relative = doc
@@ -199,8 +202,39 @@ impl ChinesePhpDocument {
                 "php",
             );
             cards.push((key, card));
+            defs.push((
+                symbol.name.clone(),
+                DefFact {
+                    owner: doc.path.clone(),
+                    container: symbol.container.clone(),
+                    path: doc.path.clone(),
+                    relative: relative.clone(),
+                    range: symbol.range,
+                    definition,
+                },
+            ));
         }
         self.nav.borrow_mut().record_cards(&doc.path, cards);
+        // 类注册：php_scan 的 ClassDecl + 命名空间即 FQN；注解类顺带点亮门槛。
+        let mut classes: Vec<ClassInfo> = Vec::new();
+        for class in &scan.classes {
+            if classes.len() >= 64 {
+                break;
+            }
+            let fqn = match scan.namespace.as_deref().filter(|ns| !ns.is_empty()) {
+                Some(ns) => format!("{ns}\\{}", class.name),
+                None => class.name.clone(),
+            };
+            classes.push(ClassInfo {
+                fqn,
+                path: doc.path.clone(),
+                range: byte_range(&doc.text, class.name_at, class.name_at + class.name.len()),
+                doc: class.doc.clone(),
+                is_annotation: class.is_annotation,
+            });
+        }
+        self.facts.borrow_mut().record_defs(&doc.path, defs);
+        self.facts.borrow_mut().record_classes(&doc.path, classes);
     }
 }
 
