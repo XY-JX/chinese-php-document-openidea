@@ -771,8 +771,8 @@ impl ChinesePhpDocument {
     /// 事件触发的预热（带 30s 冷却：大项目上不能每开一个文件就跑全量预热）。
     pub(crate) fn warm_pending(&mut self) {
         if let Some(last) = self.last_warm.get()
-            && last.elapsed() < std::time::Duration::from_secs(30)
-            && self.pending_warm.borrow().len() < 24
+            && last.elapsed() < std::time::Duration::from_secs(60)
+            && self.pending_warm.borrow().len() < 8
         {
             return;
         }
