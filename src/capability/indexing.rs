@@ -20,9 +20,6 @@ const MAX_ALIASES: usize = 240;
 /// 把宿主 20 万关联总帽让给用户自己的代码——**快速定位（调用点引用）优先**：
 /// 跳转靠的是引用锚点，砍引用 = 伤跳转首屏（宿主 navigation_at 按光标锚点查）。
 const VENDOR_ASSOC_BUDGET: usize = 40_000;
-/// 未打开文件的每文件引用上限：20 万总帽下要给「正看的文件」留全量，
-/// 其他文件克制出引用（定义/别名照出——跳转目标不受影响）。
-const REFS_CLOSED_FILE: usize = 16;
 /// 打开中文件的每文件引用上限（跳转弹药全量保留）。
 const REFS_OPEN_FILE: usize = 256;
 /// 参与 vendor 预算判定的路径片段（Composer 依赖目录）。
@@ -35,13 +32,25 @@ const LINE_WIDTH: usize = 120;
 
 impl DocumentIndexer for ChinesePhpDocument {
     fn index(&mut self, doc: &Document) -> Edges {
+        // 冷热分流（0.5.28 用户方案2 + 成熟 IDE 惯例：Intelephense 按需、PhpStorm 轻索引）：
+        // **未打开的文件零文本扫描**——打开 IDE 不再出现「索引中…20005 份」的全项目扫描风暴。
+        // 冷文件的跳转/悬停由宿主项目图快照 + 悬停按需解析（PSR-4/convention 定向读单文件）承担；
+        // 只有「当前打开展示窗口」里的文件才建立完整索引（全量边 + 事实 + 定义卡 + 用法样例）。
+        let is_open = self.hot_files.borrow().contains(&doc.path);
+        if !is_open {
+            return Edges {
+                definitions: Vec::new(),
+                references: Vec::new(),
+                aliases: Vec::new(),
+                markers: Vec::new(),
+            };
+        }
         let mut map = nav_edges::edges_for(&doc.text, &doc.symbols);
 
         // 引用预算按「是否打开」倾斜：打开中的文件全量（跳转弹药），其余克制——
         // 0.5.24 实测：无上限的引用把 20 万总帽撑爆，排在后面的自家服务类
         // 整份被宿主拒收（日志 code/extend/service 一整排 skip）。
-        let is_open = self.hot_files.borrow().contains(&doc.path);
-        let ref_cap = if is_open { REFS_OPEN_FILE } else { REFS_CLOSED_FILE };
+        let ref_cap = REFS_OPEN_FILE;
         if map.references.len() > ref_cap {
             map.references.truncate(ref_cap);
         }
@@ -157,7 +166,10 @@ impl ChinesePhpDocument {
         let mut seen = std::collections::HashSet::new();
         for symbol in &doc.symbols {
             let kind = symbol.kind.to_ascii_lowercase();
-            if !matches!(kind.as_str(), "function" | "method" | "constructor") {
+            if !matches!(
+                kind.as_str(),
+                "function" | "method" | "constructor" | "const" | "constant" | "class" | "interface" | "trait" | "enum"
+            ) {
                 continue;
             }
             if !seen.insert(symbol.name.clone()) {
@@ -166,22 +178,37 @@ impl ChinesePhpDocument {
             if cards.len() >= 64 {
                 break;
             }
-            // 窗口截取：签名与 docblock 都在符号近旁，没必要全文件找。
-            let start = openidea_plugin::text::offset(&doc.text, symbol.range.start)
-                .unwrap_or(0)
-                .saturating_sub(2048);
-            let end = openidea_plugin::text::offset(&doc.text, symbol.range.end)
-                .unwrap_or(doc.text.len())
-                .saturating_add(2048)
-                .min(doc.text.len());
-            let window = doc.text.get(start..end).unwrap_or(&doc.text);
-            let Some(definition) =
-                crate::parse::source_docs::extract_definition_for(window, &symbol.name, "php")
-            else {
+            // 优先按符号位置整行提取（确定、无窗口错位）；宿主偏移语义不符时
+            // 回退窗口扫描（符号近旁 2KB）。
+            let name_offset = openidea_plugin::text::offset(&doc.text, symbol.range.start);
+            let definition = name_offset
+                .and_then(|off| {
+                    crate::parse::source_docs::extract_definition_at(&doc.text, off, symbol.name.len())
+                })
+                .or_else(|| {
+                    let start = name_offset.unwrap_or(0).saturating_sub(2048);
+                    let end = openidea_plugin::text::offset(&doc.text, symbol.range.end)
+                        .unwrap_or(doc.text.len())
+                        .saturating_add(2048)
+                        .min(doc.text.len());
+                    let window = doc.text.get(start..end).unwrap_or(&doc.text);
+                    crate::parse::source_docs::extract_definition_for(window, &symbol.name, "php")
+                });
+            let Some(definition) = definition else {
                 continue;
             };
             let key = match kind.as_str() {
-                "function" => crate::parse::nav_edges::class_key(&symbol.name, &scan),
+                "function" | "class" | "interface" | "trait" | "enum" => {
+                    crate::parse::nav_edges::class_key(&symbol.name, &scan)
+                }
+                "const" | "constant" => match symbol.container.as_deref().filter(|c| !c.is_empty()) {
+                    Some(container) => format!(
+                        "{}#{}",
+                        crate::parse::nav_edges::class_key(container, &scan),
+                        symbol.name
+                    ),
+                    None => crate::parse::nav_edges::class_key(&symbol.name, &scan),
+                },
                 _ => format!(
                     "{}#{}",
                     crate::parse::nav_edges::class_key(
@@ -235,6 +262,7 @@ impl ChinesePhpDocument {
         }
         self.facts.borrow_mut().record_defs(&doc.path, defs);
         self.facts.borrow_mut().record_classes(&doc.path, classes);
+        self.facts_dirty.set(true);
     }
 }
 
@@ -270,9 +298,25 @@ mod tests {
     }
 
     #[test]
+    fn index_cold_file_does_zero_work() {
+        // 冷热分流契约（0.5.28）：未打开的文件零文本扫描、零事实、零「索引中」状态——
+        // 打开 IDE 不再出现全项目扫描风暴（用户实测「都在扫描文件」的根治）。
+        let _mock = openidea_plugin::mock::MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        let d = doc("<?php\nfunction helper() {}\nhelper(1);\nhelper(2);\n");
+        let edges = app.index(&d);
+        assert!(edges.definitions.is_empty() && edges.references.is_empty() && edges.aliases.is_empty(),
+            "冷文件必须返回空边：{:?}", edges.definitions);
+        assert!(app.nav.borrow().samples_for_name("helper", 24).is_empty(), "冷文件不回填用法样例");
+        assert!(app.facts.borrow().defs_of("helper").is_empty(), "冷文件不抽事实");
+        assert!(app.last_index_at.get().is_none(), "冷文件不得触发「索引中」状态栏");
+    }
+
+    #[test]
     fn index_fills_nav_graph_with_line_text() {
         let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
+        app.mark_hot("/project/a.php"); // 打开中的文件才建立完整索引
         let d = doc("<?php\nfunction helper() {}\nhelper(1);\nhelper(2);\n");
         let edges = app.index(&d);
         assert!(edges.definitions.iter().any(|a| a.key == "helper"), "{:?}", edges.definitions);
@@ -282,12 +326,14 @@ mod tests {
         let samples = app.nav.borrow().samples_for_name("helper", 24);
         assert!(samples.iter().any(|s| s.line == "helper(1);"), "{samples:?}");
         assert!(samples.iter().any(|s| s.line_no == 3), "{samples:?}");
+        assert!(app.last_index_at.get().is_some(), "热文件索引应更新状态栏时间");
     }
 
     #[test]
     fn index_caps_anchors_and_aliases() {
         let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
+        app.mark_hot("/project/big.php");
         let mut symbols = Vec::new();
         for i in 0..3000 {
             symbols.push(Symbol {
@@ -308,9 +354,9 @@ mod tests {
     }
 
     #[test]
-    fn nav_first_diet_preserves_call_sites() {
-        // 快速定位是基础功能：跳转靠「调用点引用锚点」。0.5.24 实测无上限的引用
-        // 会撑爆宿主 20 万关联总帽、自家服务类被整份拒收——预算按「是否打开」倾斜。
+    fn nav_hot_file_preserves_call_sites() {
+        // 快速定位是基础功能：跳转靠「调用点引用锚点」。打开中的文件全量保留；
+        // 冷文件零工作（IDE 原生导航 + 宿主快照兜底——用户方案2「正常只读 ide 索引」）。
         let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
         let mut text = String::from("<?php\n");
@@ -321,20 +367,21 @@ mod tests {
             text.push_str(&format!("helper_{i}(); strlen($x); array_map($f, $a);\n"));
         }
         let d = Document { path: "/project/app.php".into(), text: text.clone(), symbols: Vec::new() };
+        // 冷文件：零工作
         let edges = app.index(&d);
-        // 关闭文件：引用克制（16），内置调用全剔
-        assert_eq!(edges.references.len(), REFS_CLOSED_FILE, "关闭文件引用受限：{}", edges.references.len());
+        assert!(edges.references.is_empty(), "冷文件零引用");
+        // 打开中文件：200 个项目调用全保（跳转弹药），300 个内置仍全剔
+        app.mark_hot("/project/app.php");
+        let edges = app.index(&d);
+        assert_eq!(edges.references.len(), 200, "打开文件调用点引用必须全保：{}", edges.references.len());
         assert!(
             edges.references.iter().all(|a| !crate::content::docs::is_builtin(a.key.rsplit('\\').next().unwrap_or(a.key.as_str()))),
             "{:?}",
             edges.references
         );
-        // 打开中文件：200 个项目调用全保（跳转弹药），300 个内置仍全剔
-        app.mark_hot("/project/app.php");
-        let edges = app.index(&d);
-        assert_eq!(edges.references.len(), 200, "打开文件调用点引用必须全保：{}", edges.references.len());
 
-        // vendor 预算内正常进图；超预算后归零（用户代码的预算优先）
+        // vendor 预算内正常进图；超预算后归零（用户代码的预算优先）——仅对打开文件生效
+        app.mark_hot("/project/vendor/lib.php");
         let v = Document {
             path: "/project/vendor/lib.php".into(),
             text: "<?php\nfunction vf() { inner(); }\n".into(),
@@ -353,6 +400,7 @@ mod tests {
         // 结果确定、无递增性错误；索引回调里禁用 open_editors（commands/events only）。
         let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
+        app.mark_hot("/project/a.php");
         let text = "<?php\n/** 提交。 */\nfunction submit() {}\nclass S { /** 跑。 */\nfunction run() {} }\nsubmit();\nsubmit();\n";
         let d = Document {
             path: "/project/a.php".into(),
@@ -379,9 +427,10 @@ mod tests {
 
     #[test]
     fn prerender_covers_all_defs_with_window_extraction() {
-        // 首悬完整性优化（0.5.26）：每个定义都预渲染，不再只有 8 张卡。
+        // 首悬完整性优化（0.5.26）：打开中的文件每个定义都预渲染，不再只有 8 张卡。
         let _mock = openidea_plugin::mock::MockHost::install();
         let mut app = ChinesePhpDocument::default();
+        app.mark_hot("/project/a.php");
         let mut text = String::from("<?php\n/** 编号。 */\nfunction no0() {}\n");
         let mut symbols = vec![Symbol { name: "no0".into(), kind: "function".into(), container: None, range: range(2) }];
         for i in 1..12 {

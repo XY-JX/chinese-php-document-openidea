@@ -23,6 +23,38 @@ pub struct DocComment {
 const MODIFIERS: &[&str] = &["abstract ", "final ", "readonly ", "public ", "protected ", "private ", "static "];
 const CLASS_KINDS: &[&str] = &["class", "interface", "trait", "enum"];
 
+/// 关键字前缀剥离（大小写不敏感，后随空白才算）。
+fn strip_kw<'a>(rest: &'a str, kw: &str) -> Option<&'a str> {
+    let head = rest.get(..kw.len())?;
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let after = &rest[kw.len()..];
+    after.starts_with(|c: char| c.is_whitespace()).then_some(after)
+}
+
+/// PHP 8.3 类型常量 `const int NAME = 1`：目标串若以「类型 名字」两词开头且
+/// 名字后是 `=`/`;`，跳过类型词返回名字部分；否则原样返回。
+fn skip_leading_type(target: &str) -> &str {
+    let bytes = target.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'\\' | b'|' | b'&' | b'?') || bytes[i] >= 128)
+    {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return target;
+    }
+    let rest = target[i..].trim_start();
+    let w2 = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c >= '\u{80}')).unwrap_or(rest.len());
+    if w2 == 0 {
+        return target;
+    }
+    let after_w2 = rest[w2..].trim_start();
+    if after_w2.starts_with(['=', ';', ',']) { rest } else { target }
+}
+
 fn strip_modifiers(line: &str) -> &str {
     let mut rest = line.trim_start();
     loop {
@@ -56,31 +88,70 @@ fn find_word(text: &str, word: &str, from: usize) -> Option<usize> {
     None
 }
 
-fn is_definition_line(line: &str, name: &str) -> bool {
-    let rest = strip_modifiers(line);
-    if let Some(after) = rest.strip_prefix("function")
-        && after.starts_with(|c: char| c.is_whitespace()) {
-            let callee = after.trim_start().trim_start_matches('&').trim_start();
-            if word_starts_with(callee, name) && callee[name.len()..].trim_start().starts_with('(') { return true; }
+fn is_definition_line(masked_line: &str, raw_line: &str, name: &str) -> bool {
+    let rest = strip_modifiers(masked_line);
+    if let Some(after) = strip_kw(rest, "function") {
+        let callee = after.trim_start().trim_start_matches('&').trim_start();
+        if word_starts_with(callee, name) && callee[name.len()..].trim_start().starts_with('(') { return true; }
+    }
+    // 常量：const NAME = …（类常量可带修饰符；PHP 8.3 类型常量；多常量逗号列表）。
+    if let Some(after) = strip_kw(rest, "const") {
+        let target = skip_leading_type(after.trim_start());
+        // 逗号列表：`const A = 1, B = 2;` 的每一项都是定义位。
+        let mut list = target;
+        loop {
+            let wlen = list.find(|c: char| !(c.is_alphanumeric() || c == '_' || c >= '\u{80}')).unwrap_or(list.len());
+            if wlen == 0 { break; }
+            if list.get(..wlen).is_some_and(|w| w.eq_ignore_ascii_case(name))
+                && list[wlen..].trim_start().starts_with(['=', ';', ',']) {
+                return true;
+            }
+            let Some(comma) = list.find(',') else { break };
+            list = list[comma + 1..].trim_start();
         }
-    // 常量：const NAME = …（类常量可带修饰符）。
-    if let Some(after) = rest.strip_prefix("const")
-        && after.starts_with(|c: char| c.is_whitespace()) {
-            let target = after.trim_start();
-            return word_starts_with(target, name) && target[name.len()..].trim_start().starts_with(['=', ';']);
+    }
+    let trimmed = masked_line.trim();
+    // define('NAME', …) 形式的常量定义（大小写不敏感；允许 `define ( …` 的空格）。
+    // define 词必须出现在掩码行上（真代码位）——字符串里的 "define('X', 1)" 不算；
+    // 名字在掩码行里已被掩掉，从原文同偏移取回。`\define` 的前导反斜杠允许
+    // （find_word 把 `\` 算词字符会漏配，这里手写边界）。
+    let lowered = trimmed.to_ascii_lowercase();
+    let lbytes = lowered.as_bytes();
+    let mut define_at = None;
+    let mut search = 0usize;
+    while let Some(pos) = lowered[search..].find("define") {
+        let at = search + pos;
+        search = at + "define".len();
+        let before_ok = at == 0 || {
+            let b = lbytes[at - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b >= 128) && b != b'>' && b != b':'
+        };
+        let end = at + "define".len();
+        let after_ok = lbytes.get(end).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b >= 128));
+        if before_ok && after_ok {
+            define_at = Some(at);
+            break;
         }
-    let trimmed = line.trim();
-    // define('NAME', …) 形式的常量定义（大小写不敏感）。
-    if let Some(at) = trimmed.find("define(") {
-        let arg = trimmed[at + 7..].trim_start();
-        if let Some(quote) = arg.chars().next().filter(|c| *c == '\'' || *c == '"')
-            && let Some(end) = arg[1..].find(quote)
-                && arg[1..1 + end].eq_ignore_ascii_case(name) { return true; }
+    }
+    if let Some(at) = define_at {
+        // 掩码只把内容字节换成空格，行首空白不变——trimmed 与 raw_trimmed 逐字节对齐。
+        let raw_trimmed = raw_line.trim();
+        let after = raw_trimmed.get(at + "define".len()..).unwrap_or("").trim_start();
+        if let Some(rest) = after.strip_prefix('(') {
+            let arg = rest.trim_start();
+            if let Some(quote) = arg.chars().next().filter(|c| *c == '\'' || *c == '"')
+                && let Some(end) = arg[1..].find(quote)
+                    && arg[1..1 + end].eq_ignore_ascii_case(name) { return true; }
+        }
     }
     for kind in CLASS_KINDS {
-        if let Some(after) = rest.strip_prefix(*kind)
-            && after.starts_with(|c: char| c.is_whitespace())
-                && word_starts_with(after.trim_start(), name) { return true; }
+        if let Some(after) = strip_kw(rest, kind)
+            && word_starts_with(after.trim_start(), name) { return true; }
+    }
+    // 枚举 case 项（PHP 8.1+）：case NAME; / case NAME = 'v';（switch 的 `case X:` 不算）。
+    if let Some(after) = strip_kw(rest, "case") {
+        let target = after.trim_start();
+        if word_starts_with(target, name) && target[name.len()..].trim_start().starts_with(['=', ';']) { return true; }
     }
     let dollar = format!("${name}");
     if let Some(at) = find_word(trimmed, &dollar, trimmed.len()) {
@@ -240,17 +311,48 @@ fn deprecated_above(lines: &[&str], index: usize, doc: &Option<DocComment>) -> O
 }
 
 /// 提取 `name` 的第一条定义（签名行 + 紧邻 docblock）。
+/// 结构匹配在掩码文本上进行——字符串/注释里的假定义不算——签名从原文取。
 pub fn extract_definition(source: &str, name: &str) -> Option<Definition> {
     if name.is_empty() || name.len() > 128 { return None; }
+    let masked = crate::parse::decl_scan::mask_comments_and_strings(source);
+    extract_definition_masked(source, &masked, name)
+}
+
+/// 同 [`extract_definition`]，但掩码文本由调用方提供——同一文本在一次请求里被
+/// 逐调用点查询时（行内提示/签名帮助），全文掩码只应算一遍。
+pub fn extract_definition_masked(source: &str, masked: &str, name: &str) -> Option<Definition> {
+    if name.is_empty() || name.len() > 128 { return None; }
     let lines: Vec<&str> = source.lines().collect();
+    let masked_lines: Vec<&str> = masked.lines().collect();
     for (index, line) in lines.iter().enumerate() {
-        if !is_definition_line(line, name) { continue; }
-        let signature = line.trim().trim_end_matches('{').trim_end().to_string();
-        let doc = docblock_lines(&lines, index).map(|raw| parse_docblock(&raw));
-        let deprecated = deprecated_above(&lines, index, &doc);
-        return Some(Definition { signature, doc, deprecated });
+        let mline = masked_lines.get(index).copied().unwrap_or(line);
+        if !is_definition_line(mline, line, name) { continue; }
+        return Some(build_definition(&lines, index, line));
     }
     None
+}
+
+/// 在已知名字位置（字节偏移）处提取定义：签名 = 名字所在的整行，
+/// docblock = 该行上方紧邻的块。供声明扫描（decl_scan）已精确定位的调用方——
+/// 不做全文模糊匹配，没有窗口截断从字符串中间开始的错位问题。
+/// `name_start` 允许指向声明起点而非名字起点：只要该行含名字即采信。
+pub fn extract_definition_at(source: &str, name_start: usize, name_len: usize) -> Option<Definition> {
+    if name_len == 0 || name_start >= source.len() { return None; }
+    let name = source.get(name_start..name_start.saturating_add(name_len).min(source.len()))?;
+    let line_start = source[..name_start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let line_end = source[name_start..].find('\n').map(|p| name_start + p).unwrap_or(source.len());
+    let line = source.get(line_start..line_end)?.trim_end_matches('\r');
+    if !line.contains(name) { return None; }
+    let lines: Vec<&str> = source.lines().collect();
+    let line_index = source[..line_start].matches('\n').count();
+    Some(build_definition(&lines, line_index, line))
+}
+
+fn build_definition(lines: &[&str], index: usize, line: &str) -> Definition {
+    let signature = line.trim().trim_end_matches('{').trim_end().to_string();
+    let doc = docblock_lines(lines, index).map(|raw| parse_docblock(&raw));
+    let deprecated = deprecated_above(lines, index, &doc);
+    Definition { signature, doc, deprecated }
 }
 
 /// 按语言提取定义：PHP 走结构化解析；其他语言原样输出注释（不翻译、不解析标签）。
@@ -265,6 +367,13 @@ pub fn extract_definition_for(source: &str, name: &str, language: &str) -> Optio
         return Some(Definition { signature, doc, deprecated: None });
     }
     None
+}
+
+/// 同 [`extract_definition_for`]，PHP 路径的掩码文本由调用方提供（见
+/// [`extract_definition_masked`]）；其他语言忽略 `masked`。
+pub fn extract_definition_for_masked(source: &str, masked: &str, name: &str, language: &str) -> Option<Definition> {
+    if language == "php" { return extract_definition_masked(source, masked, name); }
+    extract_definition_for(source, name, language)
 }
 
 /// 通用定义行：语言关键字前缀，或 `name(` 且行内有声明关键字 / `=>` / `=`。
@@ -562,6 +671,100 @@ mod tests {
         let def = extract_definition_for(rust, "send_code", "rust").unwrap();
         assert_eq!(def.signature, "pub fn send_code(to: &str) -> Result<(), Error>");
         assert!(def.doc.unwrap().summary.starts_with("发送验证码。"));
+    }
+
+    #[test]
+    fn extracts_typed_const_signature() {
+        let source = "<?php\nclass Config {\n    /** 最大尺寸 */\n    const int MAX_SIZE = 100;\n    public const string NAME = 'test';\n}\n";
+        let max = extract_definition(source, "MAX_SIZE").unwrap();
+        assert_eq!(max.signature, "const int MAX_SIZE = 100;");
+        assert!(max.doc.unwrap().summary.contains("最大尺寸"));
+        let name = extract_definition(source, "NAME").unwrap();
+        assert_eq!(name.signature, "public const string NAME = 'test';");
+    }
+
+    #[test]
+    fn extracts_multi_const_comma_list_second_name() {
+        let source = "<?php\nconst A = 1, B = 2, C = 3;\n";
+        let b = extract_definition(source, "B").unwrap();
+        assert!(b.signature.contains("B = 2"), "{}", b.signature);
+    }
+
+    #[test]
+    fn extracts_enum_case_signature() {
+        let source = "<?php\nenum Status: string {\n    /** 激活状态 */\n    case Active = 'active';\n    case Inactive;\n}\n";
+        let active = extract_definition(source, "Active").unwrap();
+        assert_eq!(active.signature, "case Active = 'active';");
+        assert!(active.doc.unwrap().summary.contains("激活状态"));
+        let inactive = extract_definition(source, "Inactive").unwrap();
+        assert_eq!(inactive.signature, "case Inactive;");
+    }
+
+    #[test]
+    fn switch_case_label_not_extracted_as_definition() {
+        // 对抗：switch 的 case 标签不是 FOO 的定义
+        let source = "<?php\nswitch ($x) {\n    case FOO: break;\n}\n";
+        assert!(extract_definition(source, "FOO").is_none());
+    }
+
+    #[test]
+    fn extracts_define_uppercase_and_spaced() {
+        let source = "<?php\nDEFINE('APP_DEBUG', true);\ndefine ('SITE_NAME', 'qolai');\n\\define('GLOBAL_ONE', 1);\n";
+        assert!(extract_definition(source, "APP_DEBUG").is_some());
+        assert!(extract_definition(source, "SITE_NAME").is_some());
+        let global = extract_definition(source, "GLOBAL_ONE").expect("\\define 应识别");
+        assert!(global.signature.contains("GLOBAL_ONE"), "{}", global.signature);
+    }
+
+    #[test]
+    fn define_in_string_not_extracted() {
+        // 对抗：字符串里的 define('X', 1) 不是定义
+        let source = "<?php\n$s = \"define('FAKE_CONST', 1)\";\n";
+        assert!(extract_definition(source, "FAKE_CONST").is_none());
+    }
+
+    #[test]
+    fn enum_case_in_string_not_extracted() {
+        let source = "<?php\n$s = \"case FAKE_CASE;\";\n";
+        assert!(extract_definition(source, "FAKE_CASE").is_none());
+    }
+
+    #[test]
+    fn extract_definition_at_uses_exact_position() {
+        let source = "<?php\n\n/** 发送验证码 */\nfunction sendCode(string $to): void\n{\n}\n";
+        let at = source.find("sendCode").unwrap();
+        let def = extract_definition_at(source, at, "sendCode".len()).unwrap();
+        assert_eq!(def.signature, "function sendCode(string $to): void");
+        assert_eq!(def.doc.unwrap().summary, "发送验证码");
+    }
+
+    #[test]
+    fn extract_definition_at_define_and_enum_case() {
+        let source = "<?php\n/** 调试开关 */\ndefine('APP_DEBUG', true);\n/** 激活 */\n    case Active = 'active';\n";
+        let at = source.find("APP_DEBUG").unwrap();
+        let def = extract_definition_at(source, at, "APP_DEBUG".len()).unwrap();
+        assert_eq!(def.signature, "define('APP_DEBUG', true);");
+        assert_eq!(def.doc.unwrap().summary, "调试开关");
+        let at = source.find("Active").unwrap();
+        let def = extract_definition_at(source, at, "Active".len()).unwrap();
+        assert_eq!(def.signature, "case Active = 'active';");
+    }
+
+    #[test]
+    fn extract_definition_at_accepts_decl_start_hint() {
+        // 偏移指向声明起点而非名字起点：行内含名字即采信
+        let source = "<?php\npublic function index(): string\n{\n}\n";
+        let at = source.find("public").unwrap();
+        let def = extract_definition_at(source, at, "index".len()).unwrap();
+        assert_eq!(def.signature, "public function index(): string");
+    }
+
+    #[test]
+    fn extract_definition_at_rejects_wrong_line_and_bad_offset() {
+        let source = "<?php\nfunction f() {}\n";
+        assert!(extract_definition_at(source, 0, 8).is_none(), "偏移落在别的行且行内无名字应拒绝");
+        assert!(extract_definition_at(source, source.len() + 1, 3).is_none(), "越界偏移应拒绝");
+        assert!(extract_definition_at(source, 5, 0).is_none(), "零长度应拒绝");
     }
 
     #[test]

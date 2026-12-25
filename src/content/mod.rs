@@ -1,3 +1,4 @@
+pub mod builtin_methods;
 pub mod card;
 pub mod deprecated;
 pub mod docs;

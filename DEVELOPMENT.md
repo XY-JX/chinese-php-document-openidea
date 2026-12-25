@@ -150,7 +150,59 @@ function name(params): Type {}
 - **PHPDoc 片段**（`snippets/php.json`）：纯数据贡献点，8 个中文占位模板；CI staging 必须拷 `snippets/`（清单引用即入包）。
 - **翻译覆盖率状态栏**（`app.rs::set_coverage_status`）：`activate` 时按 `translated_count()/BUILTIN_NAMES.len()` 算百分比，`host::set_status_item` 显示「中译 xx%」。
 
-## 5. 开发与发布流程（速查）
+### 4.7 项目符号解析（PHP 特性驱动，>20k 文件项目）
+
+**根本约束**：宿主 `documentIndexers` 管线硬上限 20,000 个 PHP 文件（`plugin_navigation_files` 超限直接 Err），超此规模 `DocumentIndexer::index` **从不被调用**，FactStore 恒空。`project.symbols` 搜索在索引锁竞争期 30~500ms，必超编辑器 ~200ms 超时。wasm 单次调用 fuel 硬顶 5e9。
+
+**解析策略（按 PHP 特性分层）**：
+
+| 层 | 机制 | RPC | 说明 |
+|---|---|---|---|
+| 同文件 | `extract_one_symbol` → `decl_scan::find_declaration` 精准定位单个符号 | 0 | 从手上 `doc.text` 抽取，每符号一次（`extracted_paths` 缓存） |
+| `use` 导入 | `PhpScan.imports` → FQN | 0 | 已解析，直接查 |
+| `namespace` 兜底 | `namespace App\Foo;` + 裸名 → `App\Foo\Name` | 0 | 同命名空间函数 |
+| **PSR-4 定向读** | FQN → 算文件路径 → `read_file` 读**一个**文件 | 1 次小 RPC | `composer.json` 的 `autoload.psr-4` 一次读取缓存 |
+| 继承链 | `extends`/`implements`/`trait use` → 父类 FQN → PSR-4 | 1 次/级 | `ClassDecl.parents` 已解析 |
+| 全限定调用 | `\App\Helper\foo()` → 拆 namespace + name → PSR-4 | 1 次 | |
+| composer autoload.files | `helpers.php` 的全局函数/**define 常量/顶层 const** | 1 次/文件 | 首次加载 PSR-4 映射时顺带抽（最多 3 个） |
+| 首悬兜底 | 表里没货且映射未加载 → 借映射加载副作用抽 autoload.files | 1 次（缓存后 0） | 无命名空间文件悬停 define 常量靠这一步 |
+
+**关键区别**：`project.symbols` 是**搜索** 43k 文件（30-500ms→超时）；PSR-4 是读**一个已知路径**的文件（5-20ms）。
+
+**声明扫描（`parse/decl_scan.rs`，PHP 声明形式全表）**：关键字驱动单遍扫描（`function`/`const`/`class`/`interface`/`trait`/`enum`/`case`/`define`，大小写不敏感），先掩码注释与字符串（偏移不变、换行保留、引号保留——`define('NAME')` 的名字从原文同偏移取回），再做「修饰符任意顺序 + 声明边界」反向校验（`public final const` 与 `final public const` 同认，`abstract public static function` 等任意组合均识别）。覆盖：全局/类/接口/trait/enum 常量、类型常量 `const int|string NAME`（PHP 8.3，两词+`=` 判定、无关键字白名单，类类型常量同规则）、多常量逗号列表、`define('X',…)` 全变体（单双引号/`\define`/`define (` 空格/大写/`defined` 守卫模式）、枚举 case（`case A;`/`case A = 'v';`，枚举块内判定——排除 switch 的 `case X:` 与 `case X;`）、`abstract`/`final`/`readonly class`、抽象方法无体、引用返回 `function &f(`、属性与构造器提升参数（`private string $name`）、PHP 8.4 属性钩子。名字语义按 PHP：函数/类名大小写不敏感，常量与属性名大小写敏感。容器归属：类方法/类常量/枚举 case 自动带类名（花括号回走读块头），顶层声明为 None；签名提取走 `extract_definition_at`（按精确名字偏移整行取签名+上方 docblock）——不做窗口模糊匹配（窗口从字符串中间开始会让掩码错位）。`$this->name` 悬停走路径 a 出属性声明卡；裸 `$name` 悬停走路径 c 兜底（形参/属性/局部赋值声明卡，`is_callable_param_position` 括号回走区分 `f($x)` 与 `foo($x)`）。
+
+**热路径纪律**（违反即超时/崩溃）：
+- 悬停/定义/行内/签名/补全 → **零远程**，纯 FactStore 本地查
+- 诊断路径（`userland_deprecated`/`class_infos_cached`）→ 有界 1 次远程（去抖 300ms，非延迟敏感）
+- 非 PHP 语言（Python/JS/Go/Rust 等）→ hover 返回 `None`，交还 IDE 原生 LSP
+- 每次悬停最多 **1 次** PSR-4 解析（`resolved` 标志控制，防 RPC 风暴）
+
+**热路径缓存纪律**（0.5.27 优化轮）：
+- 文本指纹：`fingerprint_cached` 单槽备忘录（指针+长度键）——一次悬停里 `cached_scan`/`cached_tokens`/`cached_masked` 各自请求指纹，全文 FNV 只算一遍
+- 注释/字符串掩码：`cached_masked`（指针+长度+指纹键，最多 4 份）——同文本被悬停/行内/签名多处引用时只掩一遍；`find_declaration_masked`/`extract_definition_for_masked` 是消费入口。键含指纹——同址同长不同内容不命中陈旧掩码（对抗测试钉住）
+- 行内提示/签名帮助：掩码一次共享、**定义行查找保持逐点新鲜**（新敲的定义立即可见，有回归测试）——逐键热路径禁全文重掩码，但也不得以缓存换掉「刚敲的定义看得到」
+- 代码区补全：`symbol_completions` 复用 `cached_scan` 的扫描结果，不得再 `php_scan::scan` 全文重扫
+
+**FactStore 生命周期**：`extract_one_symbol`（同文件）/ `extract_from_file`（PSR-4）从手上文本或定向读入的文件抽取 → `merge_defs`/`record_classes` 入表（重索引按 owner 换血）→ 永久缓存。跨文件符号在定义文件被悬停过一次后永久命中。PHP 内置弃用/改名表里的函数（`mbereg` 等）**不抽取**（不是项目符号）。
+
+**PSR-4 路径计算**：`psr4_mappings()` 解析 composer.json（手写字节解析，不引入 JSON 库）→ `psr4_path_for(fqn, mappings)` 算路径 → 兜底试 `App\` → `src/`。`extract_from_file` 在目标文件里定位符号、窗口抽取定义。
+
+### 4.8 索引架构（0.5.28 冷热分流 + 持久化增量）
+
+用户实测「打开 IDE/文件都在扫描文件」的根治——结合用户两方案与成熟 IDE 惯例（Intelephense 持久化增量、PhpStorm 轻索引）：
+
+| 层 | 时机 | 做什么 | 不做什么 |
+|---|---|---|---|
+| L0 启动 | activate | 加载持久化事实/用法样例/定义卡/计数（storage，代数校验） | 零扫描 |
+| L1 宿主索引回调 | index() 冷文件 | **零工作**：空边直接返回，不碰 last_index_at（状态栏不再「索引中…20005 份」） | 不扫文本、不抽事实、不回填用法 |
+| L2 打开窗口 | index() 热文件 | 全量：导航边 + 事实 + 定义卡 + 用法样例（「只动态建立当前打开展示窗口里的索引」） | — |
+| L3 悬停按需 | hover | 冷文件符号：同文件抽取 / PSR-4 候选链 / common.php 约定 / 内置方法表——**首悬即有卡，不依赖任何索引** | — |
+| L4 增量更新 | FileSaved/FilesChanged/WatchedFilesChanged | `invalidate_file(path)`：该文件事实/用法/解析负缓存全部失效（纯内存），下次悬停/打开按需重建 | 事件上下文零 RPC |
+
+- 热文件集：FileOpened 事件 + 悬停（cached_scan 里 mark_hot）+ 索引过的文件自动变热，≤256。
+- 权衡（用户方案2 明确接受）：冷文件不产出「项目内用法」样例与镜片计数（打开后即有）；跳转对冷文件依赖宿主项目图快照 + IDE 原生导航。
+- 持久化格式：事实/类用 `\x1f` 字段分隔 + 64KB 分块 + 项目代数校验 + 有界（defs≤8000/classes≤4000/正文≤1.5MB）；用法样例≤1500 条。落盘时机：`maybe_save_cards`（≥5min 节流，脏标记触发）。
+- 关键实现：`FactStore::remove_file/export_defs/export_classes`、`NavStore::remove_file/export_samples/import_samples`、`invalidate_file`、`save_facts/load_facts/save_nav_samples/load_nav_samples`。
 
 ### 5.1 日常开发循环
 
@@ -370,7 +422,40 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 | **导航预算 = 跳转弹药** | 宿主按光标处**引用锚点**解析跳转（`navigation_at`）：砍引用 = 伤跳转首屏。20 万关联总帽下按「是否打开」倾斜（打开文件全量、其余克制、定义/别名恒全量）；内置函数引用是死重（定义在手册不在项目）可剔。 |
 | **GitHub API PR 评论端点** | PR 的会话评论走 `/repos/…/issues/N/comments`；`/pulls/N/comments` 是行内 review comment（缺 `commit_id`/`path` 直接 422 `No subschema in oneOf matched`）。同族坑：PowerShell `>` 重定向把 JSON 写成 UTF-16，node 再读就是带空格的乱码——API 落盘交给脚本自己 `writeFileSync`。 |
 | **系统代理半死时 git push 连环 reset** | `git push` 报 `Recv failure: Connection was reset` 多半是系统代理（127.0.0.1:7897）半死；`git -c http.proxy= -c https.proxy= push` 直连可过。node fetch（undici）默认**不走**系统代理，同一时段 API 往往比 git 稳，发布期脚本（gh-api.cjs 类）优先走 API 而不是 git 传输。 |
+| **>20k 项目 FactStore 恒空** | 宿主 `documentIndexers` 硬上限 20,000 PHP 文件，超限时 `index()` 从不被调用，`project.symbols` 在索引锁竞争期 30-500ms 必超编辑器超时。对策：从手上 `doc.text` 本地按需抽取事实（`extract_one_symbol` → `decl_scan`）+ PSR-4 定向读一个已知路径的文件（不是搜索）。悬停/定义/行内/签名热路径**零远程** |
+| **热路径禁 `project.symbols`** | 索引锁竞争期 30-500ms，必超编辑器 ~200ms 超时。逐键/逐悬停 provider 一律零远程；诊断路径去抖 300ms 可做有界 1 次远程 |
+| **`rfind` 全前缀扫描 O(n²)** | `find_word`/`word_before`/`enclosing_class` 的 `rfind`/`lines().rev()` 扫全前缀，大文件×多调用点直接烧穿 5e9 fuel 硬顶。对策：一律限窗 8KB（`text.get(lo..from)`） |
+| **字节扫描死循环** | `{` / `}` 分支处理花括号深度时忘记 `i += 1`，`i` 不动=无限循环。对策：每个分支必须保证 `i` 前进；对抗测试必含「10000 个连续 `{` 或 `}` 不挂起」 |
+| **Unicode 函数名不识别** | 字节扫描只接受 `is_ascii_alphanumeric`，中文 UTF-8 字节 >=128 被拒绝。对策：加 `|| *b >= 128` |
+| **PHP 内置函数当项目符号抽取** | `extract_all_functions_from_file` 会把 `function mbereg()` 当项目函数入表，污染 `deprecated_rename_actions`（判断「项目有同名定义则不改名」）。对策：抽取时跳过 `deprecated_function()`/`rename_target()` 命中的函数 |
+| **非 PHP 语言被插件干扰** | `SUPPORTED_LANGUAGES` 放行 Python/JS/Go 等，hover 展示源码卡片覆盖 IDE 原生 LSP。对策：非 PHP 语言 hover 直接 `return None`，交还 IDE 原生能力 |
+| **PSR-4 解析 RPC 风暴** | 每次悬停 miss 链式尝试 4-5 次 `resolve_via_psr4`（每次 2-3 次 `read_file`）= 十余次 RPC。对策：`resolved` 标志控制，每次悬停最多 1 次 PSR-4 解析 |
 | **文档缓存按 (path, 字节数) 键** | 同长度改写（如 `namespace App;`→花括号形态去尾填充）命中陈旧扫描，`use` 插到错误锚点、`php -l` 拒收——审核 P2（0.5.6）。对策：缓存键必须含**文档版本 + 文本指纹**（`app.rs::text_fingerprint`），文本一变必失效；回归测试要**同长度双版本**走 provider 全链并套回编辑断言结果文本（变异验证：退回旧键两条测试即红） |
+
+| **掩码把换行吃掉** | 注释/字符串掩码若把 `\n` 也换成空格，掩码文本行数少于原文，逐行处理全部错位——`is_definition_line` 拿错行，签名抽成注释内容。对策：所有掩码分支**换行符原样保留**，并有「掩码不改变行数」回归测试 |
+| **`<?php` 开标签毒化声明上下文** | 「声明前只允许修饰符词+边界字符」的反向校验会把 `<?php\nfunction f()` 的 `php` 读成普通词而拒绝——**所有以 `<?php` 开头的文件全部匹配失败**（一次踩中 10 个测试齐红）。对策：掩码阶段把 `<?php`/`<?=`/`<?` 开标签掩掉；含开标签的文件里标签间的 HTML 段一并掩掉；行注释在 `?>` 处终止（PHP 语义） |
+| **heredoc 结束行的 `;` 是边界** | `mask_heredoc` 把 `EOT;` 整行掩掉后，heredoc 之后的声明反向校验一路撞到 `$x = <<<EOT` 的 `=` 被拒。对策：结束标签掩掉、尾随的 `;`/`)` 保留；结束行识别按「LABEL 开头+非标识符字符」兼容 PHP 7.3 灵活语法（缩进、尾随代码） |
+| **窗口截取从字符串中间开始** | 「取名字 ±512B 窗口再做模糊定义行匹配」在窗口起点落在字符串/注释中间时掩码错位，可能吞掉真实定义行。对策：声明扫描已给出精确名字偏移，签名改 `extract_definition_at` 按行提取（确定性），窗口模糊匹配只作宿主偏移语义不符时的兜底 |
+| **switch 的 `case X;` 与枚举 case 同形** | PHP switch 的 case 标签既可用 `:` 也可用 `;`——纯词法无法区分 `case FOO;` 是枚举项还是 switch 标签。对策：枚举 case 必须满足「在 enum 块内」（花括号回走读块头），且名字后只认 `=`/`;`/`,`；switch 的 `case X:` 靠 `:` 天然排除 |
+| **define 名字在掩码文本里不存在** | 掩码把 `define('X', 1)` 的名字掩成空格，结构定位在掩码文本、名字必须从**原文同偏移**取回；`is_definition_line` 的 define 分支若直接在原文行上 find("define(")，字符串里的 `"define('X',1)"` 会假命中——define 词必须先在掩码行上找到（真代码位），名字再从原文取 |
+| **512KB 截断点劈开多字节字符** | `&doc_text[..512*1024]` 在截断点落在中文多字节字符中间时直接 panic。对策：截断循环回退到 `is_char_boundary`，对抗测试用纯中文填充跨界构造 |
+| **修饰符顺序枚举永远缺一种** | 声明前缀表枚举 `public static function`/`static public function`/… 组合爆炸且 `public final const` 与 `final public const` 都合法（PHP 修饰符任意顺序）。对策：放弃前缀枚举，改「关键字驱动 + 反向修饰符链校验」（跳过任意个修饰符词后必须落在边界字符上），一次覆盖全部顺序组合 |
+| **ThinkPHP 项目没有 composer autoload** | qolai.com 实测抓出：composer.json 无 autoload 段，`use app\api\model\PushModel` 按 PSR-4 兜底（只认 `src/`/`app/`）解析不到 `code/application/`，`tool\alliance\X` 解析不到 `code/extend/tool/alliance/X.php`——跨文件冷路径悬停全灭，只有定义文件被打开过才有卡（Mock e2e 用假 composer 映射给了假信心）。对策：`psr4_candidates_for` 多候选路径链——composer 映射 → `App\app\`（大小写不敏感）→ `src/`/`app/`/`application/`/`code/application/` → ThinkPHP extend 自动加载 `extend/<fqn>`/`code/extend/<fqn>`，逐个尝试读到即止（上限 6） |
+| **裸项目函数在 common.php** | `formatAmount`/`GLogERROR`/`JsonEncode` 等全局函数定义在 `code/application/common.php`（ThinkPHP 约定）——PSR-4 按「类名=文件名」永远解析不到函数。对策：`resolve_function_via_common_files`——模块级 `code/application/<module>/common.php`（从 namespace 第二段推导）+ 应用级 `code/application/common.php` 等约定文件链，`extract_from_file` 定向找函数（≤6 个候选）。Laravel 项目走 composer autoload.files（已有） |
+| **内置类方法不在任何表里** | `$e->getLine()`/`$e->getFile()`（Exception 族）既不在全局函数表也不在项目文件——长期无卡。对策：`content/builtin_methods.rs` 手工收录高频内置类方法（Exception/Error/Throwable 全族含 RuntimeException/PDOException 等——**凡以 exception/error 结尾的类名归一到同一方法集**、DateTime/Immutable、PDO/PDOStatement、mysqli、Closure、Generator、ArrayObject、SplFileInfo），`catch (Exception $e)` 的接收者解析 + 用户类父类链回溯。内置**函数**走 docs 双表，内置**方法**走这张表 |
+| **变量类型回溯被语句关键字污染** | `echo $dt->format()` 的使用行里 `echo` 被当成 $dt 的类型（`typed_on_line` 只排除了 new 和可见性修饰符）——接收者解析错误导致方法卡不触发。对策：类型词排除表补全语句关键字（echo/return/throw/yield/case/if/…） |
+| **属性赋值等号污染接收者类型** | `$allianceClient->apiCode = Str::snake(...)` 的等号被当成 $allianceClient 自己的赋值，`new_on_line` 把 Str::snake() 的「Str」误判为接收者类型——真赋值行更远、回溯先命中属性赋值行，`$allianceClient->isAgg()` 等箭头方法全无卡（0.5.28 用户实测）。对策：`new_on_line` 加 needle 参数，等号必须**紧跟变量本身**（`$var->prop =` 的等号属于属性赋值，拒绝）。同族：`$x = Y::factory()` 仍推断为 Y（工厂惯例），但只认直接赋值 |
+| **行内提示渲染进函数声明** | `function saveLog($scene = …)` 的声明形参位曾渲染出 `scene:` 提示（图二「没有正常展示」）。对策：`is_declaration_site` 回溯名字前的词是否为 `function`（含 `function &name(`），声明不是调用，形参位不提示。注意既有测试曾依赖这个 bug 通过——修 bug 时同步修正断言（提示应出在调用行，声明行为空） |
+| **文档块标签/助手函数污染变量类型** | `* @param $request`（无类型文档块标签）把 $request 解析成类型 "param"；`$request = request()`（ThinkPHP 全局助手）把 $request 解析成类型 "request"——两者都压掉了 instanceof 收窄，真机悬停 $request 无卡（0.5.28 实测）。对策：文档块标签词（param/return/throws…）进类型词排除表；`@var $x` 无类型形式返回 None；工厂调用的 token 必须像类名（大写开头或含 `\`），`new X()` 不受限 |
+| **悬停行的 instanceof 收窄永远查不到** | 变量类型解析向前回溯 needle，但收窄就在悬停行自己身上（needle 跨过 offset 永远匹配不到本行）；远处的 `* @param RequestAlias $request` 又被 64KB 回溯 floor 截断。对策：variable_type 先对**悬停行本身**做一次 typed_on_line（instanceof 分支）——`if ($request instanceof RequestAlias)` 悬停 $request 立即命中 |
+| **导入别名悬停找不到类** | `use think\Request as RequestAlias` 后悬停 RequestAlias 本身——目标文件里的类名是 Request，用别名做符号名永远找不到。对策：导入别名悬停先用 FQN 短名（类本身）解析，失败再退回别名 |
+| **ThinkPHP 框架类路径** | `think\Request`/`think\Db` 在 `code/thinkphp/library/think/`——intelephense 都报 Undefined type。对策：psr4_candidates_for 对 `think\` 前缀加约定路径 `thinkphp/library/think/` 与 `code/thinkphp/library/think/` |
+| **CDP 悬停坐标漂移** | 折叠文件里 DOM 的 getBoundingClientRect 与 IDE 的行列映射不一致，鼠标悬停一直落在空白/错误词上（排查 RequestAlias 时白跑多轮）。对策：用查找跳转后的 `cm-selectionBackground` 选区元素取坐标（选区=当前匹配词，绝对精确）；悬停后在插件日志确认 `[HV] word=` 是否命中预期词再下结论 |
+| **未解析符号反复重试 RPC** | 「编辑器结果超时」的主因：未解析符号每次悬停都重试整套 projects/composer/stat/read 链（用户实测 1515 次调用 7 次超时）。对策：`resolve_memo` 负缓存——同 (路径, 符号, 容器) 解析失败后 20s 内不重试，新符号不受影响 |
+| **行尾注释骗过语句形态判断** | `const X = 'v'; // 说明` 的签名以注释结尾，`ends_with(';')` 漏判 → 卡片围栏把 ` {}` 追加进注释渲染出坏 PHP。对策：`strip_trailing_line_comment`（引号感知）剥离行尾注释再判断 |
+| **0xc0000409/0xc0000005 崩溃（真因：硬件不稳）** | openidea.exe 与 rustc.exe 都反复崩（12-21 起，早于本轮开发），异常码混杂、频率递增、禁用插件则崩得少（负载轻）。**WHEA-Logger 在崩溃同秒记录「Processor Core / Corrected Machine Check / TLB Error」**——i9-14900HX（Intel 13/14 代 Vmin 退化影响型号）+ DDR5-5600 XMP 边缘不稳的教科书症状。对策：更新 BIOS（0x12B 微码）、关 XMP 验证、跑内存诊断；**遇到「宿主随机崩 + rustc 也崩」先查 WHEA 日志**（`Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'}`），别急着怀疑代码。插件侧 stat/read_file 的宿主实现已审计为 NotFound 安全 |
+| **事实表满后按需解析被静默丢弃** | 32k 文件项目（qolai）索引灌满 `MAX_DEFS=16384` 个名字后，`merge_defs`/`record_classes` 的「表满丢新」分支把**一切按需解析结果静默丢弃**——导入、候选路径、读文件、找声明每步都成功，但 `defs_of` 恒空 → 「很多常量函数方法都没有卡片」。真机调试卡（把解析轨迹渲染进 hover 卡）一锤定音。对策：**上限只管索引期批量灌入**（`record_defs`/`record_classes`）；按需路径（`merge_defs`/`merge_classes`——悬停触发的同文件抽取、PSR-4 定向读、autoload.files）**绝不丢弃**，表满时 FIFO 淘汰最旧键（`defs_order`/`classes_order` 维护插入序）。回归测试 `on_demand_resolution_survives_full_facts_table` 灌满 16384 键后断言悬停仍出卡 |
+| **真机调试利器：调试卡** | 排查「本地全过、真机无卡」时，把解析轨迹（imports/root/mappings/每候选的 stat/read/decl 结果）直接 `return Some(dbg)` 渲染进 hover 卡——悬停即见每步真实返回值，不依赖日志。注意 PowerShell 多行 `.Replace` 对 CRLF 文件会**静默失败**（本次白跑一轮），改代码一律用编辑工具 |
 
 ## 7. 测试与验证约定
 
@@ -379,8 +464,25 @@ registry-pr 自动开登记 PR（或手动折进现有 PR 同线程）
 - **纯逻辑必测**：`support/settings_sync`（18 项：TOML 增删/备份还原/幂等/等价写法/畸形输入拒写）、`parse/php_scan`（9 项：扫描/导入/注解/参数）、`parse/call`（8 项）、`parse/source_docs`（13 项 docblock 结构）、`parse/receiver`（三种解析）、`refentry`（布局与 xi:include）、`release-version`（四源一致性）。
 - **能力层集成测**：`capability/hover`（含 MockHost 的悬浮路径）、`content/card`（卡片渲染）、`content/docs`（表完整性/内容选择/常量/超全局）、`support/annotation`（导入判定 + **编辑应用回归**：首次导入/已有 use 对照/无安全点拒写）。
 - **真实数据断言**：`cargo test` 校验双表有序、代表函数含中文且签名置顶、内置名单规模、署名存在。
-- **当前规模**：143 项（`cargo test`）+ 27 项（`npm test`），分层就近放置。
+- **当前规模**：347 项（`cargo test`，另 3 项 `#[ignore]` 真实项目验证）+ 27 项（`npm test`），分层就近放置。
+- **真实项目验证（`#[ignore]`，本机跑）**：`cargo test --lib real_world_qolai -- --ignored --nocapture`——用用户实测项目 qolai.com（32,910 PHP 文件）的真实文件跑声明扫描（AllianceClient/PushModel/LockCache 三个用户报告过的类）、完整 hover 端到端、以及**全项目大扫描**（3542 个非 vendor 文件：3566 顶层声明 + 26978 个方法逐个按名字反查定义位置，零丢失、零 panic，调试构建约 40s）。换机器/换项目改测试里的路径即可；发版前在真实业务项目上跑一遍。
 - **IDE 手工清单**（发版前）：内置函数中文卡片（`strlen`/`json_encode`）；未翻译内置显示英文原文；自定义函数卡片含参数描述与返回值；同名方法按接收者消歧；注解补全/跳转/悬停/快速修复/未知警告；reindex 命令；开关切换后重开项目生效；来源链接可点击。
+
+### 7.1 对抗测试规范
+
+每个新功能/修复必须含对抗场景测试，标准夹具模式：
+
+| 类别 | 必测项 |
+|---|---|
+| **畸形输入** | 空文本、截断 JSON、缺引号/缺冒号、非 PHP 文本传给 PHP 解析器 |
+| **极端规模** | 超大文件（>MAX_DOCUMENT 跳过）、10000 个连续 `{`/`}` 不死循环、长行文件 |
+| **Unicode** | 中文函数名/类名（UTF-8 字节 >=128）、多字节文本窗口截取 |
+| **边界值** | 不存在的符号返回 None（不 panic）、关键字名（`use`/`fn`）不入表、PHP 内置弃用函数不抽取 |
+| **嵌套结构** | 嵌套花括号/匿名类/闭包不破坏类上下文追踪 |
+| **语言边界** | 非 PHP 语言（Python/JS）hover 返回 None，不干扰 IDE 原生能力 |
+| **缓存语义** | 每文件只抽一次（第二次调用不重复工作）、修改文本后不重新抽取 |
+
+**回归纪律**：新代码路径必须有测试覆盖；测试失败时先确认是代码 bug 还是测试假设错误，不要跳过失败测试。
 
 ## 8. AI 协作约定
 

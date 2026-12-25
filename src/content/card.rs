@@ -3,6 +3,38 @@
 use crate::parse::source_docs;
 use crate::support::text::file_uri;
 
+/// 去掉签名末尾的行注释（引号外的 `// …`）再判断语句形态——
+/// `const X = 'v'; // 说明` 的 `;` 在注释前，直接 `ends_with(';')` 会漏判，
+/// 导致卡片围栏把 ` {}` 追加进注释里（渲染出 `// 说明 {}` 这种坏 PHP）。
+fn strip_trailing_line_comment(sig: &str) -> &str {
+    let bytes = sig.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else { break };
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    return sig[..i].trim_end();
+                }
+            }
+        }
+        i += 1;
+    }
+    sig.trim_end()
+}
+
 /// 源码悬浮的卡片布局。
 pub fn render_source_block(
     container: &Option<String>,
@@ -15,9 +47,17 @@ pub fn render_source_block(
     if let Some(container) = container.as_deref().filter(|c| !c.is_empty()) {
         parts.push(format!("**`{container}`**"));
     }
-    // 围栏按语言高亮：PHP 需 <?php 触发解析；Python 签名补 `...` 函数体；其余补空体。
+    // 围栏按语言高亮：PHP 需 <?php 触发解析；语句型签名（const/define/case/属性）
+    // 本身以 `;` 收尾或是语句形态，补 ` {}` 反而是错误 PHP；Python 签名补 `...` 函数体。
     let body = match language {
-        "php" => format!("<?php\n{} {{}}", definition.signature),
+        "php" => {
+            let sig = strip_trailing_line_comment(definition.signature.trim_end());
+            if sig.ends_with(';') || sig.starts_with("define(") || sig.starts_with("case ") || sig.starts_with('$') {
+                format!("<?php\n{}", definition.signature.trim_end())
+            } else {
+                format!("<?php\n{} {{}}", definition.signature.trim_end())
+            }
+        }
         "python" => {
             let signature = definition.signature.trim_end();
             if signature.ends_with(':') { format!("{signature} ...") } else { format!("{signature}: ...") }
@@ -111,6 +151,20 @@ mod tests {
         assert!(!rendered.contains("### 参数"));
         assert!(!rendered.contains("### 返回值"));
         assert!(rendered.contains("参数：`mixed $x`"));
+    }
+
+    #[test]
+    fn source_card_const_with_trailing_comment_no_braces_appended() {
+        // 真实项目抓到的渲染 bug：`const X = 'v'; // 说明` 曾被追加 ` {}`，
+        // 渲染成 `// 说明 {}`（坏 PHP）。`;` 在行尾注释之前，不得再补花括号。
+        let definition = Definition {
+            signature: "public const SUB_EVENT = 'TEAM_17';           // 订单修改通知".to_string(),
+            doc: None,
+            deprecated: None,
+        };
+        let rendered = render_source_block(&Some("PushModel".to_string()), &definition, "PushModel.php", "D:/p/PushModel.php", "php");
+        assert!(rendered.contains("public const SUB_EVENT = 'TEAM_17';           // 订单修改通知"), "{rendered}");
+        assert!(!rendered.contains("订单修改通知 {}"), "不得把 ` {{}}` 追加进注释：{}", rendered);
     }
 
     #[test]

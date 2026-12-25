@@ -33,8 +33,14 @@ fn z_entry(blob: &'static [u8], block: u32, start: u32, end: u32) -> &'static st
             off += word(4 + 4 * i);
         }
         let compressed = blob.get(off..off + word(4 + 4 * block as usize)).unwrap_or(&[]);
-        let raw = miniz_oxide::inflate::decompress_to_vec(compressed).expect("文档块解压失败");
-        let owned = String::from_utf8(raw).expect("文档块不是 UTF-8");
+        let raw = match miniz_oxide::inflate::decompress_to_vec(compressed) {
+            Ok(r) => r,
+            Err(_) => return "",
+        };
+        let owned = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(_) => return "",
+        };
         let text: &'static str = Box::leak(owned.into_boxed_str());
         cache.insert(key, text);
         text

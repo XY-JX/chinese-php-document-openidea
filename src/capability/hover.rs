@@ -3,7 +3,7 @@
 use openidea_plugin::hover::{Document, Hover, HoverProvider};
 use openidea_plugin::{Position, Range, text};
 
-use crate::app::{ChinesePhpDocument, MAX_DOCUMENT, PHP_KEYWORDS, SUPPORTED_LANGUAGES};
+use crate::app::{ChinesePhpDocument, MAX_DOCUMENT, PHP_KEYWORDS};
 use crate::parse::call;
 use crate::content::docs;
 use crate::parse::php_scan;
@@ -82,7 +82,7 @@ impl ChinesePhpDocument {
                 }
             }
         }
-        if let Some(card) = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), language) {
+        if let Some(card) = self.source_hover_cached(&doc.path, &word.name, preferred.as_deref(), language, &doc.text) {
             return Some(card);
         }
         }
@@ -100,25 +100,47 @@ impl ChinesePhpDocument {
         let container = resolved.clone().filter(|c| !c.eq_ignore_ascii_case(&word.name));
         if let Some(class) = &resolved
             && !class.eq_ignore_ascii_case(&word.name)
-                && let Some(card) = self.source_hover_cached(&doc.path, class, Some(class.as_str()), language) {
+                && let Some(card) = self.source_hover_cached(&doc.path, class, Some(class.as_str()), language, &doc.text) {
                     return Some(card);
                 }
         // c) 文件内定义卡片（解析出的类型降级为卡片头部标注）。
-        // 变量词没有「源码定义」可言，且 extract 是全文扫——0.5.27 实测每个变量
-        // 悬停都付 O(n)。大文件同理跳过（预渲染卡已覆盖已索引定义）。
-        if crate::support::text::byte_before_dollar(&doc.text, word.start)
-            || (language == "php" && doc.text.len() > crate::app::LARGE_FILE_BYTES)
-        {
+        // 大文件跳过（预渲染卡已覆盖已索引定义）。
+        if language == "php" && doc.text.len() > crate::app::LARGE_FILE_BYTES {
             return None;
         }
-        let definition = crate::parse::source_docs::extract_definition_for(&doc.text, &word.name, language)?;
+        if crate::support::text::byte_before_dollar(&doc.text, word.start) {
+            // 变量词：先试同文件的属性/参数声明（`function f(string $name)` 悬停
+            // `$name` 出声明卡）；纯局部变量没有声明概念，静默放弃——
+            // extract_one_symbol 有 512KB 扫描窗与每符号缓存，代价与普通悬停同级。
+            if language == "php" && self.extract_one_symbol(&word.name, &doc.path, &doc.text) {
+                let hits = self.facts.borrow().defs_of(&word.name);
+                if let Some(fact) = hits.first() {
+                    return Some(crate::content::card::render_source_block(
+                        &fact.container,
+                        &fact.definition,
+                        &fact.relative,
+                        &fact.path,
+                        language,
+                    ));
+                }
+            }
+            return None;
+        }
+        // 掩码走缓存：全文定义扫描每次悬停都要掩码一遍，同文本只该算一次。
+        let definition = if language == "php" {
+            let masked = self.cached_masked(&doc.text);
+            crate::parse::source_docs::extract_definition_for_masked(&doc.text, &masked, &word.name, language)?
+        } else {
+            crate::parse::source_docs::extract_definition_for(&doc.text, &word.name, language)?
+        };
         Some(crate::content::card::render_source_block(&container, &definition, &doc.path, &doc.path, language))
     }
 }
 
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
-        if doc.language != "php" && !SUPPORTED_LANGUAGES.contains(&doc.language.as_str()) { return None; }
+        // 非 PHP 语言直接交还 IDE 原生能力（LSP hover）。
+        if doc.language != "php" { return None; }
         if doc.text.len() > MAX_DOCUMENT { return None; }
         // 光标落在注解上时优先给注解卡片（比函数/符号卡片更具体）。
         if doc.language == "php"
@@ -187,10 +209,7 @@ impl HoverProvider for ChinesePhpDocument {
             }
             return self.hover_to(doc, word, "php");
         }
-        // 其他语言：原样源码卡片（注释不翻译），开关开启时展示。
-        if !hide_lsp { return None; }
-        let word = call::plain_word_at(&doc.text, at.line, at.character)?;
-        self.hover_to(doc, &word, &doc.language)
+        None
     }
 }
 
@@ -241,6 +260,7 @@ mod tests {
                 range: openidea_plugin::Range::new(Position::new(2, 0), Position::new(2, 10)),
             }],
         };
+        app.mark_hot("/project/src/Legacy.php"); // 冷热分流：打开中的文件才建索引
         app.index(&idx);
         let doc = Document {
             path: "/project/use.php".into(),

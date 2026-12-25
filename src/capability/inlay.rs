@@ -29,6 +29,9 @@ impl InlayHints for crate::app::ChinesePhpDocument {
         let end = text::offset(&doc.text, range.end).unwrap_or(doc.text.len());
         let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
 
+        // 掩码一次、逐调用点共享：行内提示是逐键触发的热路径，每个未知调用点
+        // 都全文掩码一遍是纯浪费；行扫描仍逐点做（新敲的定义立即可见）。
+        let masked = self.cached_masked(&doc.text);
         let mut hints = Vec::new();
         // 只扫代码区，跳过字符串/注释/heredoc，避免误报
         crate::support::text::for_each_call_paren(doc.text.get(..hi.min(doc.text.len())).unwrap_or_default(), |paren| {
@@ -39,7 +42,16 @@ impl InlayHints for crate::app::ChinesePhpDocument {
             let name_end = crate::support::text::word_start_before(b, paren);
             if name_end < paren {
                 let name = doc.text.get(name_end..paren).unwrap_or_default();
-                if let Some(h) = hints_for_call(self, doc, name, paren) {
+                // PHP 关键字（function/fn/array 等）不是被调名。
+                if crate::app::PHP_KEYWORDS.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+                    return true;
+                }
+                // 函数/方法声明不是调用：`function saveLog($scene)` 的形参位
+                // 不出参数名提示（0.5.28 用户实测「图二没有正常展示」的根因）。
+                if is_declaration_site(&doc.text, name_end) {
+                    return true;
+                }
+                if let Some(h) = hints_for_call(self, doc, name, paren, &masked) {
                     hints.extend(h);
                 }
             }
@@ -50,19 +62,43 @@ impl InlayHints for crate::app::ChinesePhpDocument {
     }
 }
 
+/// 名字位置是否处于函数/方法声明（`function name(` / `function &name(`）。
+fn is_declaration_site(text: &str, name_start: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = name_start.min(bytes.len());
+    while i > 0 && bytes.get(i - 1).is_some_and(|b| b.is_ascii_whitespace()) {
+        i -= 1;
+    }
+    if i > 0 && bytes.get(i - 1) == Some(&b'&') {
+        i -= 1;
+        while i > 0 && bytes.get(i - 1).is_some_and(|b| b.is_ascii_whitespace()) {
+            i -= 1;
+        }
+    }
+    let end = i;
+    let mut s = i;
+    while s > 0 && bytes.get(s - 1).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+        s -= 1;
+    }
+    text.get(s..end).is_some_and(|w| w.eq_ignore_ascii_case("function"))
+}
+
 /// 为单个调用点生成参数名提示。
 fn hints_for_call(
     app: &crate::app::ChinesePhpDocument,
     doc: &Document,
     name: &str,
     open_paren: usize,
+    masked: &str,
 ) -> Option<Vec<InlayHint>> {
-    // 1. 内置函数文档表；2. 项目自定义函数定义（带缓存：逐键触发的热路径）
+    // 1. 内置函数文档表；2. 项目自定义函数定义（带缓存：逐键触发的热路径）。
+    // 自定义函数用调用方传入的共享掩码做定义行查找——行扫描逐点新鲜，
+    // 掩码不再逐点重算。
     let info = crate::content::docs::document_for(name)
         .or_else(|| crate::content::docs::original_for(name))
         .and_then(signature::parse_signature)
         .or_else(|| {
-            crate::parse::source_docs::extract_definition_for(&doc.text, name, "php")
+            crate::parse::source_docs::extract_definition_for_masked(&doc.text, masked, name, "php")
                 .or_else(|| app.definition_cached(&doc.path, name, None))
                 .and_then(|d| signature::parse_signature_line(&d.signature))
         })?;
@@ -120,7 +156,9 @@ mod tests {
         let src = "<?php\n$result = strpos($a, $b);\n";
         let doc = document(src);
         let open = doc.text.find('(').unwrap();
-        let h = hints_for_call(&crate::app::ChinesePhpDocument::default(), &doc, "strpos", open);
+        let app = crate::app::ChinesePhpDocument::default();
+        let masked = crate::parse::decl_scan::mask_comments_and_strings(&doc.text);
+        let h = hints_for_call(&app, &doc, "strpos", open, &masked);
         assert!(h.is_some(), "hints_for_call 应返回提示");
         assert_eq!(h.unwrap().len(), 2);
     }
@@ -199,5 +237,41 @@ mod tests {
             end: Position { line: 2, character: 0 },
         };
         assert!(plugin.inlay_hints(&doc, full).is_empty());
+    }
+
+    #[test]
+    fn no_hints_inside_function_declaration() {
+        // 用户实测（qolai common.php）：`function saveLog($scene = …)` 的声明形参位
+        // 曾渲染出 `scene:` 提示——声明不是调用，不得提示。
+        let _mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\nfunction saveLog($scene = '结束时写日志') {\n    CommonService::saveLog($scene);\n}\nsaveLog('x');\n");
+        let full = Range {
+            start: Position { line: 0, character: 0 },
+            end: Position { line: 4, character: 0 },
+        };
+        let hints = plugin.inlay_hints(&doc, full);
+        // 调用点应有 scene: 提示（第2行静态调用、第3行裸调用都是合法调用位）；
+        // 声明行（第1行）内不得有提示
+        assert!(hints.iter().any(|h| h.label.contains("scene") && (h.position.line == 2 || h.position.line == 3)),
+            "调用点应有 scene 提示：{:?}", hints.iter().map(|h| (&h.label, h.position.line)).collect::<Vec<_>>());
+        assert!(hints.iter().all(|h| h.position.line != 1),
+            "声明形参位不得有提示：{:?}", hints.iter().map(|h| (&h.label, h.position.line)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn no_hints_on_closures_and_arrow_functions() {
+        // 匿名函数/箭头函数/捕获列表不是调用：`function ($x) use ($y) {}`、
+        // `fn($x) => $x`、`use ($y)` 的形参位都不得出参数提示。
+        let _mock = MockHost::install();
+        let mut plugin = crate::app::ChinesePhpDocument::default();
+        let doc = document("<?php\n$f = function ($x) use ($y) { return $x + $y; };\n$g = fn($n) => $n * 2;\n");
+        let full = Range {
+            start: Position { line: 0, character: 0 },
+            end: Position { line: 3, character: 0 },
+        };
+        let hints = plugin.inlay_hints(&doc, full);
+        assert!(hints.is_empty(),
+            "闭包/箭头函数的形参与捕获位不得有提示：{:?}", hints.iter().map(|h| (&h.label, h.position.line)).collect::<Vec<_>>());
     }
 }

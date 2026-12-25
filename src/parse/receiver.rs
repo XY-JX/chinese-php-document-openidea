@@ -97,7 +97,7 @@ pub fn resolve_class(source: &str, offset: usize, receiver: &Receiver) -> Option
 
 /// 向前回溯的上限（候选数）：类型提示、@var、new 赋值、所在类声明都紧邻调用点；
 /// 无界回扫在大文件 × 多调用点上是 O(n²)（0.5.21 fuel 崩溃根因），越界按解析不出处理（宁缺）。
-const LOOKBACK_MATCHES: usize = 16;
+const LOOKBACK_MATCHES: usize = 64;
 
 fn enclosing_class(source: &str, offset: usize) -> Option<String> {
     let before = source.get(..offset)?;
@@ -119,7 +119,19 @@ fn enclosing_class(source: &str, offset: usize) -> Option<String> {
 
 fn variable_type(source: &str, offset: usize, var: &str) -> Option<String> {
     let before = source.get(..offset)?;
-    let floor = before.len().saturating_sub(8 * 1024);
+    // 悬停行本身先查一次：`if ($x instanceof Foo) {` 悬停 $x——收窄就在本行，
+    // 而向前的回溯永远看不到当前行的 needle（needle 跨过 offset）。
+    if offset > 0 && source.as_bytes().get(offset - 1) == Some(&b'$') {
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let line_end = source[offset..].find('\n').map_or(source.len(), |i| offset + i);
+        if let Some(cur_line) = source.get(line_start..line_end) {
+            let local = offset - 1 - line_start;
+            if let Some(kind) = typed_on_line(cur_line, local, &format!("${var}")) {
+                return Some(kind);
+            }
+        }
+    }
+    let floor = before.len().saturating_sub(64 * 1024);
     for needle in [format!("${var}"), var.to_string()] {
         let mut at = before.len();
         let mut budget = LOOKBACK_MATCHES;
@@ -136,7 +148,7 @@ fn variable_type(source: &str, offset: usize, var: &str) -> Option<String> {
             if let Some(kind) = typed_on_line(line, local, &needle) {
                 return Some(kind);
             }
-            if let Some(kind) = new_on_line(line, local) {
+            if let Some(kind) = new_on_line(source, offset, line, local, &needle) {
                 return Some(kind);
             }
             // 无类型声明（`private $x;` 之类，无调用括号）：类型在上方 docblock 的 @var 行。
@@ -154,7 +166,21 @@ fn typed_on_line(line: &str, local: usize, needle: &str) -> Option<String> {
     let trimmed = line.trim_start();
     if let Some(rest) = trimmed.strip_prefix("@var") {
         let kind = rest.split_whitespace().next()?;
+        // `@var $x`（无类型）不是类型声明；`@var Foo $x` 才是。
+        if kind.is_empty() || kind.contains('$') {
+            return None;
+        }
         return Some(type_short(kind));
+    }
+    // `if ($x instanceof Foo)` 类型收窄——PHP 高频模式，$x 在块内就是 Foo。
+    let after_needle = line.get(local + needle.len()..)?.trim_start();
+    if let Some(rest) = after_needle.strip_prefix("instanceof")
+        && rest.starts_with(|c: char| c.is_whitespace() || c == '(')
+    {
+        let kind = rest.trim_start().split([' ', ')', '&', '|']).next()?.trim();
+        if !kind.is_empty() && !kind.contains('$') {
+            return Some(type_short(kind.trim_start_matches('\\')));
+        }
     }
     // TS/Python：`name: Type` 取冒号后的类型。
     let after = line.get(local + needle.len()..)?.trim_start();
@@ -165,7 +191,21 @@ fn typed_on_line(line: &str, local: usize, needle: &str) -> Option<String> {
         }
     }
     let head = preceding_word(line, local)?;
-    if head == "new" { return None; }
+    // `new X` 是赋值不是类型；语句关键字（echo/return/throw…）前面的 $var 是使用位，
+    // 不是类型声明（`echo $dt->format()` 曾把 $dt 误判为类型 echo）；
+    // 文档块标签（@param/@return/@throws…）不是类型（`* @param $request`
+    // 曾把 $request 误判为类型 "param"，压掉了 instanceof 收窄——0.5.28 实测）。
+    if matches!(
+        head,
+        "new" | "return" | "echo" | "print" | "throw" | "yield" | "case" | "clone" | "isset" | "unset" | "empty"
+            | "if" | "else" | "elseif" | "while" | "for" | "foreach" | "switch" | "match" | "do" | "try"
+            | "catch" | "finally" | "declare" | "global" | "use" | "and" | "or" | "xor" | "as" | "instanceof"
+            | "include" | "include_once" | "require" | "require_once" | "exit" | "die" | "list" | "array"
+            | "fn" | "function" | "param" | "throws" | "see" | "deprecated" | "var" | "property"
+            | "method" | "package" | "author" | "since" | "version" | "link" | "uses" | "covers"
+    ) {
+        return None;
+    }
     // 可见性/修饰词不是类型（`private $x;` 无类型声明，类型在上一行 @var）。
     if matches!(head, "public" | "private" | "protected" | "static" | "var" | "readonly" | "abstract" | "final") {
         return None;
@@ -175,15 +215,37 @@ fn typed_on_line(line: &str, local: usize, needle: &str) -> Option<String> {
     Some(type_short(kind))
 }
 
-/// 行内 `$var = new Type` / `= Type(` 的类型。
-fn new_on_line(line: &str, local: usize) -> Option<String> {
-    let rest = line.get(local..)?;
-    let eq = rest.find('=')?;
-    let after = rest[eq + 1..].trim_start();
-    if !after.starts_with("new ") && !after.contains('(') { return None; }
-    let tail = after.strip_prefix("new ").unwrap_or(after).trim_start();
+/// 行内 `$var = new Type` / `= Type(...)` 的类型。
+/// 等号必须**紧跟变量本身**——`$var->prop = X::y()` 的等号属于属性赋值，
+/// 曾把 `$allianceClient->apiCode = Str::snake(...)` 的 $allianceClient 误判为 Str
+///（0.5.28 用户实测「箭头方法没有卡片」的根因）。
+/// 非 `new` 的工厂调用（`X::client()`）要求 token 像类名（大写开头或含 `\`）——
+/// `$request = request()` 的全局助手函数曾把 $request 误判为类型 "request"，
+/// 压掉 instanceof 收窄。`self::instance()`/`static::getInstance()` → 所在类；
+/// `parent::...` 不猜（宁缺）。
+fn new_on_line(source: &str, offset: usize, line: &str, local: usize, needle: &str) -> Option<String> {
+    let rest = line.get(local + needle.len()..)?;
+    let after_eq = rest.trim_start().strip_prefix('=')?.trim_start();
+    if !after_eq.starts_with("new ") && !after_eq.contains('(') { return None; }
+    let is_new = after_eq.starts_with("new ");
+    let tail = after_eq.strip_prefix("new ").unwrap_or(after_eq).trim_start();
     let token: String = tail.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '\\' || !c.is_ascii()).collect();
-    (!token.is_empty()).then(|| type_short(&token))
+    if token.is_empty() {
+        return None;
+    }
+    match token.as_str() {
+        // 特殊 token 先于类名检查：self/static 是小写但合法（单例赋值 → 所在类）。
+        "self" | "static" => enclosing_class(source, offset),
+        "parent" => None,
+        _ => {
+            // 工厂调用的 token 必须像类名：`$x = request()`（全局助手）不是类型。
+            let looks_like_class = token.contains('\\') || token.chars().next().is_some_and(|c| c.is_uppercase());
+            if !is_new && !looks_like_class {
+                return None;
+            }
+            Some(type_short(&token))
+        }
+    }
 }
 
 /// 上方 docblock 的 `@var Type`（`/** @var Type */` 单行或 `* @var Type` 多行）。
@@ -268,5 +330,75 @@ mod tests {
         let source = "<?php\nclass Svc {\n    private LimitService $limit;\n    public function f($other) {\n        $other->limit->isBanned();\n    }\n}\n";
         let at = source.rfind("isBanned").unwrap();
         assert!(matches!(receiver_before(source, at), Some(Receiver::Class(_))));
+    }
+
+    #[test]
+    fn property_assignment_does_not_type_the_receiver() {
+        // 用户实测（qolai Alliance.php）：`$allianceClient->apiCode = Str::snake(...)`
+        // 的等号属于属性赋值，曾把 $allianceClient 误判为 Str——
+        // 后续 `$allianceClient->isAgg()` 的接收者解析错成 Str，卡片全无。
+        let source = "<?php\nfunction f($config) {\n    $allianceClient = AllianceClient::client($config);\n    $allianceClient->apiCode = Str::snake(input('route.act', ''));\n    $body['is_agg'] = $allianceClient->isAgg = $allianceClient->isAgg();\n}\n";
+        let at = source.rfind("isAgg()").unwrap();
+        let recv = receiver_before(source, at).unwrap();
+        assert!(matches!(recv, Receiver::Variable(_)), "{:?}", std::mem::discriminant(&recv));
+        assert_eq!(
+            resolve_class(source, at, &recv).as_deref(),
+            Some("AllianceClient"),
+            "属性赋值行不得覆盖真实赋值行的类型"
+        );
+    }
+
+    #[test]
+    fn docblock_param_tag_is_not_a_type() {
+        // 实测 bug（qolai common.php）：`* @param $request`（无类型文档块标签）
+        // 曾把 $request 解析成类型 "param"，压掉了 instanceof 收窄——
+        // `if ($request instanceof RequestAlias)` 的 $request 悬停无卡。
+        let source = "<?php\n/**\n * @param $request\n */\nfunction f($request = null) {\n    if ($request instanceof RequestAlias) {\n        $request->header('x');\n    }\n}\n";
+        let at = source.find("->header").unwrap();
+        assert_eq!(
+            resolve_class(source, at, &Receiver::Variable("request".into())).as_deref(),
+            Some("RequestAlias"),
+            "文档块 @param 标签不得抢占 instanceof 收窄"
+        );
+    }
+
+    #[test]
+    fn instanceof_narrowing_types_the_receiver() {
+        // `if ($x instanceof Foo) { $x->bar(); }` —— PHP 高频的类型收窄模式。
+        let source = "<?php\nfunction f($x) {\n    if ($x instanceof AllianceClient) {\n        $x->isAgg();\n    }\n}\n";
+        let at = source.find("isAgg").unwrap();
+        assert_eq!(
+            resolve_class(source, at, &Receiver::Variable("x".into())).as_deref(),
+            Some("AllianceClient"),
+            "instanceof 收窄应识别"
+        );
+    }
+
+    #[test]
+    fn helper_function_call_is_not_a_type() {
+        // 实测 bug（qolai common.php）：`$request = request();`（ThinkPHP 全局助手）
+        // 曾把 $request 误判为类型 "request"，压掉 instanceof 收窄。
+        let source = "<?php\nfunction f() {\n    $request = request();\n    if ($request instanceof RequestAlias) {\n        $request->header('x');\n    }\n}\n";
+        let at = source.find("->header").unwrap();
+        assert_eq!(
+            resolve_class(source, at, &Receiver::Variable("request".into())).as_deref(),
+            Some("RequestAlias"),
+            "小写助手函数调用不得覆盖 instanceof 收窄"
+        );
+    }
+
+    #[test]
+    fn factory_call_assignment_types_the_receiver() {
+        // `$x = AllianceClient::client($config)` 工厂赋值 → 类型是 AllianceClient；
+        // `$y = new Foo()` → Foo；`self::getInstance()` 单例 → 所在类；`parent::` 不猜。
+        let source = "<?php\nclass Svc {\n    public function f() {\n        $x = AllianceClient::client($config);\n        $x->isAgg();\n        $y = new Validator();\n        $y->check();\n        $z = self::getInstance();\n        $z->run();\n        $p = parent::make();\n        $p->go();\n    }\n}\n";
+        let at = source.find("isAgg").unwrap();
+        assert_eq!(resolve_class(source, at, &Receiver::Variable("x".into())).as_deref(), Some("AllianceClient"));
+        let at = source.find("check").unwrap();
+        assert_eq!(resolve_class(source, at, &Receiver::Variable("y".into())).as_deref(), Some("Validator"));
+        let at = source.find("->run()").unwrap();
+        assert_eq!(resolve_class(source, at, &Receiver::Variable("z".into())).as_deref(), Some("Svc"), "self::getInstance() → 所在类");
+        let at = source.find("->go()").unwrap();
+        assert_eq!(resolve_class(source, at, &Receiver::Variable("p".into())), None, "parent:: 不猜类型");
     }
 }

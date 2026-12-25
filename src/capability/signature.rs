@@ -163,8 +163,10 @@ pub fn builtin_signature_help(
         let help = SignatureHelp { signatures, active_signature: active, active_parameter: 0 };
         return Some(with_active_param(help, arg_idx as u32, named.as_deref()));
     }
-    // 2. 项目自定义函数（当前文档或符号索引）
-    if let Some(def) = source_docs::extract_definition_for(&doc.text, name, "php")
+    // 2. 项目自定义函数（当前文档或符号索引）。掩码走缓存——签名帮助逐键触发，
+    // 每次按键全文掩码一遍是纯浪费；定义行查找仍新鲜（新敲的定义立即可见）。
+    let masked = app.cached_masked(&doc.text);
+    if let Some(def) = source_docs::extract_definition_for_masked(&doc.text, &masked, name, "php")
         .or_else(|| app.definition_cached(&doc.path, name, None))
         && let Some(info) = signature::parse_signature_line(&def.signature)
         && let Some(help) = signature_help_for_info(&info) {

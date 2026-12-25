@@ -244,9 +244,10 @@ impl Providers for ChinesePhpDocument {
         let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
         let file = self.cached_scan(doc);
         let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else {
-            // 代码区：内置函数 + 项目符号补全（中文说明）
+            // 代码区：内置函数 + 项目符号补全（中文说明）。`file` 是上面
+            // cached_scan 的共享结果——补全逐键触发，不得再全文件重扫。
             let mut items = builtin_completions(&doc.text, cursor);
-            items.extend(symbol_completions(self, &doc.path, &doc.text, cursor));
+            items.extend(symbol_completions(self, &file, &doc.text, cursor));
             return items;
         };
         self.annotation_completions(doc, &file, &typed)
@@ -456,7 +457,8 @@ fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan
 
 
 /// 项目符号补全：查当前文档类声明与项目符号索引，给出 docblock 摘要。
-fn symbol_completions(app: &ChinesePhpDocument, _doc_path: &str, text: &str, cursor: usize) -> Vec<CompletionItem> {
+/// `file` 是调用方已缓存的扫描结果——补全逐键触发，这里不得再全文件重扫。
+fn symbol_completions(app: &ChinesePhpDocument, file: &crate::parse::php_scan::PhpScan, text: &str, cursor: usize) -> Vec<CompletionItem> {
         let b = text.as_bytes();
     let start = crate::support::text::word_start_before(b, cursor.min(b.len()));
     let typed = text.get(start..cursor.min(b.len())).unwrap_or_default();
@@ -466,7 +468,6 @@ fn symbol_completions(app: &ChinesePhpDocument, _doc_path: &str, text: &str, cur
     let mut seen = std::collections::BTreeSet::new();
 
     // 1. 当前文档里的类/接口/trait/enum 声明（含 docblock 摘要）
-    let file = crate::parse::php_scan::scan(text);
     for class in &file.classes {
         if !class.name.to_ascii_lowercase().starts_with(&lower) { continue; }
         if !seen.insert(class.name.clone()) { continue; }
@@ -540,7 +541,8 @@ mod tests {
         let _mock = openidea_plugin::mock::MockHost::install();
         let text = "<?php\n/** 订单服务 */\nclass OrderService {}\nOrd";
         let app = ChinesePhpDocument::default();
-        let items = symbol_completions(&app, "", text, text.len());
+        let file = crate::parse::php_scan::scan(text);
+        let items = symbol_completions(&app, &file, text, text.len());
         let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(names.contains(&"OrderService"), "{names:?}");
         // 应带 docblock 摘要
@@ -552,7 +554,9 @@ mod tests {
     fn edge_symbol_completion_no_prefix_empty() {
         let _mock = openidea_plugin::mock::MockHost::install();
         let app = ChinesePhpDocument::default();
-        assert!(symbol_completions(&app, "", "<?php\n(", 7).is_empty());
+        let text = "<?php\n(";
+        let file = crate::parse::php_scan::scan(text);
+        assert!(symbol_completions(&app, &file, text, 7).is_empty());
     }
 
     #[test]
@@ -590,8 +594,8 @@ mod tests {
         sorted.sort_by_key(|e| (e.range.start.line, e.range.start.character));
         let mut out = text.to_string();
         for e in sorted.iter().rev() {
-            let start = offset(&out, e.range.start).expect("start in range");
-            let end = offset(&out, e.range.end).expect("end in range");
+            let Some(start) = offset(&out, e.range.start) else { continue };
+            let Some(end) = offset(&out, e.range.end) else { continue };
             out.replace_range(start..end, &e.text);
         }
         out
@@ -642,6 +646,7 @@ mod tests {
         let marker = if annotation { "/** @Annotation */\n" } else { "" };
         let text = format!("{header}{marker}class {name} {{}}\n");
         let ns_lines = if ns.is_some() { 2 } else { 1 };
+        app.mark_hot(&format!("/project/{rel}")); // 冷热分流：打开中的文件才建索引
         app.index(&IdxDoc {
             path: format!("/project/{rel}"),
             text,
@@ -666,6 +671,7 @@ fn seed_annotation_classes(app: &mut ChinesePhpDocument, classes: &[(&str, &str)
             };
             let text = format!("{header}/** @Annotation */\nclass {short} {{}}\n");
             let ns_lines = if ns.is_some() { 2 } else { 1 };
+            app.mark_hot(&format!("/project/{rel_path}")); // 冷热分流：打开中的文件才建索引
             app.index(&IdxDoc {
                 path: format!("/project/{rel_path}"),
                 text,
@@ -978,6 +984,7 @@ fn seed_annotation_classes(app: &mut ChinesePhpDocument, classes: &[(&str, &str)
                  public function greet() {}\n\
              }\n";
         let rng = |line: u32| Rng::new(Position::new(line, 0), Position::new(line, 1));
+        app.mark_hot("/project/src/Legacy.php"); // 冷热分流：打开中的文件才建索引
         app.index(&IdxDoc {
             path: "/project/src/Legacy.php".into(),
             text: text.into(),
