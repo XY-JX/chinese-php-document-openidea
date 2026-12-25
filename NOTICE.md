@@ -34,7 +34,7 @@
 - 来源：https://github.com/l0ng-ai/openidea 。
 - 固定 SDK 提交：`ba880dac06a921162ae71c0f402c3655096bb1c2`，应用版本 v0.1.55，插件 API 1.18。
 - Copyright OpenIDEA contributors；Apache-2.0，许可全文随云端安装包附在本文件末尾。
-- 本项目只通过 SDK 注册 HoverProvider，不修改 SDK 源码。
+- 本项目通过 SDK 注册编辑器 provider 与后台文档索引器（悬浮/补全/签名帮助/行内提示/诊断/文档索引），不修改 SDK 源码。
 
 ## 4. 构建依赖
 
