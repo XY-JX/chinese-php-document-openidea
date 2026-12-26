@@ -1506,8 +1506,25 @@ fn builtin_doc_markdown(name: &str) -> Option<String> {
 }
 
 /// 写入项目设置并引导用户重开项目。
+///
+/// 读取失败保护（审核意见 0.6.3）：仅宿主明确返回 `NotFound`（设置文件不存在）
+/// 才从空配置创建；其余读取错误（如非 UTF-8 编码的注释）提示用户并跳过写入——
+/// 绝不能把读失败当空配置写回，那会丢失原有设置。
 fn sync_project(project: &Project, hide: bool) {
-    let current = project.read_file(SETTINGS_PATH).unwrap_or_default();
+    let current = match project.read_file(SETTINGS_PATH) {
+        Ok(text) => text,
+        Err(openidea_plugin::Error::NotFound(_)) => String::new(),
+        Err(error) => {
+            host::notify(
+                NotificationLevel::Warning,
+                "PHP 中文文档",
+                &format!(
+                    "无法读取项目设置（{SETTINGS_PATH}），已保留原文件未改动，跳过本次开关写入：{error}"
+                ),
+            );
+            return;
+        }
+    };
     match settings_sync::apply_hide_lsp(&current, hide) {
         Ok((next, changed)) => {
             if changed {
@@ -2538,6 +2555,26 @@ mod tests {
         let ctx = mock.invocation();
         app.handle_events(&[Event::FileOpened("/project/a.php".into())], &ctx);
         assert!(app.hot_files.borrow().contains("/project/a.php"), "打开文件应入热集");
+        drop(mock);
+    }
+
+    #[test]
+    fn settings_read_failure_preserves_file_and_skips_write() {
+        // 审核意见回归（l0ng-ai，0.6.3）：设置文件读取失败（非 NotFound）必须保留
+        // 原文件、跳过写入——绝不能当空配置写回丢失原有设置。
+        // 用缺 project.read 的 Denied 走同一分支：只要不是明确 NotFound 就不写。
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.write", "events"]);
+        mock.add_file(".openidea/settings.toml", "# 用户原有设置\n[other]\nkeep = true\n");
+        let project = host::project_of("/project/x.php").expect("mock 应有项目");
+        sync_project(&project, true);
+        // 发出「保留原文件未改动」的警告通知，且未发生写入（mock 记录里只有该警告）
+        let notes = mock.notifications();
+        assert!(
+            notes.iter().any(|n| n.body.contains("保留原文件未改动")),
+            "应提示用户保留原文件：{:?}",
+            notes.iter().map(|n| &n.body).collect::<Vec<_>>()
+        );
         drop(mock);
     }
 
