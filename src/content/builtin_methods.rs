@@ -108,6 +108,10 @@ pub const BUILTIN_METHODS: &[BuiltinMethod] = &[
     BuiltinMethod { class: "splfileinfo", method: "getrealpath", signature: "public function getRealPath(): string|false {}", summary: "获取规范化的绝对路径。" },
     BuiltinMethod { class: "splfileinfo", method: "getpathname", signature: "public function getPathname(): string {}", summary: "获取文件路径。" },
     BuiltinMethod { class: "splfileinfo", method: "openfile", signature: "public function openFile(string $mode = 'r', bool $useIncludePath = false, ?resource $context = null): SplFileObject {}", summary: "打开文件并返回 SplFileObject。" },
+    // ===== 枚举（UnitEnum / BackedEnum 接口方法，0.6.0） =====
+    BuiltinMethod { class: "enum", method: "cases", signature: "public static function cases(): array {}", summary: "列出枚举的全部 case（声明顺序）。" },
+    BuiltinMethod { class: "enum", method: "from", signature: "public static function from(int|string $value): static {}", summary: "从备份值创建枚举 case，值不合法时抛 ValueError（BackedEnum）。" },
+    BuiltinMethod { class: "enum", method: "tryfrom", signature: "public static function tryFrom(int|string $value): ?static {}", summary: "从备份值创建枚举 case，值不合法时返回 null（BackedEnum）。" },
 ];
 
 /// 类族归一：Exception / Error / Throwable 及其一切子类（RuntimeException、
@@ -132,12 +136,18 @@ fn lookup(class: &str, method: &str) -> Option<&'static BuiltinMethod> {
 ///
 /// `class_parents`：当前文档的类声明 (短名, 父类名列表)——用户类继承内置类
 /// （`class MyEx extends Exception`）时沿父类链回溯命中内置方法。
+/// `receiver_is_enum`：接收者类是 `enum` 声明时命中枚举族方法（cases/from/tryFrom）。
 pub fn card_for(
     method: &str,
     preferred: Option<&str>,
     class_parents: &[(String, Vec<String>)],
+    receiver_is_enum: bool,
 ) -> Option<String> {
     let method_lower = method.to_ascii_lowercase();
+    // 0) 枚举类：UnitEnum/BackedEnum 接口方法按类族命中。
+    if receiver_is_enum && let Some(m) = lookup("enum", &method_lower) {
+        return Some(render(m, &display_class(preferred.unwrap_or("enum"))));
+    }
     // 1) 接收者类本身就是内置类（含 Exception/Error/Throwable 族）。
     if let Some(class) = preferred {
         let short = crate::parse::receiver::short_name(class).to_ascii_lowercase();
@@ -203,45 +213,45 @@ mod tests {
             "TypeError",
             "ValueError",
         ] {
-            let card = card_for("getLine", Some(class), &[]).unwrap_or_else(|| panic!("{class}::getLine 应出卡"));
+            let card = card_for("getLine", Some(class), &[], false).unwrap_or_else(|| panic!("{class}::getLine 应出卡"));
             assert!(card.contains("获取异常被抛出的行号"), "{card}");
             assert!(card.contains("PHP 内置方法"), "{card}");
         }
-        let card = card_for("getFile", Some("Exception"), &[]).unwrap();
+        let card = card_for("getFile", Some("Exception"), &[], false).unwrap();
         assert!(card.contains("获取异常被抛出所在的文件"), "{card}");
     }
 
     #[test]
     fn datetime_pdo_closure_generator_methods() {
-        assert!(card_for("format", Some("DateTime"), &[]).unwrap().contains("格式化日期时间"));
-        assert!(card_for("format", Some("DateTimeImmutable"), &[]).is_some());
-        assert!(card_for("prepare", Some("PDO"), &[]).unwrap().contains("预处理 SQL"));
-        assert!(card_for("fetchAll", Some("PDOStatement"), &[]).is_some());
-        assert!(card_for("real_escape_string", Some("mysqli"), &[]).is_some());
-        assert!(card_for("bindTo", Some("Closure"), &[]).is_some());
-        assert!(card_for("send", Some("Generator"), &[]).is_some());
+        assert!(card_for("format", Some("DateTime"), &[], false).unwrap().contains("格式化日期时间"));
+        assert!(card_for("format", Some("DateTimeImmutable"), &[], false).is_some());
+        assert!(card_for("prepare", Some("PDO"), &[], false).unwrap().contains("预处理 SQL"));
+        assert!(card_for("fetchAll", Some("PDOStatement"), &[], false).is_some());
+        assert!(card_for("real_escape_string", Some("mysqli"), &[], false).is_some());
+        assert!(card_for("bindTo", Some("Closure"), &[], false).is_some());
+        assert!(card_for("send", Some("Generator"), &[], false).is_some());
     }
 
     #[test]
     fn user_class_extends_exception_hits_builtin_table() {
         let parents = vec![("MyException".to_string(), vec!["Exception".to_string()])];
-        let card = card_for("getLine", Some("MyException"), &parents).expect("子类应经父类链命中内置方法");
+        let card = card_for("getLine", Some("MyException"), &parents, false).expect("子类应经父类链命中内置方法");
         assert!(card.contains("Exception"), "容器应显示内置父类：{}", card);
         // 深层继承：RuntimeException 也属 exception 族（名字后缀归一）
         let deep = vec![
             ("SubEx".to_string(), vec!["MidEx".to_string()]),
             ("MidEx".to_string(), vec!["RuntimeException".to_string()]),
         ];
-        let card = card_for("getLine", Some("SubEx"), &deep).expect("RuntimeException 族应命中");
+        let card = card_for("getLine", Some("SubEx"), &deep, false).expect("RuntimeException 族应命中");
         assert!(card.contains("RuntimeException"), "{}", card);
         // 与内置类无关的用户类不出卡
-        assert!(card_for("getLine", Some("UserService"), &[]).is_none());
+        assert!(card_for("getLine", Some("UserService"), &[], false).is_none());
     }
 
     #[test]
     fn unknown_method_or_class_is_none() {
-        assert!(card_for("noSuchMethod", Some("Exception"), &[]).is_none());
-        assert!(card_for("getLine", Some("UserService"), &[]).is_none());
-        assert!(card_for("getLine", None, &[]).is_none());
+        assert!(card_for("noSuchMethod", Some("Exception"), &[], false).is_none());
+        assert!(card_for("getLine", Some("UserService"), &[], false).is_none());
+        assert!(card_for("getLine", None, &[], false).is_none());
     }
 }

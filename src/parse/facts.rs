@@ -18,6 +18,8 @@ pub struct ClassInfo {
     pub range: openidea_plugin::Range,
     pub doc: String,
     pub is_annotation: bool,
+    /// `enum` 声明（0.6.0）：枚举方法（cases/from/tryFrom）按类族命中。
+    pub is_enum: bool,
 }
 
 /// 一条定义事实：索引期从宿主符号 + 源码窗口抽出的结构化定义。

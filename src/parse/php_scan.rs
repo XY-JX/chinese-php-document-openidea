@@ -39,6 +39,8 @@ pub struct ClassDecl {
     pub is_annotation: bool,
     /// `extends` / `implements` / trait `use` 的目标名（原样，可含 `\`），导航别名用。
     pub parents: Vec<String>,
+    /// 声明关键字是 `enum`（0.6.0）：枚举方法按类族命中。
+    pub is_enum: bool,
 }
 
 /// docblock 里一个 `@Name` 引用。
@@ -271,6 +273,7 @@ pub fn scan(text: &str) -> PhpScan {
                     doc: summary(&pending_doc),
                     is_annotation,
                     parents,
+                    is_enum: word == "enum",
                 });
                 pending_scope = Some(Scope::Class);
             }

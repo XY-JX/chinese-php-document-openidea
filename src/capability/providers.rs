@@ -240,17 +240,29 @@ impl ChinesePhpDocument {
 
 impl Providers for ChinesePhpDocument {
     fn completion(&mut self, doc: &Document, at: openidea_plugin::Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
-        if doc.language != "php" { return Vec::new(); }
-        let Some(cursor) = text::offset(&doc.text, at) else { return Vec::new() };
+        self.completion_list(doc, at, _trigger).items
+    }
+
+    /// 动态补全（API 1.16，`incomplete: true`）：项目符号按前缀查询且结果被截断时，
+    /// 标 incomplete——用户继续输入时宿主带新文本再问一次（更窄前缀、更准结果），
+    /// 而不是在本地过滤首轮可能不全的列表。内置函数表是有限集，恒完整。
+    fn completion_list(&mut self, doc: &Document, at: openidea_plugin::Position, _trigger: Option<&str>) -> openidea_plugin::providers::CompletionList {
+        if doc.language != "php" {
+            return openidea_plugin::providers::CompletionList { items: Vec::new(), incomplete: false };
+        }
+        let Some(cursor) = text::offset(&doc.text, at) else {
+            return openidea_plugin::providers::CompletionList { items: Vec::new(), incomplete: false };
+        };
         let file = self.cached_scan(doc);
         let Some((_insert_at, typed)) = php_scan::tag_prefix(&file, &doc.text, cursor) else {
             // 代码区：内置函数 + 项目符号补全（中文说明）。`file` 是上面
             // cached_scan 的共享结果——补全逐键触发，不得再全文件重扫。
             let mut items = builtin_completions(&doc.text, cursor);
-            items.extend(symbol_completions(self, &file, &doc.text, cursor));
-            return items;
+            let (symbols, truncated) = symbol_completions(self, &file, &doc.text, cursor);
+            items.extend(symbols);
+            return openidea_plugin::providers::CompletionList { items, incomplete: truncated };
         };
-        self.annotation_completions(doc, &file, &typed)
+        self.annotation_completions(doc, &file, &typed).into()
     }
 
     fn definition(&mut self, doc: &Document, at: openidea_plugin::Position) -> Vec<Location> {
@@ -270,6 +282,34 @@ impl Providers for ChinesePhpDocument {
             Some(location) => vec![location],
             None => Vec::new(),
         }
+    }
+
+    /// 装订线标记：定义行上的「N 处用法」（与 code-lenses 镜片同源数据，零远程）。
+    /// 声明 line-markers 后 `refresh_line_markers` 方可用（API 1.24）——索引/缓存
+    /// 更新后主动刷新，标记不再等下一次编辑才出现。
+    fn line_markers(&mut self, doc: &Document) -> Vec<openidea_plugin::providers::LineMarker> {
+        if doc.language != "php" {
+            return Vec::new();
+        }
+        let defs = self.nav.borrow().defs_for_path(&doc.path);
+        let mut out = Vec::new();
+        for (key, sample) in defs {
+            let name = match key.rsplit_once('#') {
+                Some((_, name)) => name.to_string(),
+                None => key.rsplit('\\').next().unwrap_or(&key).to_string(),
+            };
+            let count = self.nav.borrow().count_for_name(&name);
+            if count == 0 {
+                continue;
+            }
+            out.push(openidea_plugin::providers::LineMarker {
+                line: sample.line_no.saturating_sub(1),
+                icon: Some("navigate".into()),
+                tooltip: format!("{name}：{count} 处用法"),
+                target: None,
+            });
+        }
+        out
     }
 
     fn code_actions(&mut self, doc: &Document, selection: openidea_plugin::Range) -> Vec<CodeAction> {
@@ -458,14 +498,16 @@ fn deprecated_diagnostics(doc: &Document, file: &crate::parse::php_scan::PhpScan
 
 /// 项目符号补全：查当前文档类声明与项目符号索引，给出 docblock 摘要。
 /// `file` 是调用方已缓存的扫描结果——补全逐键触发，这里不得再全文件重扫。
-fn symbol_completions(app: &ChinesePhpDocument, file: &crate::parse::php_scan::PhpScan, text: &str, cursor: usize) -> Vec<CompletionItem> {
-        let b = text.as_bytes();
+/// 返回（补全项, 是否被截断）——截断时上层标 `incomplete: true` 让宿主续问。
+fn symbol_completions(app: &ChinesePhpDocument, file: &crate::parse::php_scan::PhpScan, text: &str, cursor: usize) -> (Vec<CompletionItem>, bool) {
+    let b = text.as_bytes();
     let start = crate::support::text::word_start_before(b, cursor.min(b.len()));
     let typed = text.get(start..cursor.min(b.len())).unwrap_or_default();
-    if typed.is_empty() { return Vec::new(); }
+    if typed.is_empty() { return (Vec::new(), false); }
     let lower = typed.to_ascii_lowercase();
     let mut items = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut truncated = false;
 
     // 1. 当前文档里的类/接口/trait/enum 声明（含 docblock 摘要）
     for class in &file.classes {
@@ -479,19 +521,26 @@ fn symbol_completions(app: &ChinesePhpDocument, file: &crate::parse::php_scan::P
     }
     // 2. 索引期事实表（跨文件，零远程）
     {
-            let symbols = app.symbols_matching(typed, 16);
-                for s in &symbols {
-                    if !s.name.to_ascii_lowercase().starts_with(&lower) { continue; }
-                    if !seen.insert(s.name.clone()) { continue; }
-                    let is_class = matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum");
-                    let mut item = CompletionItem::new(&s.name, if is_class { CompletionKind::Class } else { CompletionKind::Function });
-                    item.detail = Some(s.container.clone().unwrap_or_else(|| s.kind.clone()));
-                    item.sort_text = Some(format!("1{}", s.name));
-                    items.push(item);
-                    if items.len() >= 100 { break; }
-                }
+        let symbols = app.symbols_matching(typed, 16);
+        // 查询恰好打满 16 条上限：项目符号可能还有更多 → 截断信号。
+        if symbols.len() >= 16 {
+            truncated = true;
+        }
+        for s in &symbols {
+            if !s.name.to_ascii_lowercase().starts_with(&lower) { continue; }
+            if !seen.insert(s.name.clone()) { continue; }
+            let is_class = matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum");
+            let mut item = CompletionItem::new(&s.name, if is_class { CompletionKind::Class } else { CompletionKind::Function });
+            item.detail = Some(s.container.clone().unwrap_or_else(|| s.kind.clone()));
+            item.sort_text = Some(format!("1{}", s.name));
+            items.push(item);
+            if items.len() >= 100 {
+                truncated = true;
+                break;
             }
-    items
+        }
+    }
+    (items, truncated)
 }
 
 #[cfg(test)]
@@ -507,6 +556,47 @@ mod tests {
         assert!(names.iter().any(|n| n.starts_with("strp")), "{names:?}");
         // 应有中文说明
         assert!(items.iter().any(|i| i.documentation.is_some()), "应给中文摘要");
+    }
+
+    #[test]
+    fn line_markers_show_usage_counts_on_definitions() {
+        // 装订线标记契约（0.6.0）：定义行上有用法计数即出标记（与镜片同源、零远程）。
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install();
+        let mut app = crate::app::ChinesePhpDocument::default();
+        app.nav.borrow_mut().record(
+            "/project/src/A.php",
+            vec![(
+                "App\\A#run".to_string(),
+                crate::app::UsageSample {
+                    path: "/project/src/A.php".into(),
+                    line_no: 3,
+                    line: "function run() {}".into(),
+                },
+            )],
+            vec![(
+                "App\\A#run".to_string(),
+                crate::app::UsageSample {
+                    path: "/project/src/B.php".into(),
+                    line_no: 9,
+                    line: "$a->run();".into(),
+                },
+            )],
+        );
+        let doc = Document {
+            language: "php".into(),
+            path: "/project/src/A.php".into(),
+            text: "<?php\nclass A {\n    function run() {}\n}\n".into(),
+            ..Document::default()
+        };
+        let markers = app.line_markers(&doc);
+        assert_eq!(markers.len(), 1, "定义行应出一个装订线标记");
+        assert_eq!(markers[0].line, 2, "标记落在定义行（0-based）");
+        assert!(markers[0].tooltip.contains("1 处用法"), "{}", markers[0].tooltip);
+        // 非 PHP 文档不出标记
+        let other = Document { language: "python".into(), ..doc.clone() };
+        assert!(app.line_markers(&other).is_empty());
+        drop(mock);
     }
 
     #[test]
@@ -542,7 +632,7 @@ mod tests {
         let text = "<?php\n/** 订单服务 */\nclass OrderService {}\nOrd";
         let app = ChinesePhpDocument::default();
         let file = crate::parse::php_scan::scan(text);
-        let items = symbol_completions(&app, &file, text, text.len());
+        let (items, _truncated) = symbol_completions(&app, &file, text, text.len());
         let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(names.contains(&"OrderService"), "{names:?}");
         // 应带 docblock 摘要
@@ -556,7 +646,58 @@ mod tests {
         let app = ChinesePhpDocument::default();
         let text = "<?php\n(";
         let file = crate::parse::php_scan::scan(text);
-        assert!(symbol_completions(&app, &file, text, 7).is_empty());
+        assert!(symbol_completions(&app, &file, text, 7).0.is_empty());
+    }
+
+    #[test]
+    fn completion_list_marks_incomplete_when_symbol_query_saturates() {
+        // 动态补全契约（API 1.16）：符号查询打满上限（结果可能不全）→ incomplete=true，
+        // 宿主在用户继续输入时带新前缀续问；内置函数有限集恒完整。
+        use openidea_plugin::mock::MockHost;
+        let _mock = MockHost::install();
+        let mut app = ChinesePhpDocument::default();
+        // 灌入 20 个同前缀符号，让 symbols_matching("Svc", 16) 打满
+        let defs: Vec<(String, crate::parse::facts::DefFact)> = (0..20)
+            .map(|i| {
+                let name = format!("Svc{i:02}");
+                (
+                    name.clone(),
+                    crate::parse::facts::DefFact {
+                        owner: "/project/src/svc.php".into(),
+                        container: None,
+                        path: "/project/src/svc.php".into(),
+                        relative: "src/svc.php".into(),
+                        range: openidea_plugin::Range::new(
+                            openidea_plugin::Position::new(i, 0),
+                            openidea_plugin::Position::new(i, 4),
+                        ),
+                        definition: crate::parse::source_docs::Definition {
+                            signature: format!("function {name}() {{}}"),
+                            doc: None,
+                            deprecated: None,
+                        },
+                    },
+                )
+            })
+            .collect();
+        app.facts.borrow_mut().merge_defs("/project/src/svc.php", defs);
+        let doc = Document {
+            language: "php".into(),
+            path: "/project/use.php".into(),
+            text: "<?php\nSvc".into(),
+            ..Document::default()
+        };
+        let list = app.completion_list(&doc, openidea_plugin::Position::new(1, 3), None);
+        assert!(list.incomplete, "符号查询打满上限应标 incomplete");
+        // 前缀更窄（唯一命中）时不再 incomplete
+        let narrow = Document {
+            language: "php".into(),
+            path: "/project/use.php".into(),
+            text: "<?php\nSvc03".into(),
+            ..Document::default()
+        };
+        let list = app.completion_list(&narrow, openidea_plugin::Position::new(1, 5), None);
+        assert!(!list.incomplete, "唯一命中不应标 incomplete");
     }
 
     #[test]

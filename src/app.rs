@@ -36,7 +36,6 @@ pub struct ChinesePhpDocument {
     /// 开关值缓存：None 表示未读取，settings-changed 时失效。
     pub(crate) hide_lsp: Cell<Option<bool>>,
     /// 源码悬浮缓存：同名符号不重复查索引与读文件。
-    pub(crate) source_cache: RefCell<HashMap<String, Option<String>>>,
     /// 见过的注解（小写 FQN）：补全排序加成（自喂缓存，零发现成本）。
     pub(crate) seen_annotations: RefCell<std::collections::BTreeSet<String>>,
     /// 解析缓存（扫描+分词一体）：一次指纹、一次解析，Rc 共享——
@@ -116,6 +115,14 @@ pub(crate) fn fit_markdown(md: String) -> String {
 
 /// 大文件降档阈值：诊断/行内提示在超过该体积时只做轻量活（导航数据不受影响）。
 pub(crate) const LARGE_FILE_BYTES: usize = 256 * 1024;
+
+/// PSR-4 解析的三态结果：负缓存只吃「确证未命中」，环境未就绪不缓存（uncertain miss）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResolveOutcome {
+    Found,
+    ProvenMiss,
+    Uncertain,
+}
 
 /// （已删）后台预热任务：事实改由 `DocumentIndexer::index` 回填，请求路径零远程零队列。
 /// 用法反向图里的一条样例（索引时存好行文本，hover 展示不再读文件）。
@@ -584,6 +591,7 @@ impl ChinesePhpDocument {
 
     /// 定义卡落盘（≥5 分钟节流）：重启后首悬即热；丢了由预热自愈，不做无谓抖动。
     /// 定义卡 + 事实 + 用法图落盘（≥5 分钟节流；事实/用法图仅在脏时写）。
+    /// 事件上下文的重活：预算不足则保持脏标记下轮再存（EVENT_SLICE 守卫）。
     pub(crate) fn maybe_save_cards(&self) {
         if let Some(last) = self.last_cards_save.get()
             && last.elapsed() < std::time::Duration::from_secs(300)
@@ -595,14 +603,17 @@ impl ChinesePhpDocument {
         if cards.is_empty() && !dirty {
             return;
         }
+        if !crate::support::budget::budget_ok(crate::support::budget::EVENT_SLICE_MS) {
+            return;
+        }
         self.last_cards_save.set(Some(std::time::Instant::now()));
         if !cards.is_empty() {
-            save_nav_cards(&cards);
-            save_nav_counts(&self.nav.borrow().export_counts());
+            crate::support::persist::save_nav_cards(&cards);
+            crate::support::persist::save_nav_counts(&self.nav.borrow().export_counts());
         }
         if dirty {
-            save_facts(&self.facts.borrow());
-            save_nav_samples(&self.nav.borrow());
+            crate::support::persist::save_facts(&self.facts.borrow());
+            crate::support::persist::save_nav_samples(&self.nav.borrow());
             self.facts_dirty.set(false);
         }
     }
@@ -618,6 +629,8 @@ impl ChinesePhpDocument {
     /// PSR-4 按需解析：从 FQN 算文件路径 → 读一个文件 → 提取定义 → 永久入表。
     /// 与 project.symbols 搜索不同，这里只读一个已知路径的文件（5-20ms）。
     /// 负缓存：同 (路径, 符号, 容器) 解析失败后 20 秒内不重试（防反复 RPC 超时）。
+    /// PSR-4 跨文件解析的负缓存键。仅「确证未命中」（proven miss）才入缓存；
+    /// 环境未就绪（项目列表拿不到/索引重建中）属 uncertain miss，不缓存、下次即重试。
     pub(crate) fn resolve_via_psr4(&self, doc_path: &str, fqn: &str, symbol_name: &str, container: Option<&str>) -> bool {
         let memo_key = format!(
             "{}\0{}\0{}",
@@ -633,13 +646,22 @@ impl ChinesePhpDocument {
                 return false;
             }
         }
-        self.resolve_memo.borrow_mut().insert(memo_key, std::time::Instant::now());
-        self.resolve_via_psr4_depth(doc_path, fqn, symbol_name, container, 0)
+        match self.resolve_via_psr4_depth(doc_path, fqn, symbol_name, container, 0) {
+            ResolveOutcome::Found => true,
+            ResolveOutcome::ProvenMiss => {
+                self.resolve_memo.borrow_mut().insert(memo_key, std::time::Instant::now());
+                false
+            }
+            // uncertain miss：环境未就绪（项目列表/根路径暂不可用），不进负缓存——
+            // 索引重建完成后下一次悬停立即重试，而不是被 20s 负缓存锁死。
+            ResolveOutcome::Uncertain => false,
+        }
     }
 
     /// [`resolve_via_psr4`] 的递归体（继承链回溯用 `depth` 限深 ≤3，不走负缓存防自我阻塞）。
     /// 符号不在类文件里时沿 extends/implements/trait use 跨文件回溯——
     /// `$obj->baseMethod()` 的定义在父类文件里（0.5.28 全面自查补上的缺口）。
+    /// 三态返回区分「确证没有」与「环境未就绪」，负缓存只吃前者。
     fn resolve_via_psr4_depth(
         &self,
         doc_path: &str,
@@ -647,10 +669,10 @@ impl ChinesePhpDocument {
         symbol_name: &str,
         container: Option<&str>,
         depth: u8,
-    ) -> bool {
-        let Ok(projects) = host::projects() else { return false };
-        let Some(project) = crate::content::source::locate_project(&projects, doc_path) else { return false };
-        let Ok(root) = project.root() else { return false };
+    ) -> ResolveOutcome {
+        let Ok(projects) = host::projects() else { return ResolveOutcome::Uncertain };
+        let Some(project) = crate::content::source::locate_project(&projects, doc_path) else { return ResolveOutcome::Uncertain };
+        let Ok(root) = project.root() else { return ResolveOutcome::Uncertain };
         // 获取 PSR-4 映射（缓存）
         let mappings = {
             let cache = self.psr4_cache.borrow();
@@ -674,29 +696,44 @@ impl ChinesePhpDocument {
         };
         // 计算候选文件路径链（composer PSR-4 / Laravel / ThinkPHP application 与
         // extend 约定，见 psr4_candidates_for）并逐个尝试——读到即止。
+        // 预算守卫：编辑器 provider 只有 50ms，余量不足即止（已得结果保留，好过整批被丢）。
         let candidates = crate::content::source::psr4_candidates_for(fqn, &mappings);
         let class_hint = Some(crate::parse::receiver::short_name(fqn));
+        let mut saw_uncertain = false;
         for file_path in candidates.iter().take(6) {
+            if !crate::support::budget::budget_ok(crate::support::budget::STEP_MIN_MS) {
+                return ResolveOutcome::Uncertain;
+            }
             match crate::content::source::extract_from_file_ex(project, file_path, symbol_name, container, class_hint) {
                 crate::content::source::FileExtract::Found(fact) => {
                     // 永久入表
                     self.facts.borrow_mut().merge_defs(file_path, vec![(symbol_name.to_string(), *fact)]);
                     self.facts_dirty.set(true);
-                    return true;
+                    return ResolveOutcome::Found;
                 }
                 crate::content::source::FileExtract::NotFound(parents) if depth < 3 && !parents.is_empty() => {
                     // 符号不在类文件里——沿继承链跨文件回溯（extends/implements/trait use）。
                     for parent_fqn in &parents {
+                        if !crate::support::budget::budget_ok(crate::support::budget::STEP_MIN_MS) {
+                            return ResolveOutcome::Uncertain;
+                        }
                         let parent_short = crate::parse::receiver::short_name(parent_fqn).to_string();
-                        if self.resolve_via_psr4_depth(doc_path, parent_fqn, symbol_name, Some(&parent_short), depth + 1) {
-                            return true;
+                        match self.resolve_via_psr4_depth(doc_path, parent_fqn, symbol_name, Some(&parent_short), depth + 1) {
+                            ResolveOutcome::Found => return ResolveOutcome::Found,
+                            ResolveOutcome::Uncertain => saw_uncertain = true,
+                            ResolveOutcome::ProvenMiss => {}
                         }
                     }
                 }
-                _ => {}
+                crate::content::source::FileExtract::NotFound(_) => {}
+                crate::content::source::FileExtract::Unreadable => saw_uncertain = true,
             }
         }
-        false
+        if saw_uncertain {
+            ResolveOutcome::Uncertain
+        } else {
+            ResolveOutcome::ProvenMiss
+        }
     }
 
     /// 从一个已知文件路径抽取所有顶层符号定义（用于 composer autoload.files）：
@@ -706,6 +743,10 @@ impl ChinesePhpDocument {
     fn extract_all_functions_from_file(&self, project: &openidea_plugin::host::Project, file_path: &str) -> bool {
         // 先查文件大小再读——read_file 会全量分配内存，超大文件直接爆 256MiB 上限。
         if project.stat(file_path).is_ok_and(|s| s.size > 256 * 1024) {
+            return false;
+        }
+        // 预算守卫：读文件与全文件扫描是重活，余量不足即止（下轮按需再试）。
+        if !crate::support::budget::budget_ok(crate::support::budget::SCAN_MIN_MS) {
             return false;
         }
         let Ok(text) = project.read_file(file_path) else { return false };
@@ -828,6 +869,7 @@ impl ChinesePhpDocument {
                 range,
                 doc: String::new(),
                 is_annotation: false,
+                is_enum: false,
             }]);
         }
         true
@@ -1091,7 +1133,8 @@ impl ChinesePhpDocument {
         hits.truncate(3);
         if hits.is_empty() {
             // 内置类方法（$e->getLine() / $dt->format() …）：项目符号未命中时查
-            // 内置方法表；用户类继承内置类经父类链回溯命中。
+            // 内置方法表；用户类继承内置类经父类链回溯命中；枚举类（enum 声明）
+            // 命中 UnitEnum/BackedEnum 的 cases/from/tryFrom。
             if let Some(p) = preferred {
                 let scan = self.cached_scan_for_path(doc_path, doc_text);
                 let class_parents: Vec<(String, Vec<String>)> = scan
@@ -1099,7 +1142,12 @@ impl ChinesePhpDocument {
                     .iter()
                     .map(|c| (c.name.clone(), c.parents.clone()))
                     .collect();
-                if let Some(card) = crate::content::builtin_methods::card_for(name, Some(p), &class_parents) {
+                let receiver_is_enum = scan
+                    .classes
+                    .iter()
+                    .any(|c| c.is_enum && c.name.eq_ignore_ascii_case(crate::parse::receiver::short_name(p)))
+                    || self.facts.borrow().classes_named(crate::parse::receiver::short_name(p)).iter().any(|c| c.is_enum);
+                if let Some(card) = crate::content::builtin_methods::card_for(name, Some(p), &class_parents, receiver_is_enum) {
                     return Some(card);
                 }
             }
@@ -1116,8 +1164,9 @@ impl ChinesePhpDocument {
     /// 定义在应用级/模块级 common.php 里——PSR-4 按「类名=文件名」永远解析不到函数。
     /// 按约定文件链逐个 stat+read（有界 ≤5 个），找到即入表。
     fn resolve_function_via_common_files(&self, doc_path: &str, name: &str, namespace: Option<&str>) {
-        // 负缓存：同名函数解析失败 20 秒内不重试——编辑器结果超时多由未解析符号
-        // 反复触发整套 stat/read RPC 引起（0.5.28 用户实测「编辑器结果超时 7 次」）。
+        // 负缓存分级（0.6.0）：环境未就绪（projects/根路径拿不到）属 uncertain miss，
+        // 不缓存、下次即重试；确证所有候选 common.php 都没有该函数（proven miss）才缓存 20s。
+        // 编辑器结果超时多由未解析符号反复触发整套 stat/read RPC 引起（0.5.28 实测 7 次超时）。
         let memo_key = format!("{}\0{}\0fn", doc_path, name.to_ascii_lowercase());
         {
             let memo = self.resolve_memo.borrow();
@@ -1127,7 +1176,6 @@ impl ChinesePhpDocument {
                 return;
             }
         }
-        self.resolve_memo.borrow_mut().insert(memo_key, std::time::Instant::now());
         let Ok(projects) = host::projects() else { return };
         let Some(project) = crate::content::source::locate_project(&projects, doc_path) else { return };
         let mut candidates: Vec<String> = Vec::new();
@@ -1149,11 +1197,23 @@ impl ChinesePhpDocument {
         ] {
             candidates.push(f.to_string());
         }
+        let mut saw_uncertain = false;
         for file_path in candidates.iter().take(6) {
-            if let Some((fact, _)) = crate::content::source::extract_from_file(project, file_path, name, None) {
-                self.facts.borrow_mut().merge_defs(file_path, vec![(name.to_string(), fact)]);
+            if !crate::support::budget::budget_ok(crate::support::budget::STEP_MIN_MS) {
                 return;
             }
+            match crate::content::source::extract_from_file_ex(project, file_path, name, None, None) {
+                crate::content::source::FileExtract::Found(fact) => {
+                    self.facts.borrow_mut().merge_defs(file_path, vec![(name.to_string(), *fact)]);
+                    return;
+                }
+                crate::content::source::FileExtract::Unreadable => saw_uncertain = true,
+                crate::content::source::FileExtract::NotFound(_) => {}
+            }
+        }
+        // 全部候选确证没有 → 负缓存；有不可读/未就绪 → 不缓存（uncertain miss）。
+        if !saw_uncertain {
+            self.resolve_memo.borrow_mut().insert(memo_key, std::time::Instant::now());
         }
     }
 
@@ -1193,7 +1253,13 @@ impl ChinesePhpDocument {
         self.nav.borrow_mut().remove_file(path);
         let prefix = format!("{path}\0");
         self.resolve_memo.borrow_mut().retain(|k, _| !k.starts_with(&prefix));
+        // 精准失效（0.6.0）：该文件的诊断/行内去抖条目一并失效——文件保存后
+        // 旧的去抖结果不能再被当新鲜结果返回（此前只在设置变化/文件集变化时清）。
+        self.diag_debounce.borrow_mut().remove(path);
+        self.inlay_debounce.borrow_mut().remove(path);
         self.facts_dirty.set(true);
+        // 标记即时刷新（API 1.24）：失效后装订线/镜片由宿主 400ms 去抖重查。
+        refresh_line_markers_for(path);
     }
 
     /// 图优先的用法样例（转成卡片行结构；相对路径按项目根算）。
@@ -1244,17 +1310,24 @@ impl Plugin for ChinesePhpDocument {
         // 打开文件即快暖：悬停前先把定义卡补热（LIFO 1 任务/轮，3s 微冷却）。
         host::subscribe(EventKind::FileOpened)?;
         let _ = host::subscribe_paths("file-saved", &["**/*.php"]);
+        // 持久化恢复链（定义卡/事实/用法样例）可能读数 MB：包进 begin_task 把预算
+        // 从 5s 延到 60s（fuel 随 report 续期），大项目重启恢复不再被 5s 腰斩。
+        let restore_task = host::begin_task("恢复索引缓存", false);
+        restore_task.report(0, Some(3), Some("恢复定义卡与事实"));
         // 实例重建后恢复用法计数（只影响展示；行样例由重索引/预热自愈）。
-        self.nav.borrow_mut().seed_persisted(load_nav_counts());
+        self.nav.borrow_mut().seed_persisted(crate::support::persist::load_nav_counts());
         // 重启即热：恢复上次落盘的定义卡（代数不符时 load 已整批丢弃）。
-        self.nav.borrow_mut().restore_cards(load_nav_cards());
+        self.nav.borrow_mut().restore_cards(crate::support::persist::load_nav_cards());
+        restore_task.report(1, Some(3), Some("恢复事实表"));
         // 重启即热：恢复持久化事实与用法样例（0.5.28 用户方案1）——跨文件悬停
         // 首见即有卡，无需等待任何索引/扫描。
-        load_facts(&mut self.facts.borrow_mut());
-        let samples = load_nav_samples();
+        crate::support::persist::load_facts(&mut self.facts.borrow_mut());
+        restore_task.report(2, Some(3), Some("恢复用法样例"));
+        let samples = crate::support::persist::load_nav_samples();
         if !samples.is_empty() {
             self.nav.borrow_mut().import_samples(samples);
         }
+        restore_task.report(3, Some(3), Some("就绪"));
         // 首次激活轻量引导：把藏着的三件套点一下名（实例一次；storage 可用则跨实例只弹一次）。
         if !self.welcome_shown.get() && host::storage::get("welcome-v0").ok().flatten().is_none() {
             self.welcome_shown.set(true);
@@ -1275,7 +1348,6 @@ impl Plugin for ChinesePhpDocument {
             match event {
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.hide_lsp.set(None);
-                    self.source_cache.borrow_mut().clear();
                     self.parse_cache.borrow_mut().take();
                     self.diag_debounce.borrow_mut().clear();
                     self.inlay_debounce.borrow_mut().clear();
@@ -1294,7 +1366,6 @@ impl Plugin for ChinesePhpDocument {
                     for path in fc.modified.iter().chain(fc.removed.iter()).chain(fc.created.iter()) {
                         self.invalidate_file(path);
                     }
-                    self.source_cache.borrow_mut().clear();
                     self.diag_debounce.borrow_mut().clear();
                     self.inlay_debounce.borrow_mut().clear();
                 }
@@ -1315,10 +1386,52 @@ impl Plugin for ChinesePhpDocument {
                     return Err(Error::Failed("文件不在项目中".into()));
                 }
                 self.seen_annotations.borrow_mut().clear();
-                self.source_cache.borrow_mut().clear();
+                self.parse_cache.borrow_mut().take();
                 self.diag_debounce.borrow_mut().clear();
                 self.inlay_debounce.borrow_mut().clear();
-                let message = "已清理解析缓存（注解/类信息按索引重建）".to_string();
+                // 热文件事实重建：包进 begin_task（60s 预算、可取消、有进度），
+                // 大项目里逐个重抽不再受 5s 命令预算腰斩。
+                let hot: Vec<String> = self.hot_files.borrow().iter().cloned().collect();
+                let mut rebuilt = 0usize;
+                if !hot.is_empty() {
+                    let task = host::begin_task("重建解析缓存", true);
+                    let project = host::project_of(&path);
+                    for (i, hot_path) in hot.iter().enumerate() {
+                        if task.is_cancelled() {
+                            break;
+                        }
+                        task.report(i as u32, Some(hot.len() as u32), Some("重建热文件事实"));
+                        if let Some(project) = project.as_ref()
+                            && self.extract_all_functions_from_file(project, hot_path)
+                        {
+                            rebuilt += 1;
+                        }
+                        self.invalidate_file(hot_path);
+                    }
+                    task.report(hot.len() as u32, Some(hot.len() as u32), Some("完成"));
+                }
+                let message = format!("已清理解析缓存并重建 {rebuilt} 个热文件的事实");
+                host::notify(NotificationLevel::Info, "PHP 中文文档", &message);
+                Ok(Some(message))
+            }
+            "generate-helper-stub" => {
+                let editor = ctx.editor().ok_or_else(|| Error::Failed("请先打开一个 PHP 文件".into()))?;
+                let path = editor.path();
+                let Some(project) = host::project_of(&path) else {
+                    return Err(Error::Failed("文件不在项目中".into()));
+                };
+                use crate::support::helper_stub::{self, StubOutcome};
+                let message = match helper_stub::generate(&project) {
+                    StubOutcome::Written(n) => format!("已生成 {}：{n} 个全局符号签名桩（供 Intelephense 等工具识别）", helper_stub::STUB_FILE),
+                    StubOutcome::RefusedForeign => format!(
+                        "{} 已存在且非本插件生成——为安全不覆盖，请手动处理后重试",
+                        helper_stub::STUB_FILE
+                    ),
+                    StubOutcome::Empty => "未扫描到全局函数/常量（composer autoload.files 或 common.php 约定文件为空）".to_string(),
+                    StubOutcome::Denied(reason) => format!(
+                        "写入失败（需要 project.write 能力，可在 设置 › 插件 授权）：{reason}"
+                    ),
+                };
                 host::notify(NotificationLevel::Info, "PHP 中文文档", &message);
                 Ok(Some(message))
             }
@@ -1342,428 +1455,20 @@ impl Plugin for ChinesePhpDocument {
     }
 }
 
-/// storage 键与格式版本：`v1 <generation>\n<name>\t<count>`。
-const NAV_COUNTS_KEY: &str = "nav-counts";
 
-/// 当前项目的索引代数（缓存键的一部分；项目重建后丢弃旧持久化数据）。
-fn project_generation_tag() -> u64 {
-    host::projects()
-        .ok()
-        .and_then(|projects| projects.into_iter().next())
-        .and_then(|project| project.generation().ok())
-        .unwrap_or(0)
-}
-
-/// 把用法计数写入持久化存储（轻量：只存计数，行文本样例由重索引自愈）。
-fn save_nav_counts(counts: &[(String, usize)]) {
-    let mut body = format!("v1 {}\n", project_generation_tag());
-    for (name, count) in counts {
-        body.push_str(&format!("{name}\t{count}\n"));
-    }
-    let _ = host::storage::set(NAV_COUNTS_KEY, &body);
-}
-
-/// 读取持久化计数；代数不符或格式不对则丢弃。
-fn load_nav_counts() -> std::collections::HashMap<String, usize> {
-    let Ok(Some(body)) = host::storage::get(NAV_COUNTS_KEY) else {
-        return std::collections::HashMap::new();
-    };
-    let mut lines = body.lines();
-    let Some(header) = lines.next() else {
-        return std::collections::HashMap::new();
-    };
-    let Some(tag) = header.strip_prefix("v1 ") else {
-        return std::collections::HashMap::new();
-    };
-    if tag.trim().parse::<u64>().ok() != Some(project_generation_tag()) {
-        return std::collections::HashMap::new();
-    }
-    let mut out = std::collections::HashMap::new();
-    for line in lines {
-        if let Some((name, count)) = line.split_once('\t')
-            && !name.is_empty()
-            && let Ok(count) = count.parse::<usize>()
-        {
-            out.insert(name.to_ascii_lowercase(), count);
+/// 主动刷新装订线/镜片标记（API 1.24）：传项目相对路径，宿主去抖后重查
+/// 可见编辑器。项目不可用时静默跳过——刷新是尽力而为，不影响主流程。
+pub(crate) fn refresh_line_markers_for(path: &str) {
+    if let Ok(projects) = host::projects() {
+        for project in projects {
+            let relative = project
+                .root()
+                .ok()
+                .and_then(|root| path.strip_prefix(&root).map(|p| p.trim_start_matches(['/', '\\']).to_string()))
+                .unwrap_or_else(|| path.to_string());
+            let _ = project.refresh_line_markers(Some(&relative));
         }
     }
-    out
-}
-
-/// 定义卡持久化：帧格式 `\u{2}键\u{3}定义文件\u{3}卡片`，64KB 分块 + meta 头（代数一致性）。
-const NAV_CARDS_META_KEY: &str = "nav-cards-meta";
-const NAV_CARDS_PREFIX: &str = "nav-cards-";
-const NAV_CARDS_CHUNK: usize = 64 * 1024;
-/// 单卡落盘上限与总预算：超预算丢卡（预热自愈），storage 不做无谓膨胀。
-const NAV_CARD_MAX: usize = 32 * 1024;
-const NAV_CARDS_BUDGET: usize = 2 * 1024 * 1024;
-
-/// 事实持久化（0.5.28 用户方案1「索引持久化」）：defs + classes 落盘，
-/// 重启后 activate 恢复 → 跨文件悬停首见即有卡，无需等待任何扫描。
-/// 格式：每行一条记录，字段用 \x1f 分隔（PHP 源码不含该控制字符）；
-/// D=定义事实、C=类。有界：defs ≤ 8000、classes ≤ 4000、正文 ≤ 1.5MB。
-const FACTS_META_KEY: &str = "facts-store-meta";
-const FACTS_PREFIX: &str = "facts-store-";
-const FACTS_CHUNK: usize = 64 * 1024;
-const FACTS_BUDGET: usize = 1536 * 1024;
-const FACTS_MAX_DEFS: usize = 8000;
-const FACTS_MAX_CLASSES: usize = 4000;
-/// 用法样例持久化：R=引用、D=定义，每行「侧\x1f键\x1f路径\x1f行号\x1f行文本」。
-const NAV_SAMPLES_KEY: &str = "nav-samples";
-const NAV_SAMPLES_MAX: usize = 1500;
-const NAV_SAMPLE_LINE_MAX: usize = 120;
-
-/// 字段分隔（单元分隔符）：PHP 源码文本不会出现。
-const FS: char = '\u{1f}';
-
-fn sanitize_field(s: &str) -> String {
-    s.replace(['\n', '\r'], " ")
-}
-
-/// 把定义事实与类写入持久化存储（有界 + 分块 + 代数标记）。
-fn save_facts(facts: &crate::parse::facts::FactStore) {
-    let mut body = format!("v1 {}\n", project_generation_tag());
-    let mut used = 0usize;
-    let mut def_count = 0usize;
-    for (name, fact) in facts.export_defs() {
-        if def_count >= FACTS_MAX_DEFS || used >= FACTS_BUDGET {
-            break;
-        }
-        let range = format!(
-            "{}:{}:{}:{}",
-            fact.range.start.line, fact.range.start.character, fact.range.end.line, fact.range.end.character
-        );
-        let summary = fact
-            .definition
-            .doc
-            .as_ref()
-            .map(|d| sanitize_field(&d.summary))
-            .unwrap_or_default();
-        let deprecated = fact.definition.deprecated.clone().unwrap_or_default();
-        let line = format!(
-            "D{FS}{}{FS}{}{FS}{}{FS}{}{FS}{}{FS}{}{FS}{}{FS}{}",
-            sanitize_field(&name),
-            fact.container.clone().unwrap_or_default(),
-            sanitize_field(&fact.path),
-            sanitize_field(&fact.relative),
-            range,
-            sanitize_field(&fact.definition.signature),
-            summary,
-            sanitize_field(&deprecated),
-        );
-        used += line.len() + 1;
-        body.push_str(&line);
-        body.push('\n');
-        def_count += 1;
-    }
-    let mut class_count = 0usize;
-    for info in facts.export_classes() {
-        if class_count >= FACTS_MAX_CLASSES || used >= FACTS_BUDGET {
-            break;
-        }
-        let range = format!(
-            "{}:{}:{}:{}",
-            info.range.start.line, info.range.start.character, info.range.end.line, info.range.end.character
-        );
-        let line = format!(
-            "C{FS}{}{FS}{}{FS}{}{FS}{}{FS}{}",
-            sanitize_field(&info.fqn),
-            sanitize_field(&info.path),
-            range,
-            sanitize_field(&info.doc),
-            u8::from(info.is_annotation),
-        );
-        used += line.len() + 1;
-        body.push_str(&line);
-        body.push('\n');
-        class_count += 1;
-    }
-    if def_count == 0 && class_count == 0 {
-        return;
-    }
-    if let Ok(keys) = host::storage::keys(FACTS_PREFIX) {
-        for key in keys {
-            let _ = host::storage::delete(&key);
-        }
-    }
-    let bytes = body.as_bytes();
-    let mut chunks: Vec<String> = Vec::new();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let mut end = (start + FACTS_CHUNK).min(bytes.len());
-        while end > start && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == start {
-            break;
-        }
-        chunks.push(body[start..end].to_string());
-        start = end;
-    }
-    for (i, chunk) in chunks.iter().enumerate() {
-        let _ = host::storage::set(&format!("{FACTS_PREFIX}{i}"), chunk);
-    }
-    let _ = host::storage::set(
-        FACTS_META_KEY,
-        &format!("v1 {}\n{}", project_generation_tag(), chunks.len()),
-    );
-}
-
-/// 读取持久化事实并合并进事实表（代数不符则丢弃）。
-fn load_facts(facts: &mut crate::parse::facts::FactStore) {
-    use crate::parse::facts::{ClassInfo, DefFact};
-    use crate::parse::source_docs::{Definition, DocComment};
-    let Ok(Some(meta)) = host::storage::get(FACTS_META_KEY) else { return };
-    let mut lines = meta.lines();
-    let Some(header) = lines.next() else { return };
-    let Some(tag) = header.strip_prefix("v1 ") else { return };
-    if tag.trim().parse::<u64>().ok() != Some(project_generation_tag()) {
-        return;
-    }
-    let chunks: usize = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    let mut body = String::new();
-    for i in 0..chunks {
-        if let Ok(Some(chunk)) = host::storage::get(&format!("{FACTS_PREFIX}{i}")) {
-            body.push_str(&chunk);
-        }
-    }
-    let mut defs: Vec<(String, DefFact)> = Vec::new();
-    let mut classes: Vec<ClassInfo> = Vec::new();
-    for line in body.lines().skip(1) {
-        let mut fields = line.split(FS);
-        let Some(kind) = fields.next() else { continue };
-        if kind == "D" {
-            let (Some(name), Some(container), Some(path), Some(relative), Some(range), Some(sig), Some(summary), Some(deprecated)) = (
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-            ) else {
-                continue;
-            };
-            let Some(rng) = parse_range(range) else { continue };
-            defs.push((
-                name.to_string(),
-                DefFact {
-                    owner: path.to_string(),
-                    container: (!container.is_empty()).then(|| container.to_string()),
-                    path: path.to_string(),
-                    relative: relative.to_string(),
-                    range: rng,
-                    definition: Definition {
-                        signature: sig.to_string(),
-                        doc: (!summary.is_empty()).then(|| DocComment {
-                            summary: summary.to_string(),
-                            params: Vec::new(),
-                            returns: None,
-                            extra: Vec::new(),
-                        }),
-                        deprecated: (!deprecated.is_empty()).then(|| deprecated.to_string()),
-                    },
-                },
-            ));
-        } else if kind == "C" {
-            let (Some(fqn), Some(path), Some(range), Some(doc), Some(annotation)) =
-                (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let Some(rng) = parse_range(range) else { continue };
-            classes.push(ClassInfo {
-                fqn: fqn.to_string(),
-                path: path.to_string(),
-                range: rng,
-                doc: doc.to_string(),
-                is_annotation: annotation == "1",
-            });
-        }
-    }
-    if !defs.is_empty() {
-        // 同 owner 换血：文件若已在本会话重新索引，持久化旧记录让位。
-        let mut by_path: std::collections::HashMap<String, Vec<(String, DefFact)>> = std::collections::HashMap::new();
-        for (name, fact) in defs {
-            by_path.entry(fact.owner.clone()).or_default().push((name, fact));
-        }
-        for (path, entries) in by_path {
-            let mut facts_clone = Vec::new();
-            for (name, fact) in entries {
-                // 只在文件尚无新记录时恢复（避免旧数据覆盖新鲜索引）。
-                if facts.defs_of(&name).iter().all(|f| f.owner != path) {
-                    facts_clone.push((name, fact));
-                }
-            }
-            if !facts_clone.is_empty() {
-                facts.merge_defs(&path, facts_clone);
-            }
-        }
-    }
-    if !classes.is_empty() {
-        for info in classes {
-            let path = info.path.clone();
-            if facts.classes_named(crate::parse::receiver::short_name(&info.fqn)).is_empty() {
-                facts.merge_classes(&path, vec![info]);
-            }
-        }
-    }
-}
-
-/// `l1:c1:l2:c2` → Range。
-fn parse_range(s: &str) -> Option<openidea_plugin::Range> {
-    let mut it = s.split(':');
-    let l1 = it.next()?.parse().ok()?;
-    let c1 = it.next()?.parse().ok()?;
-    let l2 = it.next()?.parse().ok()?;
-    let c2 = it.next()?.parse().ok()?;
-    Some(openidea_plugin::Range {
-        start: openidea_plugin::Position::new(l1, c1),
-        end: openidea_plugin::Position::new(l2, c2),
-    })
-}
-
-/// 把用法样例写入持久化存储（有界）。
-fn save_nav_samples(nav: &NavStore) {
-    let samples = nav.export_samples(NAV_SAMPLES_MAX);
-    if samples.is_empty() {
-        return;
-    }
-    let mut body = format!("v1 {}\n", project_generation_tag());
-    for (is_def, key, sample) in samples {
-        let line = sanitize_field(&sample.line);
-        let line = if line.chars().count() > NAV_SAMPLE_LINE_MAX {
-            let cut: String = line.chars().take(NAV_SAMPLE_LINE_MAX).collect();
-            format!("{cut}…")
-        } else {
-            line
-        };
-        body.push_str(&format!(
-            "{}{FS}{}{FS}{}{FS}{}{FS}{}\n",
-            if is_def { "D" } else { "R" },
-            sanitize_field(&key),
-            sanitize_field(&sample.path),
-            sample.line_no,
-            line
-        ));
-    }
-    let _ = host::storage::set(NAV_SAMPLES_KEY, &body);
-}
-
-/// 读取持久化用法样例（代数不符则丢弃）。
-fn load_nav_samples() -> Vec<(bool, String, UsageSample)> {
-    let Ok(Some(body)) = host::storage::get(NAV_SAMPLES_KEY) else {
-        return Vec::new();
-    };
-    let mut lines = body.lines();
-    let Some(header) = lines.next() else { return Vec::new() };
-    let Some(tag) = header.strip_prefix("v1 ") else { return Vec::new() };
-    if tag.trim().parse::<u64>().ok() != Some(project_generation_tag()) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for line in lines {
-        let mut fields = line.split(FS);
-        let (Some(side), Some(key), Some(path), Some(line_no), Some(text)) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let Ok(line_no) = line_no.parse::<u32>() else { continue };
-        out.push((
-            side == "D",
-            key.to_string(),
-            UsageSample { path: path.to_string(), line_no, line: text.to_string() },
-        ));
-    }
-    out
-}
-
-/// 把定义卡写入持久化存储（帧 + 64KB 分块）；先清旧块防残块错拼。
-fn save_nav_cards(cards: &[(String, String, String)]) {
-    let mut frames: Vec<String> = Vec::new();
-    let mut used = 0usize;
-    for (key, owner, card) in cards {
-        let clipped;
-        let mut body = card.as_str();
-        if body.len() > NAV_CARD_MAX {
-            let mut cut = NAV_CARD_MAX;
-            while cut > 0 && !body.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            clipped = format!("{}\n\n…（落盘截断）", &body[..cut]);
-            body = &clipped;
-        }
-        let frame = format!("\u{2}{key}\u{3}{owner}\u{3}{body}");
-        if used + frame.len() > NAV_CARDS_BUDGET {
-            break;
-        }
-        used += frame.len();
-        frames.push(frame);
-    }
-    if let Ok(keys) = host::storage::keys(NAV_CARDS_PREFIX) {
-        for key in keys {
-            let _ = host::storage::delete(&key);
-        }
-    }
-    let mut chunks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for frame in frames {
-        if !cur.is_empty() && cur.len() + frame.len() > NAV_CARDS_CHUNK {
-            chunks.push(std::mem::take(&mut cur));
-        }
-        cur.push_str(&frame);
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
-    for (i, chunk) in chunks.iter().enumerate() {
-        let _ = host::storage::set(&format!("{NAV_CARDS_PREFIX}{i}"), chunk);
-    }
-    let _ = host::storage::set(
-        NAV_CARDS_META_KEY,
-        &format!("v1 {}\n{}", project_generation_tag(), chunks.len()),
-    );
-}
-
-/// 读取持久化定义卡；代数不符或格式不对则整批丢弃（宁缺勿错拼）。
-fn load_nav_cards() -> Vec<(String, String, String)> {
-    let Ok(Some(meta)) = host::storage::get(NAV_CARDS_META_KEY) else {
-        return Vec::new();
-    };
-    let mut lines = meta.lines();
-    let Some(header) = lines.next() else {
-        return Vec::new();
-    };
-    let Some(tag) = header.strip_prefix("v1 ") else {
-        return Vec::new();
-    };
-    if tag.trim().parse::<u64>().ok() != Some(project_generation_tag()) {
-        return Vec::new();
-    }
-    let chunks: usize = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    let mut body = String::new();
-    for i in 0..chunks {
-        if let Ok(Some(chunk)) = host::storage::get(&format!("{NAV_CARDS_PREFIX}{i}")) {
-            body.push_str(&chunk);
-        }
-    }
-    let mut out = Vec::new();
-    for part in body.split('\u{2}') {
-        if part.is_empty() {
-            continue;
-        }
-        let mut fields = part.splitn(3, '\u{3}');
-        let (Some(key), Some(owner), Some(card)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
-        };
-        if key.is_empty() {
-            continue;
-        }
-        out.push((key.to_string(), owner.to_string(), card.to_string()));
-    }
-    out
 }
 
 /// 打开内容页（卡片 markdown）。
@@ -2781,7 +2486,7 @@ mod tests {
         app.maybe_save_cards();
         // 模拟重启：新实例恢复
         let fresh = ChinesePhpDocument::default();
-        fresh.nav.borrow_mut().restore_cards(load_nav_cards());
+        fresh.nav.borrow_mut().restore_cards(crate::support::persist::load_nav_cards());
         assert_eq!(
             fresh.nav.borrow().card_for_keys(&["App\\Svc#run".to_string()]),
             Some("### run\n\n运行入口".to_string()),
@@ -2802,11 +2507,11 @@ mod tests {
         app.nav.borrow_mut().record_cards("/project/a.php", vec![("k".to_string(), "c".to_string())]);
         app.maybe_save_cards();
         // 伪造过期代数：整批丢弃而非错拼
-        let Ok(Some(meta)) = host::storage::get("nav-cards-meta") else { panic!("meta 应已落盘") };
-        let stale = meta.replacen(&format!("v1 {}", project_generation_tag()), "v1 999999", 1);
-        let _ = host::storage::set("nav-cards-meta", &stale);
+        let Some(meta) = crate::support::persist::persist_get("nav-cards-meta") else { panic!("meta 应已落盘") };
+        let stale = meta.replacen(&format!("v1 {}", crate::support::persist::project_generation_tag()), "v1 999999", 1);
+        crate::support::persist::persist_set("nav-cards-meta", &stale);
         let fresh = ChinesePhpDocument::default();
-        fresh.nav.borrow_mut().restore_cards(load_nav_cards());
+        fresh.nav.borrow_mut().restore_cards(crate::support::persist::load_nav_cards());
         assert!(fresh.nav.borrow().export_cards().is_empty(), "代数不符必须整批丢弃");
         drop(mock);
     }
@@ -3608,6 +3313,7 @@ mod tests {
                     ),
                     doc: String::new(),
                     is_annotation: false,
+                    is_enum: false,
                 })
                 .collect();
             facts.record_classes("/project/junk.php", junk);
@@ -3624,6 +3330,7 @@ mod tests {
                 ),
                 doc: String::new(),
                 is_annotation: false,
+                is_enum: false,
             }],
         );
         assert!(
@@ -3749,6 +3456,34 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_miss_is_not_cached_but_proven_miss_is() {
+        // miss 分级契约（0.6.0）：环境未就绪（无 project.read → projects() Denied）
+        // 属 uncertain miss，不进负缓存——项目就绪后立即重试；
+        // 项目可用且确证无此符号（proven miss）才写入负缓存。
+        use openidea_plugin::mock::MockHost;
+        // 场景一：无项目能力（projects() Denied）→ uncertain → 不缓存
+        {
+            let _mock = MockHost::install().with_capabilities(&[]);
+            let app = ChinesePhpDocument::default();
+            assert!(!app.resolve_via_psr4("/project/use.php", "App\\Nope", "nope", None));
+            assert!(app.resolve_memo.borrow().is_empty(), "uncertain miss 不得进负缓存");
+        }
+        // 场景二：项目可用、确证无此符号 → proven → 缓存
+        {
+            let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+            mock.add_file("composer.json", "{}");
+            mock.add_file("src/Svc.php", "<?php\nnamespace App;\nclass Svc {}\n");
+            let app = ChinesePhpDocument::default();
+            assert!(!app.resolve_via_psr4("/project/use.php", "App\\Nope", "nope", None));
+            assert_eq!(app.resolve_memo.borrow().len(), 1, "proven miss 应进负缓存");
+            // 同一符号再次解析命中负缓存（不再发起解析）——仍返回 false
+            assert!(!app.resolve_via_psr4("/project/use.php", "App\\Nope", "nope", None));
+            assert_eq!(app.resolve_memo.borrow().len(), 1);
+            drop(mock);
+        }
+    }
+
+    #[test]
     fn facts_persist_roundtrip_restores_hover_data() {
         // 持久化契约（用户方案1）：事实导出→落盘→恢复→跨文件悬停首见即有卡。
         use openidea_plugin::mock::MockHost;
@@ -3792,12 +3527,13 @@ mod tests {
                 ),
                 doc: String::new(),
                 is_annotation: false,
+                is_enum: false,
             }],
         );
-        save_facts(&app.facts.borrow());
+        crate::support::persist::save_facts(&app.facts.borrow());
         // 模拟重启：新实例加载
         let fresh = ChinesePhpDocument::default();
-        load_facts(&mut fresh.facts.borrow_mut());
+        crate::support::persist::load_facts(&mut fresh.facts.borrow_mut());
         let defs = fresh.facts.borrow().defs_of("myFunc");
         assert!(!defs.is_empty(), "恢复后定义应命中");
         let fact = defs.first().unwrap();
@@ -3871,9 +3607,9 @@ mod tests {
                 UsageSample { path: "/project/src/A.php".into(), line_no: 5, line: "helper(1);".into() },
             )],
         );
-        save_nav_samples(&app.nav.borrow());
+        crate::support::persist::save_nav_samples(&app.nav.borrow());
         let fresh = ChinesePhpDocument::default();
-        fresh.nav.borrow_mut().import_samples(load_nav_samples());
+        fresh.nav.borrow_mut().import_samples(crate::support::persist::load_nav_samples());
         let samples = fresh.nav.borrow().samples_for_name("helper", 8);
         assert!(samples.iter().any(|s| s.line == "helper(1);"), "恢复后用法样例应命中：{samples:?}");
         drop(mock);

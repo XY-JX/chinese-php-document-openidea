@@ -131,20 +131,6 @@ pub fn psr4_candidates_for(fqn: &str, mappings: &[(String, String)]) -> Vec<Stri
     out
 }
 
-/// 定向读一个文件并提取符号定义（PSR-4 路径已知，不需要搜索）。
-/// 返回 (DefFact, 相对路径)。文件过大或读取失败返回 None。
-pub fn extract_from_file(
-    project: &openidea_plugin::host::Project,
-    file_path: &str,
-    symbol_name: &str,
-    container: Option<&str>,
-) -> Option<(crate::parse::facts::DefFact, String)> {
-    match extract_from_file_ex(project, file_path, symbol_name, container, None) {
-        FileExtract::Found(fact) => Some((*fact, file_path.to_string())),
-        _ => None,
-    }
-}
-
 /// 定向读取的三种结果——`NotFound` 携带**该文件的类声明的父类 FQN 列表**，
 /// 供调用方沿继承链跨文件回溯（`$obj->baseMethod()` 的定义在父类文件里）。
 pub enum FileExtract {
@@ -154,7 +140,8 @@ pub enum FileExtract {
     Unreadable,
 }
 
-/// 同 [`extract_from_file`]，但保留「文件可读、符号不在」这一中间态并解析父类链。
+/// 定向读一个文件并提取符号定义（PSR-4 路径已知，不需要搜索）。
+/// 保留「文件可读、符号不在」这一中间态并解析父类链。
 /// `class_hint` 是目标类的短名（用于在文件里定位类声明、取其 extends/implements/use）；
 /// 为 None 时用 container 推导。
 pub fn extract_from_file_ex(
@@ -170,6 +157,9 @@ pub fn extract_from_file_ex(
     }
     let text = match project.read_file(file_path) {
         Ok(t) => t,
+        // 文件不存在是「确证该候选路径没有」（proven miss 的一环）；
+        // 其余读失败（权限/IO/未就绪）才是环境性的 Unreadable。
+        Err(openidea_plugin::Error::NotFound(_)) => return FileExtract::NotFound(Vec::new()),
         Err(_) => return FileExtract::Unreadable,
     };
     if text.len() > 256 * 1024 {

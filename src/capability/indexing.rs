@@ -112,6 +112,8 @@ impl DocumentIndexer for ChinesePhpDocument {
             .collect();
         self.record_nav(&doc.path, defs, refs);
         self.record_def_cards(doc);
+        // 索引合并后主动刷新标记（API 1.24）：装订线/镜片不等下一次编辑。
+        crate::app::refresh_line_markers_for(&doc.path);
         // 状态栏透明化：索引进度计数（status_sync 1s 节流，回调内至多每秒一次 UI 写）。
         self.indexed_docs.set(self.indexed_docs.get().wrapping_add(1));
         self.last_index_at.set(Some(std::time::Instant::now()));
@@ -258,6 +260,7 @@ impl ChinesePhpDocument {
                 range: byte_range(&doc.text, class.name_at, class.name_at + class.name.len()),
                 doc: class.doc.clone(),
                 is_annotation: class.is_annotation,
+                is_enum: class.is_enum,
             });
         }
         self.facts.borrow_mut().record_defs(&doc.path, defs);

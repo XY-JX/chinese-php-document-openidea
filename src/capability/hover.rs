@@ -11,6 +11,22 @@ use crate::parse::receiver;
 use crate::support::text::byte_before_dollar;
 
 impl ChinesePhpDocument {
+    /// `parent::method(` 的接收者类：不猜运行时类型，但按所在类的父类链解析——
+    /// 当前文件里有 extends/implements/trait use 声明时取第一个父类作消歧依据。
+    pub(crate) fn parent_call_preferred(&self, doc: &Document, word: &call::Call) -> Option<String> {
+        let before = doc.text.get(..word.start)?.trim_end();
+        if !before.ends_with("parent::") {
+            return None;
+        }
+        let class = receiver::enclosing_class(&doc.text, word.start)?;
+        let scan = self.cached_scan(doc);
+        scan.classes
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&class))
+            .and_then(|c| c.parents.first())
+            .map(|p| receiver::short_name(p).to_string())
+    }
+
     /// 注解悬停卡片：FQN、所在文件与 docblock 摘要。
     pub(crate) fn annotation_hover(&self, doc: &Document, at: Position) -> Option<Hover> {
         let cursor = text::offset(&doc.text, at)?;
@@ -53,7 +69,8 @@ impl ChinesePhpDocument {
     pub(crate) fn source_card(&self, doc: &Document, word: &call::Call, language: &str) -> Option<String> {
         // a) 项目符号索引卡片（含 $x-> / Foo:: 接收者消歧）。
         let preferred = receiver::receiver_before(&doc.text, word.start)
-            .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it));
+            .and_then(|it| receiver::resolve_class(&doc.text, word.start, &it))
+            .or_else(|| self.parent_call_preferred(doc, word));
         // 变量词不走项目符号路径（路径 b/c 专责）；也避免垃圾名字入队。
         if crate::support::text::byte_before_dollar(&doc.text, word.start) {
             // fall through 到 b/c
@@ -137,8 +154,89 @@ impl ChinesePhpDocument {
     }
 }
 
+/// Blade 模板判定：语言 id 为 blade，或路径以 .blade.php 结尾。
+fn is_blade(doc: &Document) -> bool {
+    doc.language == "blade" || doc.path.ends_with(".blade.php")
+}
+
+/// 包含 `offset` 的 PHP 代码块：`<?php … ?>` 或 `<?= … ?>`。
+/// 返回（块内容起始字节偏移, 块内文本）。光标落在 HTML 区返回 None。
+#[allow(clippy::indexing_slicing)] // 手写字节游标：循环不变量保证 i/i+1 在界内
+fn php_block_at(text: &str, offset: usize) -> Option<(usize, String)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        // 找开标签 `<?php` / `<?=`
+        if bytes[i] == b'<' && bytes[i + 1] == b'?' {
+            let is_php = text[i..].starts_with("<?php") || text[i..].starts_with("<?=");
+            let is_short_open = text[i..].starts_with("<?php") && text[i..].len() > 5
+                && bytes.get(i + 5).is_some_and(|b| b.is_ascii_whitespace() || *b == b'\n');
+            if !(is_php && (text[i..].starts_with("<?=") || is_short_open)) {
+                i += 2;
+                continue;
+            }
+            let body_start = if text[i..].starts_with("<?=") { i + 3 } else { i + 5 };
+            // 找闭合 `?>`；块可延伸到文件尾（blade 里常见无闭合）
+            let close = text[body_start..].find("?>").map(|p| body_start + p).unwrap_or(bytes.len());
+            if offset >= i && offset <= close + 2 {
+                return Some((body_start, text[body_start..close].to_string()));
+            }
+            i = close.max(i + 2);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 把文档内字节偏移换成 (line, character)（UTF-16 列，与宿主一致）。
+fn position_of(text: &str, offset: usize) -> Position {
+    let offset = offset.min(text.len());
+    let mut line = 0u32;
+    let mut line_start = 0usize;
+    for (i, ch) in text.char_indices() {
+        if i >= offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    let character = text[line_start..offset.min(text.len())].encode_utf16().count() as u32;
+    Position { line, character }
+}
+
 impl HoverProvider for ChinesePhpDocument {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        // Blade 模板（*.blade.php）：光标在 PHP 块内时，把块抽出来按纯 PHP 悬停，
+        // 光标落 HTML 区不打扰。块内坐标与原文档不同，结果范围换算回原文档。
+        if is_blade(doc) && doc.language != "php" {
+            let offset = text::offset(&doc.text, at)?;
+            let (block_start, block_text) = php_block_at(&doc.text, offset)?;
+            // 块文本不含开标签，PHP 词法器会按 HTML 处理——合成文档补回 `<?php `，
+            // 块内偏移相应 +5。
+            let synth_text = format!("<?php{block_text}");
+            let inner_offset = offset.saturating_sub(block_start) + 5;
+            let inner_pos = position_of(&synth_text, inner_offset);
+            let synth = Document {
+                language: "php".into(),
+                text: synth_text.clone(),
+                ..doc.clone()
+            };
+            let hover = self.hover(&synth, inner_pos)?;
+            // 范围换算：合成文档的 range 是块内坐标 → 块内字节偏移（去掉补的 5 字节）→ 原文档坐标。
+            let shifted = hover.range.map(|r| {
+                let s = text::offset(&synth_text, r.start).unwrap_or(5).saturating_sub(5) + block_start;
+                let e = text::offset(&synth_text, r.end).unwrap_or(5).saturating_sub(5) + block_start;
+                Range { start: position_of(&doc.text, s), end: position_of(&doc.text, e) }
+            });
+            let mut out = Hover::new(hover.markdown);
+            if let Some(r) = shifted {
+                out = out.range(r);
+            }
+            return Some(out);
+        }
         // 非 PHP 语言直接交还 IDE 原生能力（LSP hover）。
         if doc.language != "php" { return None; }
         if doc.text.len() > MAX_DOCUMENT { return None; }
@@ -290,6 +388,34 @@ mod tests {
     }
 
     #[test]
+    fn multibyte_identifiers_and_fullwidth_punctuation_stay_safe() {
+        // 对抗边界（0.6.0 测试补强）：中文函数名悬停不 panic、全角标点不卡死不出卡。
+        let _mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        // 中文函数名：不 panic（可出卡可不出，但绝不崩）
+        let text = "<?php\nfunction 计算价格($x) {}\n计算价格(1);\n";
+        let doc = Document {
+            path: "/project/cn.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let line2 = "计算价格(1);";
+        let col = line2.find("计算价格").unwrap() as u32 + 1;
+        let _ = app.hover(&doc, Position::new(2, col));
+        // 全角标点密集：不 panic、不误出卡
+        let weird = "<?php\n$x = （strlen）　；\n";
+        let doc = Document {
+            path: "/project/weird.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: weird.into(),
+        };
+        let hover = app.hover(&doc, Position::new(1, 6));
+        assert!(hover.is_none(), "全角括号内的 strlen 不应误出卡：{:?}", hover.map(|h| h.markdown));
+    }
+
+    #[test]
     fn hover_ignores_other_languages_unknown_functions_and_strings() {
         let _mock = MockHost::install();
         let mut plugin = ChinesePhpDocument::default();
@@ -297,5 +423,102 @@ mod tests {
         assert!(plugin.hover(&document("javascript", "<?php strlen('x');"), at).is_none());
         assert!(plugin.hover(&document("php", "<?php unknown_987();"), at).is_none());
         assert!(plugin.hover(&document("php", "<?php 'strlen(x)';"), at).is_none());
+    }
+
+    #[test]
+    fn blade_template_php_block_gets_hover_and_html_area_is_quiet() {
+        // Blade 契约（0.6.0）：*.blade.php 的 PHP 块内悬停出卡，HTML 区不打扰。
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<div>\n<?php echo strlen($x); ?>\n</div>\n";
+        let doc = Document {
+            path: "/project/resources/views/a.blade.php".into(),
+            language: "blade".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let line1 = "<?php echo strlen($x); ?>";
+        let col = line1.find("strlen").unwrap() as u32 + 2;
+        let at = Position::new(1, col);
+        // 块内 strlen 悬停出卡，范围换算回原文档第 1 行
+        let hover = app.hover(&doc, at).expect("blade 块内 strlen 应出卡");
+        assert!(hover.markdown.contains("字符串长度") || hover.markdown.contains("strlen"), "{}", hover.markdown);
+        assert_eq!(hover.range.map(|r| r.start.line), Some(1), "范围应落在原文档第 1 行");
+        // 光标在 HTML 区 → 不出卡
+        assert!(app.hover(&doc, Position::new(0, 2)).is_none(), "HTML 区不打扰");
+        drop(mock);
+    }
+
+    #[test]
+    fn parent_call_resolves_via_parent_class_chain() {
+        // parent:: 契约（0.6.0）：parent::method( 悬停按所在类的父类链解析定义。
+        // 源码卡片在「隐藏系统悬浮」开关开启时进入 hover 主路径（README 契约）。
+        use openidea_plugin::indexing::DocumentIndexer;
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "events"]);
+        mock.set_setting(crate::app::SETTING_HIDE_LSP, "true");
+        mock.add_file("composer.json", "{}");
+        mock.add_file(
+            "src/Base.php",
+            "<?php\nnamespace App;\nclass Base {\n    /** 保存基类方法。 */\n    public function save() {}\n}\n",
+        );
+        let mut app = ChinesePhpDocument::default();
+        app.mark_hot("/project/src/Base.php");
+        app.index(&openidea_plugin::indexing::Document {
+            path: "/project/src/Base.php".into(),
+            text: "<?php\nnamespace App;\nclass Base {\n    /** 保存基类方法。 */\n    public function save() {}\n}\n".into(),
+            symbols: vec![openidea_plugin::indexing::Symbol {
+                name: "save".into(),
+                kind: "method".into(),
+                container: Some("Base".into()),
+                range: openidea_plugin::Range::new(Position::new(4, 4), Position::new(4, 8)),
+            }],
+        });
+        let text = "<?php\nnamespace App;\nclass Svc extends Base {\n    public function run() {\n        parent::save();\n    }\n}\n";
+        let doc = Document {
+            path: "/project/src/Svc.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let line4 = "        parent::save();";
+        let col = line4.find("save").unwrap() as u32 + 1;
+        let hover = app.hover(&doc, Position::new(4, col));
+        assert!(hover.is_some(), "parent::save() 应经父类链出卡");
+        let md = hover.unwrap().markdown;
+        assert!(md.contains("保存基类方法") || md.contains("save"), "{}", md);
+        drop(mock);
+    }
+
+    #[test]
+    fn enum_builtin_methods_and_case_hover() {
+        // 枚举契约（0.6.0）：enum 类的 cases/from/tryFrom 出卡，枚举 case 悬停有声明卡。
+        // 源码卡片在「隐藏系统悬浮」开关开启时进入 hover 主路径（README 契约）。
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        mock.set_setting(crate::app::SETTING_HIDE_LSP, "true");
+        let mut app = ChinesePhpDocument::default();
+        let text = "<?php\n/** 订单状态。 */\nenum Status: string {\n    case Paid = 'paid';\n}\n$x = Status::from('paid');\n$all = Status::cases();\n";
+        let doc = Document {
+            path: "/project/src/Status.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: text.into(),
+        };
+        // Status::from( → BackedEnum::from 内置卡
+        let line5 = "$x = Status::from('paid');";
+        let col = line5.find("from").unwrap() as u32 + 1;
+        let hover = app.hover(&doc, Position::new(5, col)).expect("Status::from 应出卡");
+        assert!(hover.markdown.contains("备份值"), "{}", hover.markdown);
+        // Status::cases() → UnitEnum::cases 内置卡
+        let line6 = "$all = Status::cases();";
+        let col = line6.find("cases").unwrap() as u32 + 1;
+        let hover = app.hover(&doc, Position::new(6, col)).expect("Status::cases 应出卡");
+        assert!(hover.markdown.contains("全部 case"), "{}", hover.markdown);
+        // 枚举 case 声明悬停：出声明卡
+        let line3 = "    case Paid = 'paid';";
+        let col = line3.find("Paid").unwrap() as u32 + 1;
+        let hover = app.hover(&doc, Position::new(3, col));
+        assert!(hover.is_some(), "枚举 case 应出声明卡");
     }
 }

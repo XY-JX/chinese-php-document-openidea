@@ -99,7 +99,7 @@ pub fn resolve_class(source: &str, offset: usize, receiver: &Receiver) -> Option
 /// 无界回扫在大文件 × 多调用点上是 O(n²)（0.5.21 fuel 崩溃根因），越界按解析不出处理（宁缺）。
 const LOOKBACK_MATCHES: usize = 64;
 
-fn enclosing_class(source: &str, offset: usize) -> Option<String> {
+pub(crate) fn enclosing_class(source: &str, offset: usize) -> Option<String> {
     let before = source.get(..offset)?;
     // 类声明总在调用点上方不远处；无界行回扫在大文件上是 O(n²)。
     for line in before.lines().rev().take(LOOKBACK_MATCHES * 16) {

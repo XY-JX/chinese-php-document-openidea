@@ -25,4 +25,4 @@ use openidea_plugin::language_features::HoverActions;
 
 use crate::app::ChinesePhpDocument;
 
-register_plugin!(ChinesePhpDocument, providers, hover, diagnostics, language_features, inlay_hints, indexing, search, hover_actions);
+register_plugin!(ChinesePhpDocument, providers, hover, diagnostics, language_features, inlay_hints, indexing, search, hover_actions, hover_append);
