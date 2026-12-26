@@ -74,10 +74,13 @@ pub(crate) fn render_stub(entries: &[(String, String)]) -> String {
 }
 
 /// 写入结果。
+#[derive(Debug)]
 pub(crate) enum StubOutcome {
     Written(usize),
     /// 文件已存在且非本插件生成——绝不覆盖。
     RefusedForeign,
+    /// 文件存在但无法读取（如非 UTF-8 编码）——保留文件、绝不覆盖，提示用户手动处理。
+    Unreadable(String),
     /// 没有 project.write 能力或项目不可用。
     Denied(String),
     /// 没扫到全局符号。
@@ -85,8 +88,16 @@ pub(crate) enum StubOutcome {
 }
 
 /// 生成并写入桩文件。
+///
+/// 覆盖保护（审核意见 0.6.2 修复）：只有宿主明确返回 `NotFound`（文件不存在）才创建；
+/// 已有文件仅在**成功读取**且确认文件头含本插件生成标记时才允许更新；
+/// 读取失败（含非 UTF-8 编码——宿主按 UTF-8 读、写端却可能沿用原编码）一律保留原文件。
 pub(crate) fn generate(project: &Project) -> StubOutcome {
-    let existing = project.read_file(STUB_FILE).unwrap_or_default();
+    let existing = match project.read_file(STUB_FILE) {
+        Ok(text) => text,
+        Err(openidea_plugin::Error::NotFound(_)) => String::new(),
+        Err(error) => return StubOutcome::Unreadable(error.to_string()),
+    };
     if !existing.is_empty() && !existing.contains(STUB_MARK) {
         return StubOutcome::RefusedForeign;
     }
@@ -143,6 +154,31 @@ mod tests {
         assert!(matches!(generate(&project), StubOutcome::RefusedForeign));
         let body = project.read_file(STUB_FILE).unwrap();
         assert!(body.contains("user's own helper file"), "外部文件不得被改动");
+        drop(mock);
+    }
+
+    #[test]
+    fn unreadable_existing_file_is_preserved_not_overwritten() {
+        // 审核意见回归（l0ng-ai，PR #1111）：读取失败（非 NotFound，如非 UTF-8 编码
+        // 在宿主侧读失败）必须保留原文件——绝不能当成空内容覆盖。
+        // mock 无法直接复现「二进制读 Invalid」，用缺 project.read 能力的 Denied
+        // 走同一分支：只要不是明确的 NotFound，就不写。
+        let mock = MockHost::install().with_capabilities(&["project.write", "events"]);
+        mock.add_file("composer.json", "{}");
+        mock.add_file("common.php", "<?php\nfunction helper() {}\n");
+        mock.add_file(STUB_FILE, "<?php\n// 原文件内容\n");
+        let project = openidea_plugin::host::project_of("/project/x.php").expect("mock 应有项目");
+        let outcome = generate(&project);
+        assert!(
+            matches!(outcome, StubOutcome::Unreadable(_)),
+            "非 NotFound 的读取错误应走 Unreadable 分支：{outcome:?}"
+        );
+        // 原文件未被覆盖（files 里仍是原内容）
+        let body = {
+            let ctx = mock.invocation();
+            ctx.project().unwrap().read_file(STUB_FILE)
+        };
+        assert!(body.is_err() || body.unwrap().contains("原文件内容"), "原文件不得被改动");
         drop(mock);
     }
 }

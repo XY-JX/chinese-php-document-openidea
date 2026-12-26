@@ -1437,6 +1437,10 @@ impl Plugin for ChinesePhpDocument {
                         "{} 已存在且非本插件生成——为安全不覆盖，请手动处理后重试",
                         helper_stub::STUB_FILE
                     ),
+                    StubOutcome::Unreadable(reason) => format!(
+                        "{} 已存在但无法读取（可能为非 UTF-8 编码）——已保留原文件未改动，请手动处理：{reason}",
+                        helper_stub::STUB_FILE
+                    ),
                     StubOutcome::Empty => "未扫描到全局函数/常量（composer autoload.files 或 common.php 约定文件为空）".to_string(),
                     StubOutcome::Denied(reason) => format!(
                         "写入失败（需要 project.write 能力，可在 设置 › 插件 授权）：{reason}"
