@@ -64,12 +64,12 @@ jobs:
           cargo test --locked
           cargo build --locked --release --target wasm32-wasip2
 
-      - name: 下载官方 OpenIDEA 0.1.55 打包工具
+      - name: 下载官方 OpenIDEA 0.1.63 打包工具
         run: |
           set -eu
           TOOL_DIR=$(mktemp -d "$RUNNER_TEMP/openidea-cli.XXXXXX")
           curl --fail --location --retry 3 --max-time 120 \
-            'https://github.com/l0ng-ai/openidea/releases/download/v0.1.55/openidea-plugin-linux-x86_64.gz' \
+            'https://github.com/l0ng-ai/openidea/releases/download/v0.1.63/openidea-plugin-linux-x86_64.gz' \
             --output "$TOOL_DIR/openidea-plugin.gz"
           gzip --decompress "$TOOL_DIR/openidea-plugin.gz"
           chmod +x "$TOOL_DIR/openidea-plugin"
