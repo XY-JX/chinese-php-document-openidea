@@ -21,7 +21,8 @@ snippets/php.json               PHPDoc/类/函数 中文占位片段（contribut
 src/lib.rs                      入口：mod 声明 + register_plugin!（providers/hover/diagnostics/language_features/inlay_hints）
 src/app.rs                      核心状态、Plugin 生命周期、设置同步、翻译覆盖率状态栏
 src/capability/                 能力层（SDK trait 实现）
-  hover.rs                      悬浮编排：注解 → 内置文档 → 常量/超全局 → 源码卡
+  hover.rs                      悬浮编排：注解 → 内置文档 → 常量/超全局 → 源码卡（含 Blade 块内悬浮）
+  hover_append.rs               延迟中文增强（hover-append，code.semantics 可选）
   providers.rs                  补全（注解 + 内置函数）/ 跳转 / 代码动作 / 诊断（注解 + 弃用函数）
   signature.rs                  中文签名帮助（signature-help）
   inlay.rs                      行内参数名提示（inlay-hints）
@@ -38,6 +39,9 @@ src/parse/                      解析层
   source_docs.rs                定义行 + docblock 结构化解析（摘要/参数/返回/标注）
 src/support/                    支撑层
   annotation.rs                 项目注解类索引 + 导入辅助
+  budget.rs                     调用预算守卫（call_budget 三档时间片，API 1.26）
+  helper_stub.rs                IDE 助手桩文件生成（_ide_helper.php，绝不覆盖外部文件）
+  persist.rs                    持久化层（plugin_dir 优先 + storage 回退 + 格式 save/load）
   settings_sync.rs              项目 .openidea/settings.toml 的 features 增删
   text.rs                       Range/位置工具（各层复用）
 scripts/fetch-manual.mjs        下载并校验 doc-zh / doc-en 归档
@@ -65,7 +69,7 @@ data/                           生成物：functions.rs、functions_en.rs、bui
 7. **测试**：`MockHost::install()` 后才能在 `cargo test` 里调用 `host::*`（否则 panic "no mock host"）；`mock.set_setting(key, "true")` 注入设置值。纯逻辑尽量抽成无宿主依赖的函数直接测。
 8. **清单即合同**：`plugin.toml` 引用的每个文件（schema、语言定义、图标）都必须进打包暂存目录，`openidea-plugin check` 缺一个就拒绝整个包。未知顶层字段直接报错——字段名必须与官方 manifest 文档一致（`change-notes` 不是 `change_notes`）。
    **专业清单字段**（对照 `plugins/official/*` 与 `docs/zh/plugins/manifest.mdx`）：`homepage`（插件详情页链接；缺省时市场回退到登记条目的 `repository`）、`change-notes`（详情页「新功能」，格式 `0.4.5 — 要点。0.4.1 — 要点。…`，多版本压成一条字符串）、`icon`/`icon-dark`（SVG ≤16 KiB，禁脚本/外链/`foreignObject`，净化失败整包拒绝；`icon` 要求 `engines.openidea ≥ ^1.2`）。官方示例插件大多不带 icon，有 icon 更醒目但非必须。
-9. **API 版本**：本项目 `engines.openidea = "^1.18"`，SDK 固定 rev `ba880dac…`（v0.1.55）。签名包需发布者密钥（上市场时用）。
+9. **API 版本**：本项目 `engines.openidea = "^1.26"`（0.6.0 起），SDK 固定 rev `7e204e15…`（v0.1.63，API 1.26 冻结版）。**打包工具版本必须与 engines 匹配**（CI 曾因 0.1.55 的 openidea-plugin 不认识 `code.semantics` 而构建失败）。签名包需发布者密钥（上市场时用）。
 10. **能力 id 速查**（`crates/ide-lsp/src/caps.rs` 的 `features` 权威列表，共 24 项）：
     `completion`、`inline-completion`、`hover`、`signature-help`、`definition`、`declaration`、`type-definition`、`implementation`、`references`、`document-highlight`、`document-symbol`、`workspace-symbol`、`code-action`、`code-lens`、`rename`、`formatting`、`inlay-hint`、`semantic-tokens`、`document-link`、`call-hierarchy`、`type-hierarchy`、`folding-range`、`selection-range`、`diagnostics`
 11. **官方文档补充的硬约束**（`l0ng-ai/openidea` `plugins/README.md`，2026-12 生态研究实证，详见 [REFERENCES.md](REFERENCES.md) §3）：
@@ -197,7 +201,7 @@ function name(params): Type {}
 
 | 层 | 时机 | 做什么 | 不做什么 |
 |---|---|---|---|
-| L0 启动 | activate | 加载持久化事实/用法样例/定义卡/计数（storage，代数校验） | 零扫描 |
+| L0 启动 | activate | 加载持久化事实/用法样例/定义卡/计数（plugin_dir，代数校验） | 零扫描 |
 | L1 宿主索引回调 | index() 冷文件 | **零工作**：空边直接返回，不碰 last_index_at（状态栏不再「索引中…20005 份」） | 不扫文本、不抽事实、不回填用法 |
 | L2 打开窗口 | index() 热文件 | 全量：导航边 + 事实 + 定义卡 + 用法样例（「只动态建立当前打开展示窗口里的索引」） | — |
 | L3 悬停按需 | hover | 冷文件符号：同文件抽取 / PSR-4 候选链 / common.php 约定 / 内置方法表——**首悬即有卡，不依赖任何索引** | — |
@@ -205,8 +209,9 @@ function name(params): Type {}
 
 - 热文件集：FileOpened 事件 + 悬停（cached_scan 里 mark_hot）+ 索引过的文件自动变热，≤256。
 - 权衡（用户方案2 明确接受）：冷文件不产出「项目内用法」样例与镜片计数（打开后即有）；跳转对冷文件依赖宿主项目图快照 + IDE 原生导航。
-- 持久化格式：事实/类用 `\x1f` 字段分隔 + 64KB 分块 + 项目代数校验 + 有界（defs≤8000/classes≤4000/正文≤1.5MB）；用法样例≤1500 条。落盘时机：`maybe_save_cards`（≥5min 节流，脏标记触发）。
-- 关键实现：`FactStore::remove_file/export_defs/export_classes`、`NavStore::remove_file/export_samples/import_samples`、`invalidate_file`、`save_facts/load_facts/save_nav_samples/load_nav_samples`。
+- 持久化格式（0.6.0 起落 plugin_dir，无 storage 64MiB 限制）：事实/类用 `\x1f` 字段分隔 + 64KB 分块 + 项目代数校验 + 有界（defs≤16384/classes≤8000/正文≤4MB）；用法样例≤1500 条。落盘时机：`maybe_save_cards`（≥5min 节流，脏标记触发，EVENT_SLICE 预算守卫）。
+- 关键实现：`FactStore::remove_file/export_defs/export_classes`、`NavStore::remove_file/export_samples/import_samples`、`invalidate_file`、`persist::save_facts/load_facts/save_nav_samples/load_nav_samples`（持久化层在 `support/persist.rs`）。
+- **索引回调纪律（0.6.0 重申）**：`index()` 内只做纯内存操作，宿主 API（含 `host::projects`/`refresh_line_markers`）一律放事件路径——0.5.28 曾因在回调内调宿主 API 把宿主打崩（0xc0000005），整体检查时抓过一次回潮。
 
 ### 5.1 日常开发循环
 
@@ -350,7 +355,7 @@ openidea-plugin check <id>-<version>.oiplugin
 ```
 
 CLI 本机构建（官方只发 Linux 预编译版）：
-`cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.55 ide-host --bin openidea-plugin`；
+`cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.63 ide-host --bin openidea-plugin`；
 需要较新 stable（≥1.96），过旧先 `rustup update stable`。
 
 ### 5.7 端到端发布流程（一张图走完）

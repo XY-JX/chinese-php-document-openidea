@@ -112,8 +112,8 @@ impl DocumentIndexer for ChinesePhpDocument {
             .collect();
         self.record_nav(&doc.path, defs, refs);
         self.record_def_cards(doc);
-        // 索引合并后主动刷新标记（API 1.24）：装订线/镜片不等下一次编辑。
-        crate::app::refresh_line_markers_for(&doc.path);
+        // 注意：索引回调只做纯内存操作（0.5.28 踩坑录——回调内调宿主 API 曾致宿主崩溃）。
+        // 标记刷新由事件路径（FileOpened/FileSaved → invalidate_file）承担。
         // 状态栏透明化：索引进度计数（status_sync 1s 节流，回调内至多每秒一次 UI 写）。
         self.indexed_docs.set(self.indexed_docs.get().wrapping_add(1));
         self.last_index_at.set(Some(std::time::Instant::now()));

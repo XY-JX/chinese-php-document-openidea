@@ -20,8 +20,9 @@
 首次注册发布者，以后只改插件文件。
 
 PR 描述可引用：插件为离线 PHP 中文文档悬浮（数据源自 `php/doc-zh`，CC BY 3.0+，署名见包内
-NOTICE.md）；能力为 `project.read`/`events`（低）、可选 `storage`（低，用法计数与引导状态）
-与可选 `project.write`（高，仅开关写项目设置）；源码公开、可按 CI 复现构建。
+NOTICE.md）；能力为 `project.read`/`events`（低）、可选 `storage`（低，小状态）、可选
+`code.semantics`（低，hover-append 延迟中文增强）与可选 `project.write`（高，仅开关写项目设置
+与生成 `_ide_helper.php` 桩文件）；源码公开、可按 CI 复现构建。
 
 ## 登记后
 

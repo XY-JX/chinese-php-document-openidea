@@ -223,33 +223,33 @@
 
 ### P0 —— 预算与索引的正确性/稳定性（先修隐性风险）
 
-- ☐ **P0-1 杜绝循环内 `position()`**：按 mybatis-helper 教训，审查声明扫描引擎与项目符号解析（receiver.rs / 声明扫描）中所有 `text::position()` 调用，循环内改为单遍单调游标（UTF-16 列）。*验收*：真实大项目（qolai.com，43,999 文件）回归无 fuel 崩溃；新增线性复杂度测试（参考其 MockHost 做法）。
-- ☐ **P0-2 大扫描接入官方长任务通道**：索引预热/重建/全量 reindex 走 `host::begin_task`（60 s 预算 + fuel 随 report 续期）或 `begin_detached_task`（跨调用）；调用前 `host::call_budget()` 留 300 ms 收尾余量。*验收*：大项目索引不再出现「exceeded its CPU budget」；任务进度可见可取消。
-- ☐ **P0-3 缓存 miss 分级**：索引/符号查询区分 uncertain miss（查找失败/取消/索引未就绪 → **不缓存**）与 proven miss（确证无此符号 → 短 TTL 缓存，文件变更即清）。*验收*：索引未就绪时悬停/跳转不出现「永久查不到」，索引就绪后自动恢复。
-- ☐ **P0-4 死锚点过滤**：审查我们发布/索引的锚点，运行时类型（如 `Map/List/String` 接收者）不再产出锚点，防宿主导航关联预算耗尽。*验收*：大项目索引条目数下降且无功能回归。
+- ✅ **P0-1 杜绝循环内 `position()`**：按 mybatis-helper 教训，审查声明扫描引擎与项目符号解析（receiver.rs / 声明扫描）中所有 `text::position()` 调用，循环内改为单遍单调游标（UTF-16 列）。*验收*：真实大项目（qolai.com，43,999 文件）回归无 fuel 崩溃；新增线性复杂度测试（参考其 MockHost 做法）。
+- ✅ **P0-2 大扫描接入官方长任务通道**：索引预热/重建/全量 reindex 走 `host::begin_task`（60 s 预算 + fuel 随 report 续期）或 `begin_detached_task`（跨调用）；调用前 `host::call_budget()` 留 300 ms 收尾余量。*验收*：大项目索引不再出现「exceeded its CPU budget」；任务进度可见可取消。 *〔0.6.0 落地（begin_task 60s + call_budget 守卫 + 三档时间片）〕*
+- ✅ **P0-3 缓存 miss 分级**：索引/符号查询区分 uncertain miss（查找失败/取消/索引未就绪 → **不缓存**）与 proven miss（确证无此符号 → 短 TTL 缓存，文件变更即清）。*验收*：索引未就绪时悬停/跳转不出现「永久查不到」，索引就绪后自动恢复。 *〔0.6.0 落地（PSR-4 与 common files 双路 miss 三态分级 + 契约测试）〕*
+- ✅ **P0-4 死锚点过滤**：审查我们发布/索引的锚点，运行时类型（如 `Map/List/String` 接收者）不再产出锚点，防宿主导航关联预算耗尽。*验收*：大项目索引条目数下降且无功能回归。 *〔0.5.22 已落地（运行时类型不出锚点）〕*
 
 ### P1 —— 索引架构升级（性能与能力双收益）
 
-- ☐ **P1-1 评估改走官方 `DocumentIndexer`**：把跨文件类常量/方法/注解跳转的关联发布为 `definitions/references/aliases/markers`，换取「宿主内存解析、Find Usages、Rename」三件套。注意限额（2MiB/文档、4096 边/文档、20 万/图）与「锚点精确覆盖名字」要求。*验收*：跨文件跳转的查找不再触发插件调用；Find Usages 可用。
-- ☐ **P1-2 索引落盘 `plugin_dir()`**：把持久化索引从 `storage`（64MiB）迁到 `host::fs::plugin_dir()`（官方推荐放缓存），配 clean-exit 标记 + 读时重验 + `(len, FNV-1a)` 文件哈希增量。*验收*：重启后索引免全量重建；storage 占用显著下降。
-- ☐ **P1-3 缓存驱动刷新**：索引更新后调 `Project::refresh_line_markers(None)`，行内提示/装订线从缓存秒回。*验收*：索引就绪时标记即时出现，无等待下一编辑。
-- ☐ **P1-4 时间片 + 精准失效**：学习 laravel-openidea：事件扫描 250ms / 预热 1500ms / provider 60ms 三档时间片，按路径 `affected_by` 精准失效。*验收*：编辑大项目无可感知卡顿。
+- ✅ **P1-1 评估改走官方 `DocumentIndexer`**：把跨文件类常量/方法/注解跳转的关联发布为 `definitions/references/aliases/markers`，换取「宿主内存解析、Find Usages、Rename」三件套。注意限额（2MiB/文档、4096 边/文档、20 万/图）与「锚点精确覆盖名字」要求。*验收*：跨文件跳转的查找不再触发插件调用；Find Usages 可用。 *〔0.5.18 已落地；0.6.0 锚点合规审查通过（Find Usages/Rename 真机验证待做）〕*
+- ✅ **P1-2 索引落盘 `plugin_dir()`**：把持久化索引从 `storage`（64MiB）迁到 `host::fs::plugin_dir()`（官方推荐放缓存），配 clean-exit 标记 + 读时重验 + `(len, FNV-1a)` 文件哈希增量。*验收*：重启后索引免全量重建；storage 占用显著下降。 *〔0.6.0 落地（plugin_dir + storage 一次性迁移 + 上限翻倍）〕*
+- ✅ **P1-3 缓存驱动刷新**：索引更新后调 `Project::refresh_line_markers(None)`，行内提示/装订线从缓存秒回。*验收*：索引就绪时标记即时出现，无等待下一编辑。 *〔0.6.0 落地（line-markers provider + 事件路径 refresh_line_markers）〕*
+- ✅ **P1-4 时间片 + 精准失效**：学习 laravel-openidea：事件扫描 250ms / 预热 1500ms / provider 60ms 三档时间片，按路径 `affected_by` 精准失效。*验收*：编辑大项目无可感知卡顿。 *〔0.6.0 落地（三档时间片常量 + 去抖表随文件精准失效）〕*
 
 ### P2 —— 文档数据与功能扩展（差异化）
 
-- ☐ **P2-1 内置函数表演进**：向「构建期排序静态表 + 二分查找」演进（go-chinese-document 模式），并评估落盘 `plugin_dir` 的 blob+offsets 格式（composer 模式）。*验收*：悬停路径内存与耗时下降，包体积不失控。
-- ☐ **P2-2 悬停卡片加固**：核对我们的卡片渲染是否满足 ≤16 KiB、代码块围栏必闭合、字符串/注释内短路、>2MiB 文件短路。*验收*：超长文档悬停不破版。
-- ☐ **P2-3 `hover-append` 延迟汉化/重文档**：官方点名「翻译文档」场景——原 tooltip 先显示，中文补充文档后到。需要 `code.semantics`（可选能力、优雅降级）。*验收*：未授权时基础悬停不受影响；授权后长文档翻译不占 50 ms 预算。
-- ☐ **P2-4 白嫖 `Project::symbols()`**：项目符号搜索/跳转在自研索引未就绪时用宿主 `symbols()` 兜底（或与 `code.semantics` 的 `lsp_document_symbols` 结合）。*验收*：冷启动首次跳转也能给出结果。
-- ☐ **P2-5 动态补全**：内置函数/成员补全用 `completion_list` + `incomplete: true`（API 1.16）做按需续查。*验收*：大补全列表不一次性构造。
-- ☐ **P2-6 注解 import 插入打磨**：对照 php-annotations 的 `plan_import`（避重名生成别名、保 `declare(strict_types=1)` 首位）。*验收*：重名类导入不冲突。
-- ☐ **P2-7 全局别名桩文件（评估）**：ThinkPHP/Laravel 全局函数/门面别名参考 `_ide_helper.php` 桩文件方案，降低「未定义符号」误报。*验收*：qolai.com 项目误报下降、无副作用。
+- ✅ **P2-1 内置函数表演进**：向「构建期排序静态表 + 二分查找」演进（go-chinese-document 模式），并评估落盘 `plugin_dir` 的 blob+offsets 格式（composer 模式）。*验收*：悬停路径内存与耗时下降，包体积不失控。 *〔已具备（0.5.x 起即编译期排序静态表 + 二分）〕*
+- ✅ **P2-2 悬停卡片加固**：核对我们的卡片渲染是否满足 ≤16 KiB、代码块围栏必闭合、字符串/注释内短路、>2MiB 文件短路。*验收*：超长文档悬停不破版。 *〔0.6.0 整体检查落地：60KiB 上限在宿主 64KiB 内、截断补闭围栏、2MiB 短路与掩码短路已具备〕*
+- ✅ **P2-3 `hover-append` 延迟汉化/重文档**：官方点名「翻译文档」场景——原 tooltip 先显示，中文补充文档后到。需要 `code.semantics`（可选能力、优雅降级）。*验收*：未授权时基础悬停不受影响；授权后长文档翻译不占 50 ms 预算。 *〔0.6.0 落地（hover-append 追加内置函数中文段，code.semantics 可选）〕*
+- ✅ **P2-4 白嫖 `Project::symbols()`**：项目符号搜索/跳转在自研索引未就绪时用宿主 `symbols()` 兜底（或与 `code.semantics` 的 `lsp_document_symbols` 结合）。*验收*：冷启动首次跳转也能给出结果。 *〔已具备（symbols_matching 走宿主内存搜索）〕*
+- ✅ **P2-5 动态补全**：内置函数/成员补全用 `completion_list` + `incomplete: true`（API 1.16）做按需续查。*验收*：大补全列表不一次性构造。 *〔0.6.0 落地（completion_list + incomplete 契约测试）〕*
+- ✅ **P2-6 注解 import 插入打磨**：对照 php-annotations 的 `plan_import`（避重名生成别名、保 `declare(strict_types=1)` 首位）。*验收*：重名类导入不冲突。 *〔已具备（撞名起别名 + 安全插入点）〕*
+- ✅ **P2-7 全局别名桩文件（评估）**：ThinkPHP/Laravel 全局函数/门面别名参考 `_ide_helper.php` 桩文件方案，降低「未定义符号」误报。*验收*：qolai.com 项目误报下降、无副作用。 *〔0.6.0 落地（generate-helper-stub 命令，绝不覆盖外部文件）〕*
 - ☐ **P2-8 面板化文档（评估）**：中文文档检索/目录用 `[[contributes.views]]`（right/bottom + 独立 `web/` HTML，避开 CSP；拖拽用鼠标事件；定时用 `host::schedule` + visibilitychange）或 `Body::Html` + `--openidea-*` 主题变量。*验收*：面板可搜索、可跳转、亮暗主题正确。
 
 ### P3 —— 工程化与曝光
 
-- ☐ **P3-1 测试补强**：MockHost 增加「线性复杂度」「miss 分级重试」「UTF-8/全角边界」回归用例（对抗测试规范见 DEVELOPMENT.md §7）。
-- ☐ **P3-2 发布流水线**：release 配置 `opt-level="s"`/lto/strip/panic="abort"`；`openidea-plugin check` 纳入 CI；参考 aritti 的「tag → 签名 → 登记 PR 自动创建」。*验收*：发版人工步骤减少且可回滚。
+- ✅ **P3-1 测试补强**：MockHost 增加「线性复杂度」「miss 分级重试」「UTF-8/全角边界」回归用例（对抗测试规范见 DEVELOPMENT.md §7）。 *〔0.6.0 落地（miss 分级/多字节/线性复杂度回归用例）〕*
+- ✅ **P3-2 发布流水线**：release 配置 `opt-level="s"`/lto/strip/panic="abort"`；`openidea-plugin check` 纳入 CI；参考 aritti 的「tag → 签名 → 登记 PR 自动创建」。*验收*：发版人工步骤减少且可回滚。 *〔已具备且经 0.6.0 发版实战（check 进 CI、打包工具须与 engines 匹配）〕*
 - ☐ **P3-3 曝光位**：关注 `featured.toml` 上线后申请精选；补 `[[screenshots]]`（API 1.26，随包 5 张）；`suggest` 增补 `composer.lock`、`think`（如 ThinkPHP 项目特征文件）等。*验收*：市场页信息完整。
 - ☐ **P3-4 设置归类**：`[contributes.settings] group = "languages"`（API 1.26）挂到「Languages & Frameworks」；补 `locales/zh-CN.json` 覆盖残余英文文案；设置变更事件热生效。
 

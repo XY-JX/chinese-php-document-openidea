@@ -161,25 +161,34 @@ fn is_blade(doc: &Document) -> bool {
 
 /// 包含 `offset` 的 PHP 代码块：`<?php … ?>` 或 `<?= … ?>`。
 /// 返回（块内容起始字节偏移, 块内文本）。光标落在 HTML 区返回 None。
-#[allow(clippy::indexing_slicing)] // 手写字节游标：循环不变量保证 i/i+1 在界内
+/// 全文用安全切片（`get`）：blade 模板的 HTML 区常含中文，逐字节扫描必须停在字符边界。
 fn php_block_at(text: &str, offset: usize) -> Option<(usize, String)> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 1 < bytes.len() {
-        // 找开标签 `<?php` / `<?=`
-        if bytes[i] == b'<' && bytes[i + 1] == b'?' {
-            let is_php = text[i..].starts_with("<?php") || text[i..].starts_with("<?=");
-            let is_short_open = text[i..].starts_with("<?php") && text[i..].len() > 5
+        // 找开标签 `<?php` / `<?=`（i 可能落在多字节字符中间，get 为 None 时跳过该字节）
+        if bytes.get(i) == Some(&b'<') && bytes.get(i + 1) == Some(&b'?') {
+            let Some(rest) = text.get(i..) else {
+                i += 1;
+                continue;
+            };
+            let is_echo = rest.starts_with("<?=");
+            let is_php = rest.starts_with("<?php")
+                && rest.len() > 5
                 && bytes.get(i + 5).is_some_and(|b| b.is_ascii_whitespace() || *b == b'\n');
-            if !(is_php && (text[i..].starts_with("<?=") || is_short_open)) {
+            if !is_echo && !is_php {
                 i += 2;
                 continue;
             }
-            let body_start = if text[i..].starts_with("<?=") { i + 3 } else { i + 5 };
+            let body_start = if is_echo { i + 3 } else { i + 5 };
             // 找闭合 `?>`；块可延伸到文件尾（blade 里常见无闭合）
-            let close = text[body_start..].find("?>").map(|p| body_start + p).unwrap_or(bytes.len());
+            let close = text
+                .get(body_start..)
+                .and_then(|s| s.find("?>"))
+                .map(|p| body_start + p)
+                .unwrap_or(bytes.len());
             if offset >= i && offset <= close + 2 {
-                return Some((body_start, text[body_start..close].to_string()));
+                return Some((body_start, text.get(body_start..close)?.to_string()));
             }
             i = close.max(i + 2);
         } else {
@@ -447,6 +456,31 @@ mod tests {
         assert_eq!(hover.range.map(|r| r.start.line), Some(1), "范围应落在原文档第 1 行");
         // 光标在 HTML 区 → 不出卡
         assert!(app.hover(&doc, Position::new(0, 2)).is_none(), "HTML 区不打扰");
+        drop(mock);
+    }
+
+    #[test]
+    fn blade_with_multibyte_html_does_not_panic() {
+        // 回归（整体检查抓出）：中文 HTML 区的逐字节扫描不得 panic——
+        // php_block_at 曾因 text[i..] 非边界切片在真实 blade 模板上崩溃。
+        let mock = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "events"]);
+        let mut app = ChinesePhpDocument::default();
+        let text = "<div class=\"标题\">中文说明：订单列表</div>\n<?php echo strlen($x); ?>\n<p>结尾</p>\n";
+        let doc = Document {
+            path: "/project/resources/views/order.blade.php".into(),
+            language: "blade".into(),
+            version: 1,
+            text: text.into(),
+        };
+        // 中文 HTML 区悬停：不 panic、不出卡
+        let hover = app.hover(&doc, Position::new(0, 16));
+        assert!(hover.is_none(), "中文 HTML 区不打扰");
+        // 中文包围的 PHP 块内悬停：照常出卡
+        let line1 = "<?php echo strlen($x); ?>";
+        let col = line1.find("strlen").unwrap() as u32 + 2;
+        let hover = app.hover(&doc, Position::new(1, col)).expect("中文包围的 PHP 块内应出卡");
+        assert!(hover.markdown.contains("strlen") || hover.markdown.contains("字符串长度"), "{}", hover.markdown);
         drop(mock);
     }
 

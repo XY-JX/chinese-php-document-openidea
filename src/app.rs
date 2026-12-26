@@ -100,6 +100,7 @@ type InlayDebounce = HashMap<String, (std::time::Instant, u64, openidea_plugin::
 
 
 /// 卡片装不下时截断而非丢弃——0.5.27 前超长 docblock 的函数反而整卡消失。
+/// 截断后补齐未闭合的代码围栏（截断点落在 ``` 块中间时否则渲染坏）。
 pub(crate) fn fit_markdown(md: String) -> String {
     if md.len() <= MAX_MARKDOWN {
         return md;
@@ -109,6 +110,10 @@ pub(crate) fn fit_markdown(md: String) -> String {
         cut -= 1;
     }
     let mut out = md[..cut].to_string();
+    // 围栏奇偶：``` 计数为奇数说明截断落在代码块中间，补一个闭合。
+    if out.matches("```").count() % 2 == 1 {
+        out.push_str("\n```");
+    }
     out.push_str("\n\n…（文档过长已截断）");
     out
 }
@@ -1354,7 +1359,12 @@ impl Plugin for ChinesePhpDocument {
                     sync_all(Some(ctx));
                 }
                 // 打开文件只标热（导航预算倾斜）；事实由索引回调回填，事件里零远程。
-                Event::FileOpened(path) => self.mark_hot(path),
+                // 打开后主动刷新标记（API 1.24）：索引回调纯内存不碰宿主 API，
+                // 标记的即时出现由事件路径承担（宿主去抖后重查）。
+                Event::FileOpened(path) => {
+                    self.mark_hot(path);
+                    refresh_line_markers_for(path);
+                }
                 // 文件落盘 = 该文件内容变了：增量失效该文件的事实/用法/解析负缓存，
                 // 下次悬停/打开按需重建——「新增或者文件变更更新对应索引」（用户方案1）。
                 // 纯内存操作，事件上下文零 RPC。

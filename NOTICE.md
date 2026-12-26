@@ -32,7 +32,7 @@
 ## 3. OpenIDEA Rust SDK
 
 - 来源：https://github.com/l0ng-ai/openidea 。
-- 固定 SDK 提交：`ba880dac06a921162ae71c0f402c3655096bb1c2`，应用版本 v0.1.55，插件 API 1.18。
+- 固定 SDK 提交：`7e204e15aed6c2305d36e565c8133a2b03639484`，应用版本 v0.1.63，插件 API 1.26（0.6.0 起；0.5.x 及更早为 `ba880dac…` / v0.1.55 / API 1.18）。
 - Copyright OpenIDEA contributors；Apache-2.0，许可全文随云端安装包附在本文件末尾。
 - 本项目通过 SDK 注册编辑器 provider 与后台文档索引器（悬浮/补全/签名帮助/行内提示/诊断/文档索引），不修改 SDK 源码。
 
