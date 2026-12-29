@@ -1,7 +1,7 @@
 //! 源码卡片渲染：容器名 → 签名围栏 → 分隔线 → 一句话标题 → 参数速览 → 来源。
 
 use crate::parse::source_docs;
-use crate::support::text::file_uri;
+use crate::support::text::file_uri_at;
 
 /// 去掉签名末尾的行注释（引号外的 `// …`）再判断语句形态——
 /// `const X = 'v'; // 说明` 的 `;` 在注释前，直接 `ends_with(';')` 会漏判，
@@ -35,13 +35,15 @@ fn strip_trailing_line_comment(sig: &str) -> &str {
     sig.trim_end()
 }
 
-/// 源码悬浮的卡片布局。
+/// 源码悬浮的卡片布局。`absolute` 必须是绝对路径（相对路径拼出的 file:// 链接无效）；
+/// `at_line` 为定义所在 0-based 行号，给定时来源链接带 `#L行` 定位（点击直达定义行）。
 pub fn render_source_block(
     container: &Option<String>,
     definition: &source_docs::Definition,
     relative: &str,
     absolute: &str,
     language: &str,
+    at_line: Option<u32>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(container) = container.as_deref().filter(|c| !c.is_empty()) {
@@ -100,7 +102,7 @@ pub fn render_source_block(
             parts.push(rows.join("\n"));
         }
     }
-    parts.push(format!("来源：[`{relative}`]({})", file_uri(absolute)));
+    parts.push(format!("来源：[`{relative}`]({})", file_uri_at(absolute, at_line)));
     parts.join("\n\n")
 }
 
@@ -125,7 +127,7 @@ mod tests {
             deprecated: None,
         };
         let rendered = render_source_block(
-            &Some("app\\functions".to_string()), &definition, "app/functions.php", "D:/proj/app/functions.php", "php");
+            &Some("app\\functions".to_string()), &definition, "app/functions.php", "D:/proj/app/functions.php", "php", None);
         assert!(rendered.starts_with("**`app\\functions`**"));
         assert!(rendered.contains("```php\n<?php\nfunction apiReturn(array $data = []): Response {}\n```"));
         assert!(rendered.contains("**接口统一返回**"));
@@ -133,6 +135,18 @@ mod tests {
         assert!(rendered.contains("### 返回值\n\n返回 `Response`：响应体"));
         assert!(rendered.contains("- @see apiOk()"));
         assert!(rendered.contains("来源：[`app/functions.php`](file:///D:/proj/app/functions.php)"));
+    }
+
+    #[test]
+    fn source_link_carries_line_anchor_when_given() {
+        // 来源链接契约（0.6.4）：给定定义行时链接带 `#L行`（1-based），点击直达定义行。
+        let definition = Definition {
+            signature: "function helper()".to_string(),
+            doc: None,
+            deprecated: None,
+        };
+        let rendered = render_source_block(&None, &definition, "src/a.php", "D:/proj/src/a.php", "php", Some(4));
+        assert!(rendered.contains("](file:///D:/proj/src/a.php#L5)"), "{rendered}");
     }
 
     #[test]
@@ -147,7 +161,7 @@ mod tests {
             }),
             deprecated: None,
         };
-        let rendered = render_source_block(&None, &definition, "a.php", "D:/proj/a.php", "php");
+        let rendered = render_source_block(&None, &definition, "a.php", "D:/proj/a.php", "php", None);
         assert!(!rendered.contains("### 参数"));
         assert!(!rendered.contains("### 返回值"));
         assert!(rendered.contains("参数：`mixed $x`"));
@@ -162,7 +176,7 @@ mod tests {
             doc: None,
             deprecated: None,
         };
-        let rendered = render_source_block(&Some("PushModel".to_string()), &definition, "PushModel.php", "D:/p/PushModel.php", "php");
+        let rendered = render_source_block(&Some("PushModel".to_string()), &definition, "PushModel.php", "D:/p/PushModel.php", "php", None);
         assert!(rendered.contains("public const SUB_EVENT = 'TEAM_17';           // 订单修改通知"), "{rendered}");
         assert!(!rendered.contains("订单修改通知 {}"), "不得把 ` {{}}` 追加进注释：{}", rendered);
     }
@@ -174,14 +188,14 @@ mod tests {
             doc: None,
             deprecated: Some("用 newSend()".to_string()),
         };
-        let rendered = render_source_block(&None, &definition, "a.php", "D:/proj/a.php", "php");
+        let rendered = render_source_block(&None, &definition, "a.php", "D:/proj/a.php", "php", None);
         assert!(rendered.contains("**已弃用**：用 newSend()"), "{rendered}");
         let bare = Definition {
             signature: "function legacySend()".to_string(),
             doc: None,
             deprecated: Some(String::new()),
         };
-        let rendered = render_source_block(&None, &bare, "a.php", "D:/proj/a.php", "php");
+        let rendered = render_source_block(&None, &bare, "a.php", "D:/proj/a.php", "php", None);
         assert!(rendered.contains("**已弃用**"), "{rendered}");
     }
 }

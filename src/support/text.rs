@@ -69,9 +69,37 @@ pub fn byte_before_dollar(text: &str, start: usize) -> bool {
 }
 
 /// 路径 → 可点击的 `file://` URI。
+/// IDE 的 sourceLink 解析该链接打开文件（Windows 盘符路径在 OpenIDEA 0.1.63+ 已正确解析）。
 pub fn file_uri(path: &str) -> String {
     let p = path.replace('\\', "/").replace('%', "%25").replace(' ', "%20");
     if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") }
+}
+
+/// 路径 + 0-based 行号 → 可点击并定位到行的 `file://` 链接（`#L行`，1-based）。
+/// sourceLink 支持 `#L12,5` 形态（行 1-based、列 1-based），只给行时定位到该行行首。
+pub fn file_uri_at(path: &str, line: Option<u32>) -> String {
+    match line {
+        Some(l) => format!("{}#L{}", file_uri(path), l + 1),
+        None => file_uri(path),
+    }
+}
+
+/// 项目内相对路径 → 绝对路径：已是绝对路径（`/` 开头或盘符）原样返回，否则拼项目根。
+/// 来源链接必须是绝对路径——相对路径拼出的 `file:///code/…` 是无效 URL，点击无法跳转。
+pub fn absolutize(root: Option<&str>, path: &str) -> String {
+    let bytes = path.as_bytes();
+    let is_abs = path.starts_with('/') || path.starts_with('\\') || bytes.get(1) == Some(&b':');
+    if is_abs {
+        return path.to_string();
+    }
+    match root {
+        Some(r) if !r.is_empty() => format!(
+            "{}/{}",
+            r.trim_end_matches(['/', '\\']),
+            path.trim_start_matches(['/', '\\'])
+        ),
+        _ => path.to_string(),
+    }
 }
 
 
@@ -194,5 +222,21 @@ mod tests {
         }
         // 越界偏移按文本长截断（与 position 一致）。
         assert_eq!(ix.position(text, 999), text::position(text, 999));
+    }
+
+    #[test]
+    fn absolutize_joins_root_and_keeps_absolute_paths() {
+        // 来源链接契约（0.6.4）：相对路径拼项目根，绝对路径原样返回。
+        assert_eq!(absolutize(Some("D:/proj"), "src/a.php"), "D:/proj/src/a.php");
+        assert_eq!(absolutize(Some("/project/"), "/abs/a.php"), "/abs/a.php");
+        assert_eq!(absolutize(Some("C:/p"), "D:/other/a.php"), "D:/other/a.php");
+        assert_eq!(absolutize(None, "src/a.php"), "src/a.php");
+    }
+
+    #[test]
+    fn file_uri_at_appends_one_based_line_anchor() {
+        assert_eq!(file_uri_at("D:/proj/a.php", Some(0)), "file:///D:/proj/a.php#L1");
+        assert_eq!(file_uri_at("D:/proj/a.php", Some(4)), "file:///D:/proj/a.php#L5");
+        assert_eq!(file_uri_at("D:/proj/a.php", None), "file:///D:/proj/a.php");
     }
 }

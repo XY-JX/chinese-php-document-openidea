@@ -138,6 +138,7 @@ impl ChinesePhpDocument {
                         &fact.relative,
                         &fact.path,
                         language,
+                        Some(fact.range.start.line),
                     ));
                 }
             }
@@ -150,7 +151,7 @@ impl ChinesePhpDocument {
         } else {
             crate::parse::source_docs::extract_definition_for(&doc.text, &word.name, language)?
         };
-        Some(crate::content::card::render_source_block(&container, &definition, &doc.path, &doc.path, language))
+        Some(crate::content::card::render_source_block(&container, &definition, &doc.path, &doc.path, language, None))
     }
 }
 

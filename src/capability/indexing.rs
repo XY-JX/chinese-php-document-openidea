@@ -229,6 +229,7 @@ impl ChinesePhpDocument {
                 &relative,
                 &doc.path,
                 "php",
+                Some(symbol.range.start.line),
             );
             cards.push((key, card));
             defs.push((

@@ -118,6 +118,18 @@ pub(crate) fn fit_markdown(md: String) -> String {
     out
 }
 
+/// DefFact 路径归一：按需解析（PSR-4 / common.php / autoload.files）拿到的常是
+/// 项目内相对路径，而 `DefFact.path` 的契约是「定义文件绝对路径」——相对路径拼出的
+/// 来源链接 `file:///code/…` 是无效 URL，IDE 无法跳转。相对路径拼项目根，
+/// `relative` 保留项目内相对形式供卡片显示。
+fn absolutize_def_fact(fact: &mut crate::parse::facts::DefFact, root: &str) {
+    let relative = fact.relative.clone();
+    let absolute = crate::support::text::absolutize(Some(root), &fact.path);
+    fact.owner = absolute.clone();
+    fact.path = absolute;
+    fact.relative = relative;
+}
+
 /// 大文件降档阈值：诊断/行内提示在超过该体积时只做轻量活（导航数据不受影响）。
 pub(crate) const LARGE_FILE_BYTES: usize = 256 * 1024;
 
@@ -711,8 +723,12 @@ impl ChinesePhpDocument {
             }
             match crate::content::source::extract_from_file_ex(project, file_path, symbol_name, container, class_hint) {
                 crate::content::source::FileExtract::Found(fact) => {
-                    // 永久入表
-                    self.facts.borrow_mut().merge_defs(file_path, vec![(symbol_name.to_string(), *fact)]);
+                    // 永久入表：路径归一为绝对（DefFact.path 契约）——相对路径拼出的
+                    // 来源链接 file:///code/… 是无效 URL，IDE 无法跳转。
+                    let mut fact = *fact;
+                    absolutize_def_fact(&mut fact, &root);
+                    let owner = fact.owner.clone();
+                    self.facts.borrow_mut().merge_defs(&owner, vec![(symbol_name.to_string(), fact)]);
                     self.facts_dirty.set(true);
                     return ResolveOutcome::Found;
                 }
@@ -796,7 +812,12 @@ impl ChinesePhpDocument {
             ));
         }
         if !defs.is_empty() {
-            self.facts.borrow_mut().merge_defs(file_path, defs);
+            let root = project.root().unwrap_or_default();
+            for (_, fact) in defs.iter_mut() {
+                absolutize_def_fact(fact, &root);
+            }
+            let owner = defs.first().map(|(_, f)| f.owner.clone()).unwrap_or_else(|| file_path.to_string());
+            self.facts.borrow_mut().merge_defs(&owner, defs);
             true
         } else {
             false
@@ -1160,7 +1181,7 @@ impl ChinesePhpDocument {
         }
         let blocks: Vec<String> = hits
             .iter()
-            .map(|f| crate::content::card::render_source_block(&f.container, &f.definition, &f.relative, &f.path, language))
+            .map(|f| crate::content::card::render_source_block(&f.container, &f.definition, &f.relative, &f.path, language, Some(f.range.start.line)))
             .collect();
         Some(blocks.join("\n\n---\n\n"))
     }
@@ -1209,7 +1230,12 @@ impl ChinesePhpDocument {
             }
             match crate::content::source::extract_from_file_ex(project, file_path, name, None, None) {
                 crate::content::source::FileExtract::Found(fact) => {
-                    self.facts.borrow_mut().merge_defs(file_path, vec![(name.to_string(), *fact)]);
+                    // 路径归一为绝对（来源链接契约）。
+                    let mut fact = *fact;
+                    let root = project.root().unwrap_or_default();
+                    absolutize_def_fact(&mut fact, &root);
+                    let owner = fact.owner.clone();
+                    self.facts.borrow_mut().merge_defs(&owner, vec![(name.to_string(), fact)]);
                     return;
                 }
                 crate::content::source::FileExtract::Unreadable => saw_uncertain = true,
@@ -3503,6 +3529,40 @@ mod tests {
         assert!(!app.resolve_via_psr4("/project/use.php", "App\\Nope", "nope", None));
         // 新符号不受负缓存影响——正常解析成功
         assert!(app.resolve_via_psr4("/project/use.php", "App\\Svc", "REAL", Some("Svc")));
+        drop(mock);
+    }
+
+    #[test]
+    fn source_link_is_absolute_file_uri_after_psr4_resolution() {
+        // 来源链接契约（0.6.4，用户实测反馈）：按需解析入表的事实路径必须归一为绝对——
+        // 相对路径（src/Svc.php）拼出的 file:///src/Svc.php 是无效 URL，IDE 无法跳转。
+        // 走 PSR-4 解析 → 悬停出卡 → 断言来源链接是绝对路径且带 #L 行定位。
+        use openidea_plugin::hover::HoverProvider;
+        use openidea_plugin::mock::MockHost;
+        let mock = MockHost::install().with_capabilities(&["project.read", "events"]);
+        mock.set_setting(SETTING_HIDE_LSP, "true");
+        mock.add_file("composer.json", "{}");
+        mock.add_file(
+            "src/Svc.php",
+            "<?php\nnamespace App;\nclass Svc {\n    /** 运行入口。 */\n    public static function run() {}\n}\n",
+        );
+        let mut app = ChinesePhpDocument::default();
+        assert!(app.resolve_via_psr4("/project/use.php", "App\\Svc", "run", Some("Svc")), "PSR-4 应解析到 run");
+        let text = "<?php\nnamespace App;\nclass Svc {\n    public function go() {\n        self::run();\n    }\n}\n";
+        let doc = openidea_plugin::hover::Document {
+            path: "/project/use.php".into(),
+            language: "php".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let line4 = "        self::run();";
+        let col = line4.find("run").unwrap() as u32 + 1;
+        let hover = app.hover(&doc, openidea_plugin::Position::new(4, col)).expect("应出卡");
+        let md = hover.markdown;
+        assert!(md.contains("运行入口"), "{md}");
+        // 来源链接必须是绝对路径 file:// URL（mock 项目根 /project），且带 #L 行定位
+        assert!(md.contains("](file:///project/src/Svc.php#L5)"), "来源链接应绝对且带行定位：{md}");
+        assert!(!md.contains("](file:///src/"), "不得是相对路径拼出的无效链接：{md}");
         drop(mock);
     }
 
