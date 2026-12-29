@@ -1,9 +1,9 @@
 {
   "name": "chinese-php-document-openidea",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "private": true,
   "type": "module",
-  "description": "OpenIDEA 原生离线 PHP 中文函数文档的数据构建工具",
+  "description": "OpenIDEA 鍘熺敓绂荤嚎 PHP 涓枃鍑芥暟鏂囨。鐨勬暟鎹瀯寤哄伐鍏?,
   "scripts": {
     "test": "node --test"
   },

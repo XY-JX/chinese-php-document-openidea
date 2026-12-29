@@ -1,10 +1,10 @@
 [package]
 name = "chinese-php-document"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "OpenIDEA 原生离线 PHP 中文函数文档"
+description = "OpenIDEA 鍘熺敓绂荤嚎 PHP 涓枃鍑芥暟鏂囨。"
 
 [workspace]
 
